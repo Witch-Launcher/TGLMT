@@ -763,6 +763,7 @@ void glLinkProgram(GLuint p) {
     // (pipeline tess descriptor + TCS compute pre-pass + drawPatches). Fail rõ ở
     // link thay vì link OK nhưng vẽ sai/câm (trung thực, đúng nếp P6f).
     // Draw path cũng đã từ chối hasTessStages + PATCHES (trace-only, xem AppleDrawGL).
+    bool rawTessProgram = false;
     if (pr.hasTessStages) {
         // TCS/TES phải cùng một ABI. Nếu compile-time một stage đi raw còn
         // stage kia fallback legacy (ví dụ TCS có input nhưng TES không), ép
@@ -787,9 +788,9 @@ void glLinkProgram(GLuint p) {
             pr.tessEvalMSL = tes->msl;
         }
         // D-014 Phase 3: TCS/TES do SPIRV-Cross sinh (multi_patch_workgroup /
-        // raw_buffer_tese_input). Subset đầu: không resource, TCS không đọc
-        // input, domain triangles/quads. Shader ngoài subset đã fallback legacy
-        // ngay ở glCompileShader (adapter từ chối rõ).
+        // raw_buffer_tese_input). Subset: resource raw (uniform/UBO/SSBO/
+        // sampler/image/atomic), TCS không đọc input, domain triangles/quads.
+        // Shader ngoài subset đã fallback legacy ngay ở glCompileShader.
         if (tcs && tes && tcs->conv.rawABI && tes->conv.rawABI) {
             if (!hasV || !hasF || !tcs->conv.isTessControl || !tes->conv.isTessEval) {
                 pr.infoLog = "error: raw tess cần đủ VS+TCS+TES+FS";
@@ -885,52 +886,9 @@ void glLinkProgram(GLuint p) {
                     }
                 }
             }
-            if (c.device && !c.device->isNull()) {
-                std::string err;
-                pr.appleTCS = c.device->compileLibrary(tcsMsl, err);
-                if (!pr.appleTCS) {
-                    pr.infoLog = "error: raw MSL TCS compile: " + err +
-                                 "\n--- MSL head ---\n" + tcsMsl.substr(0, 1200);
-                    return;
-                }
-                pr.appleTCSPipeline =
-                    c.device->makeComputePipeline(pr.appleTCS.get(), "TGLMT_tcs");
-                if (!pr.appleTCSPipeline) {
-                    pr.infoLog = "error: raw TCS compute pipeline create failed";
-                    return;
-                }
-                pr.appleTES = c.device->compileLibrary(tesMsl, err);
-                if (!pr.appleTES) {
-                    pr.infoLog = "error: raw MSL TES compile: " + err +
-                                 "\n--- MSL head ---\n" + tesMsl.substr(0, 1200);
-                    return;
-                }
-                pr.appleFS = c.device->compileLibrary(fs->msl, err);
-                if (!pr.appleFS) {
-                    pr.infoLog = "error: raw MSL FS compile: " + err +
-                                 "\n--- MSL head ---\n" + fs->msl.substr(0, 1200);
-                    return;
-                }
-            }
             pr.tessControlMSL = std::move(tcsMsl);
             pr.tessEvalMSL = std::move(tesMsl);
-            pr.tessControlPoints = outCP;
-            pr.tessPatchType = patchType;
-            pr.tessSpacing = tes->conv.tessSpacing;
-            pr.tessVertexOrder = tes->conv.tessVertexOrder;
-            pr.tessFactorSlot = tcs->conv.tessFactorSlot;
-            pr.tesFactorSlot = tes->conv.tesFactorSlot;
-            pr.rawTess = true;
-            pr.rawTessOutStride = tcs->conv.tessOutStride;
-            pr.rawTessPatchOutStride = tcs->conv.tessPatchOutStride;
-            pr.rawTessPatchInStride = tes->conv.tessPatchInStride;
-            pr.rawTessHasPatchOut = tcs->conv.tessHasPatchOut;
-            pr.rawTessHasPatchIn = tes->conv.tessHasPatchIn;
-            pr.rawTessTesReadsInput = tes->conv.tessInStride > 0;
-            pr.linked = true; ++pr.linkGen;
-            pr.reflectionComplete = true;
-            BuildUniformSpecMap(pr);
-            return;
+            rawTessProgram = true;
         }
         // P-Tess T3/T4a: triangles, TCS=compute, TES=post-tess vertex. Subset đầu
         // tiên chưa có VS prepass (VS attribute → TCS in) và chưa bind uniform/
@@ -946,7 +904,7 @@ void glLinkProgram(GLuint p) {
         // TCS không tự khai báo domain. Nếu compile đơn lẻ đã chọn sai factor
         // struct (heuristic N>=4) so với TES, convert lại với domain thật.
         GLSLConvertResult tcsConv = tcs->conv;
-        if (tcs->conv.tessPatchType != tes->conv.tessPatchType) {
+        if (!rawTessProgram && tcs->conv.tessPatchType != tes->conv.tessPatchType) {
             tcsConv = ConvertGLSLtoMSL(tcs->source, 0x8E88, false, tes->conv.tessPatchType);
             if (!tcsConv.ok) {
                 pr.infoLog = "error: MSL TCS convert theo domain TES: " + tcsConv.log;
@@ -1283,6 +1241,15 @@ void glLinkProgram(GLuint p) {
         for (auto& s : tes->conv.tessSlots)
             pr.tessSlots.push_back({s.name, s.slot, s.isInput, s.isPatch, s.isGlIn,
                                     s.mslType, s.count, false});
+        if (rawTessProgram) {
+            pr.rawTess = true;
+            pr.rawTessOutStride = tcs->conv.tessOutStride;
+            pr.rawTessPatchOutStride = tcs->conv.tessPatchOutStride;
+            pr.rawTessPatchInStride = tes->conv.tessPatchInStride;
+            pr.rawTessHasPatchOut = tcs->conv.tessHasPatchOut;
+            pr.rawTessHasPatchIn = tes->conv.tessHasPatchIn;
+            pr.rawTessTesReadsInput = tes->conv.tessInStride > 0;
+        }
         pr.linked = true; ++pr.linkGen;
         pr.reflectionComplete = true;
         BuildUniformSpecMap(pr);

@@ -900,26 +900,11 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     sortByName(res.push_constant_buffers);
     sortByName(res.atomic_counters);
 
-    // D-014 Phase 3 subset: raw tess trước hết chỉ nhận shader không resource
-    // (không UBO/SSBO/atomic/sampler/image/plain uniform). Shader tess có
-    // resource quay về converter legacy để không hồi quy T4b.
+    // D-014 Phase 3: control-point position/clip cần đường legacy đã kiểm
+    // chứng cull/depth/clip; raw tess chỉ nhận T4a (TCS sinh varying riêng,
+    // TES dựng position). Resource (uniform/UBO/SSBO/sampler/image/atomic) đã
+    // được raw hỗ trợ qua buffer slot 17..19 + texture/sampler.
     if (isTessControl || isTessEval) {
-        const bool hasRes = !res.uniform_buffers.empty() ||
-                            !res.storage_buffers.empty() ||
-                            !res.atomic_counters.empty() ||
-                            !res.sampled_images.empty() ||
-                            !res.storage_images.empty() ||
-                            !res.separate_images.empty() ||
-                            !res.separate_samplers.empty() ||
-                            !res.push_constant_buffers.empty() ||
-                            text.find("uniform ") != std::string::npos;
-        if (hasRes) {
-            if (error) *error = "tess raw: resource/uniform chưa hỗ trợ (dùng legacy)";
-            return false;
-        }
-        // `gl_in`/`gl_out` (control-point position do TCS sinh) và clip
-        // distance cần đường legacy đã kiểm chứng cull/depth/clip. Raw Phase 3
-        // trước hết chỉ nhận T4a: TCS sinh varying riêng, TES dựng position.
         if (text.find("gl_in") != std::string::npos ||
             text.find("gl_out") != std::string::npos ||
             text.find("gl_ClipDistance") != std::string::npos) {
@@ -1046,9 +1031,20 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         blockParamNames.insert(b.name);
         blocks.push_back(b);
     };
+    // D-014 Phase 3: SPIRV-Cross dùng buffer nội bộ 20..30 cho tess
+    // (spvIn 22, patch 20/27, factors 26, out 28, indirect 29). Resource tess
+    // chỉ được cấp 17..19; quá 3 block → fallback legacy (không đè internal).
     int nextSlot = 17;
-    for (auto& r : res.uniform_buffers) addBlock(r, false, nextSlot++);
-    for (auto& r : res.storage_buffers) addBlock(r, true, nextSlot++);
+    auto nextBufferSlot = [&]() -> int {
+        int slot = nextSlot;
+        if (isTessControl || isTessEval) {
+            while (slot >= 20 && slot <= 30) ++slot;
+        }
+        nextSlot = slot + 1;
+        return slot;
+    };
+    for (auto& r : res.uniform_buffers) addBlock(r, false, nextBufferSlot());
+    for (auto& r : res.storage_buffers) addBlock(r, true, nextBufferSlot());
     if (nextSlot > 31) {
         if (error) *error = "SPIR-V adapter: quá nhiều buffer block (>30)";
         return false;
@@ -1136,12 +1132,25 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         rb.desc_set = 0;
         rb.binding = binding;
         rb.count = 1;
-        rb.msl_buffer = (uint32_t)(nextAtomicSlot + (int)k);
+        if (isTessControl || isTessEval) {
+            int slot = nextAtomicSlot;
+            while (slot >= 20 && slot <= 30) ++slot;
+            nextAtomicSlot = slot + 1;
+            rb.msl_buffer = (uint32_t)slot;
+        } else {
+            // Giữ nguyên công thức cũ cho VS/FS/compute (test raw ABI 17/18).
+            rb.msl_buffer = (uint32_t)(nextAtomicSlot + (int)k);
+        }
         rb.msl_texture = 0;
         rb.msl_sampler = 0;
         msl.add_msl_resource_binding(rb);
     }
-    if (nextAtomicSlot + (int)res.atomic_counters.size() > 31) {
+    if (isTessControl || isTessEval) {
+        if (nextAtomicSlot > 31) {
+            if (error) *error = "SPIR-V adapter: quá nhiều buffer (block+atomic >31)";
+            return false;
+        }
+    } else if (nextAtomicSlot + (int)res.atomic_counters.size() > 31) {
         if (error) *error = "SPIR-V adapter: quá nhiều buffer (block+atomic >31)";
         return false;
     }

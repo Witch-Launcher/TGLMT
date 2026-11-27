@@ -39,9 +39,12 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
     `spvIn` stride, TES→FS location. Test: `test_tess_spirv_raw` PASS;
     `test_tess_draw_apple` raw E2E PASS trên macOS (`OTHER_GPU`); 11 test tess
     PASS; `ctest` 219/219.
-  - [ ] **D14.7b** Mở raw cho TCS/TES có UBO/SSBO/sampler/image/atomic/plain
-    uniform, VS capture (`gl_in` từ VS), `gl_out`/`gl_in` control-point
-    position, clip distance; hiện các case này fallback legacy.
+  - [x] **D14.7b** Raw tess resource: plain uniform 16, UBO/SSBO/atomic
+    17..19, sampler/image; reserve buffer nội bộ 20..30. Test:
+    `test_tess_raw_resources_apple` PASS (TCS: uniform + sampler + UBO + SSBO
+    + atomic + image; TES: uniform + sampler + UBO + image), `ctest` 220/220.
+  - [ ] **D14.7c** Raw tess VS capture (`gl_in` từ VS), `gl_out`/`gl_in`
+    control-point position, clip distance; hiện các case này fallback legacy.
 - [ ] **D14.8** Argument buffer fallback khi >31 buffer; báo `HARDWARE_LIMITED`
   khi vượt sampler 16/texture 96 trên A11.
 - [ ] **D14.9** Chạy Iris shaderpack thật + pipeline/pixel trên A11; chuyển nhãn
