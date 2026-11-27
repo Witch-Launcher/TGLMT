@@ -90,10 +90,12 @@ void glCompileShader(GLuint s) {
         return;
     }
     GLSLConvertResult r;
-    // D-014: VS/FS hiện đại (core ≥330) và compute đi glslang + SPIRV-Cross;
-    // legacy/compatibility/subroutine và tess quay về converter cũ. Compute
-    // fallback nếu adapter raw lỗi; VS/FS lỗi shader thật không fallback.
-    const bool rawStage = (stage == 0x8B31 || stage == 0x8B30 || stage == 0x91B9);
+    // D-014: VS/FS hiện đại (core ≥330), compute và tess đi glslang +
+    // SPIRV-Cross; legacy/compatibility/subroutine và tess ngoài subset raw
+    // quay về converter cũ. Compute/tess fallback nếu adapter raw lỗi; VS/FS
+    // lỗi shader thật không fallback.
+    const bool rawStage = (stage == 0x8B31 || stage == 0x8B30 || stage == 0x91B9 ||
+                           stage == 0x8E88 || stage == 0x8E87);
     const char* off = getenv("TGLMT_SPIRV_SHADER");
     const bool spirvEnabled =
         GLSLSpirvPathAvailable() && rawStage && !(off && off[0] == '0');
@@ -102,10 +104,11 @@ void glCompileShader(GLuint s) {
         bool spirvOk = ConvertGLSLtoMSLSpirv(it->second.source, stage, &r, &err);
         if (!spirvOk) {
             const bool legacyErr =
-                stage == 0x91B9 || // compute: raw chưa phủ hết → fallback cũ
+                stage == 0x91B9 || stage == 0x8E88 || stage == 0x8E87 ||
                 err.find("version 330 or higher") != std::string::npos ||
                 err.find("compatibility profile") != std::string::npos ||
-                err.find("subroutine") != std::string::npos;
+                err.find("subroutine") != std::string::npos ||
+                err.find("atomic_uint binding is too large") != std::string::npos;
             if (!legacyErr) {
                 it->second.conv = GLSLConvertResult{};
                 it->second.msl.clear();

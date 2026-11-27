@@ -152,6 +152,14 @@ struct GLSLConvertResult {
     // layout(vertices=N) out (TCS bắt buộc): số invocation/patch, stride cho
     // buffer per-vertex. T4 dispatch grid=(N, numPatches,1), threadgroup=(N,1,1).
     int tessVertices = 0;
+    // D-014 raw tess ABI: stride struct per-vertex/per-patch do SPIRV-Cross sinh
+    // (`spvOut` buffer 28, `spvPatchOut` 27, `spvIn` 22, `spvPatchIn` 20).
+    size_t tessOutStride = 0;
+    size_t tessPatchOutStride = 0;
+    size_t tessInStride = 0;
+    size_t tessPatchInStride = 0;
+    bool tessHasPatchOut = false;
+    bool tessHasPatchIn = false;
     // Buffer slot cho tess I/O (T4 bind theo bảng này; tess I/O không có GL binding).
     struct TessIOSlot {
         std::string name;   // tên var GLSL (gl_in.* ghi "gl_Position"/"gl_PointSize")

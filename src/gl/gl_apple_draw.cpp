@@ -819,12 +819,128 @@ struct TGLMTTessDrawInfo {
     int32_t first, baseVertex;
     uint32_t count, baseInstance, instanceCount, pad1;
 };
+// D-014 Phase 3: raw tess draw. TCS compute (spvOut/spvPatchOut/factors/
+// indirect) → TES post-tess vertex đọc lại đúng buffer. Subset: non-indexed,
+// không resource, TCS không input; pipeline tạo tại draw như legacy.
+static bool AppleDrawTessRaw(Context& c, ProgramObject& pr, metal::IRenderTarget* target,
+                             GLenum mode, GLsizei count, bool indexed,
+                             GLsizei inst) {
+    if (mode != 0x000E /*PATCHES*/ || indexed) return false;
+    if (inst == 0) return true;
+    if (inst < 0) return false;
+    if (!pr.appleTCS || !pr.appleTCSPipeline || !pr.appleTES || !pr.appleFS) return false;
+    const uint32_t outputCP = (pr.tessControlPoints > 0) ? (uint32_t)pr.tessControlPoints : 3u;
+    const uint32_t inputCP = (uint32_t)(c.state.PatchVertices() > 0 ? c.state.PatchVertices() : 3);
+    if (count <= 0 || count % (GLsizei)inputCP != 0) return true;
+    const uint32_t patchCount = (uint32_t)(count / (GLsizei)inputCP);
+    const uint32_t totalPatches = patchCount * (uint32_t)inst;
+    const size_t factorStride = (pr.tessPatchType == 4) ? 12u : 8u;
+    std::vector<std::shared_ptr<metal::IBuffer>> keep;
+    auto alloc = [&](size_t bytes) -> metal::IBuffer* {
+        auto b = c.device->newBuffer(bytes ? bytes : 16, metal::StorageMode::Shared);
+        if (!b) return nullptr;
+        keep.push_back(b);
+        return b.get();
+    };
+    metal::IBuffer* zeroUB = alloc(16);
+    if (!zeroUB) return false;
+    const size_t outStride = pr.rawTessOutStride ? pr.rawTessOutStride : 16;
+    metal::IBuffer* spvOut = alloc((size_t)totalPatches * outputCP * outStride);
+    if (!spvOut) return false;
+    metal::IBuffer* patchOut = nullptr;
+    if (pr.rawTessHasPatchOut) {
+        const size_t ps = pr.rawTessPatchOutStride ? pr.rawTessPatchOutStride : 16;
+        patchOut = alloc((size_t)totalPatches * ps);
+        if (!patchOut) return false;
+    }
+    std::vector<uint16_t> fdata((size_t)totalPatches * (factorStride / 2), 0);
+    const float* dOuter = c.state.PatchDefaultOuter();
+    const float* dInner = c.state.PatchDefaultInner();
+    for (uint32_t p = 0; p < totalPatches; ++p) {
+        uint16_t* dst = fdata.data() + (size_t)p * (factorStride / 2);
+        if (pr.tessPatchType == 4) {
+            for (int i = 0; i < 4; ++i) dst[i] = FloatToHalfBits(dOuter[i]);
+            for (int i = 0; i < 2; ++i) dst[4 + i] = FloatToHalfBits(dInner[i]);
+        } else {
+            for (int i = 0; i < 3; ++i) dst[i] = FloatToHalfBits(dOuter[i]);
+            dst[3] = FloatToHalfBits(dInner[0]);
+        }
+    }
+    auto factorsSp = c.device->newBufferWithBytes(fdata.data(), fdata.size() * sizeof(uint16_t),
+                                                  metal::StorageMode::Shared);
+    if (!factorsSp) return false;
+    keep.push_back(factorsSp);
+    metal::IBuffer* factors = factorsSp.get();
+    uint32_t counts[2] = {inputCP, totalPatches};
+    auto indirectSp = c.device->newBufferWithBytes(counts, sizeof(counts),
+                                                   metal::StorageMode::Shared);
+    if (!indirectSp) return false;
+    keep.push_back(indirectSp);
+    // TCS compute pass.
+    {
+        auto ce = c.device->makeComputeEncoder();
+        if (!ce) return false;
+        ce->setPipeline(pr.appleTCSPipeline.get());
+        ce->setBuffer(zeroUB, 16);
+        if (pr.tessFactorSlot >= 0)
+            ce->setBuffer(factors, (uint32_t)pr.tessFactorSlot);
+        ce->setBuffer(spvOut, 28);
+        if (patchOut) ce->setBuffer(patchOut, 27);
+        ce->setBuffer(indirectSp.get(), 29);
+        ce->dispatchGroups3D(totalPatches, 1, 1, outputCP, 1, 1);
+        if (!ce->endAndCommit()) return false;
+    }
+    metal::PixelFormat colorFmts[8] = {};
+    uint32_t colorCount = target->colorCount();
+    if (colorCount == 0) colorCount = 1;
+    if (colorCount > 8) colorCount = 8;
+    for (uint32_t i = 0; i < colorCount; ++i) {
+        auto* ct = target->colorTexture(i);
+        colorFmts[i] = ct ? ct->pixelFormat() : metal::PixelFormat::Invalid;
+    }
+    auto pipe = c.device->makeTessPipeline(pr.appleTES.get(), "TGLMT_tes",
+                                           pr.appleFS.get(), "TGLMT_fs",
+                                           colorFmts[0], outputCP,
+                                           target->sampleCount(), colorFmts, colorCount,
+                                           (uint32_t)pr.tessSpacing, target->hasDepth(),
+                                           false /* raw TES đọc buffer, không stage_in */);
+    if (!pipe) { c.appleStats.noPipeline++; return false; }
+    metal::ClearColor cc{(double)c.clearColor[0], (double)c.clearColor[1],
+                         (double)c.clearColor[2], (double)c.clearColor[3]};
+    SyncTargetSamplePositions(c, target);
+    auto enc = c.device->makeRenderEncoderActions(target, pipe.get(), cc, 1.0,
+                                                   metal::LoadOp::Load, metal::LoadOp::Load);
+    if (!enc) { c.appleStats.miscFail++; return false; }
+    metal::Viewport vp{0, 0, (double)target->width(), (double)target->height(), 0, 1};
+    enc->setViewport(vp);
+    {
+        bool cullOn = c.state.IsEnabled(0x0B44 /*CULL_FACE*/);
+        uint32_t cullM = c.state.CullMode();
+        uint32_t frontF = c.state.FrontFace();
+        if (pr.tessVertexOrder == 1)
+            frontF = (frontF == 0x0900) ? 0x0901u : 0x0900u;
+        if (c.state.ClipOrigin() != 0x8CA2)
+            frontF = (frontF == 0x0900) ? 0x0901u : 0x0900u;
+        enc->setCullMode(cullOn, cullM, frontF);
+    }
+    if (pr.rawTessTesReadsInput) enc->setVertexBuffer(spvOut, 0, 22);
+    if (patchOut && pr.rawTessHasPatchIn) enc->setVertexBuffer(patchOut, 0, 20);
+    if (pr.tesFactorSlot >= 0) enc->setVertexBuffer(factors, 0, (uint32_t)pr.tesFactorSlot);
+    enc->setVertexBuffer(zeroUB, 0, 16);
+    enc->setFragmentBuffer(zeroUB, 0, 16);
+    enc->setTessellationFactorBuffer(factors, 0, 0);
+    enc->drawPatches(outputCP, 0, totalPatches);
+    if (!enc->endAndCommit()) return false;
+    return true;
+}
+
 static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* target,
                           GLenum mode, GLsizei count, bool indexed, GLenum indexType,
                           const void* indexData, size_t indexByteOff, GLuint eboId,
                           GLint baseVertex, GLint first, GLsizei inst,
                           GLuint baseInstance) {
     if (mode != 0x000E /*PATCHES*/) return false;
+    if (pr.rawTess) return AppleDrawTessRaw(c, pr, target, mode, count, indexed, inst);
     if (inst == 0) return true;
     if (inst < 0) return false;
     if (!pr.appleTCS || !pr.appleTCSPipeline || !pr.appleTES || !pr.appleFS) return false;

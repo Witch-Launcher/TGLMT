@@ -679,6 +679,9 @@ void glLinkProgram(GLuint p) {
     pr.tessVertexOrder = 0;
     pr.tessFactorSlot = -1; pr.tesFactorSlot = -1;
     pr.tessControlMSL.clear(); pr.tessEvalMSL.clear(); pr.tessSlots.clear();
+    pr.rawTess = false; pr.rawTessOutStride = 0; pr.rawTessPatchOutStride = 0;
+    pr.rawTessPatchInStride = 0; pr.rawTessHasPatchOut = false;
+    pr.rawTessHasPatchIn = false; pr.rawTessTesReadsInput = false;
     ShaderObject *vs = nullptr, *fs = nullptr, *tcs = nullptr, *tes = nullptr, *gsh = nullptr;
     bool hasV = false, hasF = false, hasTC = false, hasTE = false;
     pr.hasTessStages = false; pr.hasGeometryStage = false;
@@ -761,6 +764,174 @@ void glLinkProgram(GLuint p) {
     // link thay vì link OK nhưng vẽ sai/câm (trung thực, đúng nếp P6f).
     // Draw path cũng đã từ chối hasTessStages + PATCHES (trace-only, xem AppleDrawGL).
     if (pr.hasTessStages) {
+        // TCS/TES phải cùng một ABI. Nếu compile-time một stage đi raw còn
+        // stage kia fallback legacy (ví dụ TCS có input nhưng TES không), ép
+        // CẢ bốn stage về legacy trước khi link; trộn ABI sẽ bind sai buffer.
+        if (tcs && tes && tcs->conv.rawABI != tes->conv.rawABI) {
+            auto toLegacy = [&](ShaderObject* sh) -> bool {
+                if (!sh) return true;
+                GLSLConvertResult lr = ConvertGLSLtoMSL(sh->source, sh->type);
+                if (!lr.ok) {
+                    pr.infoLog = "error: legacy tess convert: " + lr.log;
+                    return false;
+                }
+                sh->conv = std::move(lr);
+                sh->msl = sh->conv.msl;
+                return true;
+            };
+            if (!toLegacy(vs) || !toLegacy(tcs) || !toLegacy(tes) || !toLegacy(fs))
+                return;
+            pr.vertexMSL = vs->msl;
+            pr.fragmentMSL = fs->msl;
+            pr.tessControlMSL = tcs->msl;
+            pr.tessEvalMSL = tes->msl;
+        }
+        // D-014 Phase 3: TCS/TES do SPIRV-Cross sinh (multi_patch_workgroup /
+        // raw_buffer_tese_input). Subset đầu: không resource, TCS không đọc
+        // input, domain triangles/quads. Shader ngoài subset đã fallback legacy
+        // ngay ở glCompileShader (adapter từ chối rõ).
+        if (tcs && tes && tcs->conv.rawABI && tes->conv.rawABI) {
+            if (!hasV || !hasF || !tcs->conv.isTessControl || !tes->conv.isTessEval) {
+                pr.infoLog = "error: raw tess cần đủ VS+TCS+TES+FS";
+                return;
+            }
+            const int patchType = tes->conv.tessPatchType;
+            if (patchType != 3 && patchType != 4) {
+                pr.infoLog = "error: raw tess chỉ hỗ trợ triangles/quads";
+                return;
+            }
+            const int minCP = (patchType == 4) ? 4 : 3;
+            const int outCP = tcs->conv.tessVertices;
+            if (outCP < minCP || outCP > 32) {
+                pr.infoLog = "error: raw tess layout(vertices=" + std::to_string(outCP) +
+                             ") ngoài " + std::to_string(minCP) + "..32";
+                return;
+            }
+            if (tcs->conv.tessOutStride != tes->conv.tessInStride) {
+                pr.infoLog = "error: raw tess TCS out/TES in stride lệch (" +
+                             std::to_string(tcs->conv.tessOutStride) + " vs " +
+                             std::to_string(tes->conv.tessInStride) + ")";
+                return;
+            }
+            if (tcs->conv.tessHasPatchOut != tes->conv.tessHasPatchIn ||
+                tcs->conv.tessPatchOutStride != tes->conv.tessPatchInStride) {
+                pr.infoLog = "error: raw tess patch out/in không khớp";
+                return;
+            }
+            std::string tcsMsl = tcs->conv.msl;
+            std::string tesMsl = tes->conv.msl;
+            if (patchType == 3) {
+                // SPIRV-Cross luôn phát MTLQuad... cho tess factor buffer; domain
+                // triangles cần MTLTriangle... (8B/patch thay vì 12B).
+                const std::string from = "MTLQuadTessellationFactorsHalf";
+                const std::string to = "MTLTriangleTessellationFactorsHalf";
+                for (size_t q = 0; (q = tcsMsl.find(from, q)) != std::string::npos;
+                     q += to.size())
+                    tcsMsl.replace(q, from.size(), to);
+                for (size_t q = 0; (q = tesMsl.find(from, q)) != std::string::npos;
+                     q += to.size())
+                    tesMsl.replace(q, from.size(), to);
+                // Triangle factor struct có insideTessellationFactor scalar;
+                // SPIRV-Cross phát [0] theo quad.
+                const std::string inFrom = ".insideTessellationFactor[0]";
+                const std::string inTo = ".insideTessellationFactor";
+                for (size_t q = 0; (q = tcsMsl.find(inFrom, q)) != std::string::npos;
+                     q += inTo.size())
+                    tcsMsl.replace(q, inFrom.size(), inTo);
+                for (size_t q = 0; (q = tesMsl.find(inFrom, q)) != std::string::npos;
+                     q += inTo.size())
+                    tesMsl.replace(q, inFrom.size(), inTo);
+            }
+            // TES raw buffer input: SPIRV-Cross không biết output control point
+            // count của TCS khi dịch riêng stage → `gl_PrimitiveID * 0`. Link
+            // biết N, thay bằng stride thật.
+            const std::string zeroStride = "spvIn[gl_PrimitiveID * 0]";
+            const std::string realStride =
+                "spvIn[gl_PrimitiveID * " + std::to_string(outCP) + "]";
+            for (size_t q = 0; (q = tesMsl.find(zeroStride, q)) != std::string::npos;
+                 q += realStride.size())
+                tesMsl.replace(q, zeroStride.size(), realStride);
+            // TES output → FS input: link theo tên như varying GL, không dựa
+            // location tạm 900 của Metal interstage.
+            {
+                std::vector<std::pair<int, int>> remap;
+                for (auto& o : tes->conv.outputs) {
+                    if (o.location < 0) continue;
+                    for (auto& fi : fs->conv.inputs) {
+                        if (fi.name != o.name || fi.location < 0) continue;
+                        if (fi.location != o.location)
+                            remap.push_back({o.location, fi.location});
+                        break;
+                    }
+                }
+                int sent = 2000;
+                for (auto& r : remap) {
+                    std::string from = "[[user(locn" + std::to_string(r.first) + ")]]";
+                    std::string mid = "[[user(locn" + std::to_string(sent++) + ")]]";
+                    size_t q = 0;
+                    while ((q = tesMsl.find(from, q)) != std::string::npos) {
+                        tesMsl.replace(q, from.size(), mid);
+                        q += mid.size();
+                    }
+                }
+                sent = 2000;
+                for (auto& r : remap) {
+                    std::string mid = "[[user(locn" + std::to_string(sent++) + ")]]";
+                    std::string to = "[[user(locn" + std::to_string(r.second) + ")]]";
+                    size_t q = 0;
+                    while ((q = tesMsl.find(mid, q)) != std::string::npos) {
+                        tesMsl.replace(q, mid.size(), to);
+                        q += to.size();
+                    }
+                }
+            }
+            if (c.device && !c.device->isNull()) {
+                std::string err;
+                pr.appleTCS = c.device->compileLibrary(tcsMsl, err);
+                if (!pr.appleTCS) {
+                    pr.infoLog = "error: raw MSL TCS compile: " + err +
+                                 "\n--- MSL head ---\n" + tcsMsl.substr(0, 1200);
+                    return;
+                }
+                pr.appleTCSPipeline =
+                    c.device->makeComputePipeline(pr.appleTCS.get(), "TGLMT_tcs");
+                if (!pr.appleTCSPipeline) {
+                    pr.infoLog = "error: raw TCS compute pipeline create failed";
+                    return;
+                }
+                pr.appleTES = c.device->compileLibrary(tesMsl, err);
+                if (!pr.appleTES) {
+                    pr.infoLog = "error: raw MSL TES compile: " + err +
+                                 "\n--- MSL head ---\n" + tesMsl.substr(0, 1200);
+                    return;
+                }
+                pr.appleFS = c.device->compileLibrary(fs->msl, err);
+                if (!pr.appleFS) {
+                    pr.infoLog = "error: raw MSL FS compile: " + err +
+                                 "\n--- MSL head ---\n" + fs->msl.substr(0, 1200);
+                    return;
+                }
+            }
+            pr.tessControlMSL = std::move(tcsMsl);
+            pr.tessEvalMSL = std::move(tesMsl);
+            pr.tessControlPoints = outCP;
+            pr.tessPatchType = patchType;
+            pr.tessSpacing = tes->conv.tessSpacing;
+            pr.tessVertexOrder = tes->conv.tessVertexOrder;
+            pr.tessFactorSlot = tcs->conv.tessFactorSlot;
+            pr.tesFactorSlot = tes->conv.tesFactorSlot;
+            pr.rawTess = true;
+            pr.rawTessOutStride = tcs->conv.tessOutStride;
+            pr.rawTessPatchOutStride = tcs->conv.tessPatchOutStride;
+            pr.rawTessPatchInStride = tes->conv.tessPatchInStride;
+            pr.rawTessHasPatchOut = tcs->conv.tessHasPatchOut;
+            pr.rawTessHasPatchIn = tes->conv.tessHasPatchIn;
+            pr.rawTessTesReadsInput = tes->conv.tessInStride > 0;
+            pr.linked = true; ++pr.linkGen;
+            pr.reflectionComplete = true;
+            BuildUniformSpecMap(pr);
+            return;
+        }
         // P-Tess T3/T4a: triangles, TCS=compute, TES=post-tess vertex. Subset đầu
         // tiên chưa có VS prepass (VS attribute → TCS in) và chưa bind uniform/
         // sampler trong tess path — fail RÕ tại link thay vì vẽ sai/câm.

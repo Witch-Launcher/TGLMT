@@ -781,20 +781,25 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     return false;
 #else
     if (!out) return false;
-    if (stage != 0x8B31u && stage != 0x8B30u && stage != 0x91B9u) {
-        if (error) *error = "SPIR-V path chỉ hỗ trợ vertex/fragment/compute";
+    if (stage != 0x8B31u && stage != 0x8B30u && stage != 0x91B9u &&
+        stage != 0x8E88u && stage != 0x8E87u) {
+        if (error) *error = "SPIR-V path chỉ hỗ trợ vertex/fragment/compute/tess";
         return false;
     }
     const bool isVertex = stage == 0x8B31u;
     const bool isCompute = stage == 0x91B9u;
     const bool isFragment = stage == 0x8B30u;
+    const bool isTessControl = stage == 0x8E88u;
+    const bool isTessEval = stage == 0x8E87u;
     EnsureGlslang();
 
     const std::string src = NormalizeVersion(glsl);
     GlslEnv env = DetectGlslEnv(src);
     EShLanguage lang = isVertex ? EShLangVertex
                      : isCompute ? EShLangCompute
-                                 : EShLangFragment;
+                     : isTessControl ? EShLangTessControl
+                     : isTessEval ? EShLangTessEvaluation
+                                  : EShLangFragment;
     std::string text = DedupeIdenticalUniformBlocks(src);
     text = DedupeIdenticalFunctions(text);
     if (text.empty() || text.back() != '\n') text += '\n';
@@ -806,7 +811,11 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         glslang::TShader shader(lang);
         const char* strings[1] = {text.c_str()};
         int lengths[1] = {(int)text.size()};
-        const char* names[1] = {isVertex ? "vertex" : isCompute ? "compute" : "fragment"};
+        const char* names[1] = {isVertex ? "vertex"
+                               : isCompute ? "compute"
+                               : isTessControl ? "tess_control"
+                               : isTessEval ? "tess_evaluation"
+                                            : "fragment"};
         shader.setStringsWithLengthsAndNames(strings, lengths, names, 1);
         shader.setSourceEntryPoint("main");
         shader.setEntryPoint("main");
@@ -851,6 +860,12 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     mo.msl_version = CompilerMSL::Options::make_msl_version(2, 2);
     mo.argument_buffers = false;
     mo.enable_point_size_builtin = true;
+    // D-014 Phase 3: TCS chạy như compute kernel. multi_patch_workgroup loại
+    // stage_in và dùng spvIn/spvOut/spvIndirectParams/spvTessLevel (buffer
+    // 22/28/29/26). TES dùng raw buffer input (spvIn 22, spvPatchIn 20) thay
+    // cho [[stage_in]]; engine bind buffer TCS output vào đúng slot.
+    if (isTessControl) mo.multi_patch_workgroup = true;
+    if (isTessEval) mo.raw_buffer_tese_input = true;
     msl.set_msl_options(mo);
 
     ShaderResources res = msl.get_shader_resources();
@@ -884,6 +899,34 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     sortByName(res.storage_buffers);
     sortByName(res.push_constant_buffers);
     sortByName(res.atomic_counters);
+
+    // D-014 Phase 3 subset: raw tess trước hết chỉ nhận shader không resource
+    // (không UBO/SSBO/atomic/sampler/image/plain uniform). Shader tess có
+    // resource quay về converter legacy để không hồi quy T4b.
+    if (isTessControl || isTessEval) {
+        const bool hasRes = !res.uniform_buffers.empty() ||
+                            !res.storage_buffers.empty() ||
+                            !res.atomic_counters.empty() ||
+                            !res.sampled_images.empty() ||
+                            !res.storage_images.empty() ||
+                            !res.separate_images.empty() ||
+                            !res.separate_samplers.empty() ||
+                            !res.push_constant_buffers.empty() ||
+                            text.find("uniform ") != std::string::npos;
+        if (hasRes) {
+            if (error) *error = "tess raw: resource/uniform chưa hỗ trợ (dùng legacy)";
+            return false;
+        }
+        // `gl_in`/`gl_out` (control-point position do TCS sinh) và clip
+        // distance cần đường legacy đã kiểm chứng cull/depth/clip. Raw Phase 3
+        // trước hết chỉ nhận T4a: TCS sinh varying riêng, TES dựng position.
+        if (text.find("gl_in") != std::string::npos ||
+            text.find("gl_out") != std::string::npos ||
+            text.find("gl_ClipDistance") != std::string::npos) {
+            if (error) *error = "tess raw: gl_in/gl_out/clip chưa hỗ trợ (dùng legacy)";
+            return false;
+        }
+    }
 
     // D-013b: path SPIR-V là duy nhất — SSBO/atomic/image KHÔNG bị từ chối
     // nữa. SPIRV-Cross phát MSL đầy đủ cho cả ba (device T* / device
@@ -948,12 +991,13 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
             // glBindFragDataLocation/thứ tự khai báo.
             seedTempLocations(res.stage_outputs);
         } else if (res.stage_outputs.size() == 1) {
-            // 1 output không layout: Metal mặc định color(0) — giữ 0 (không thể
-            // color(900): Metal giới hạn 0..7). Link path tính srcColor=0.
+            // 1 output không layout: fragment dùng color(0) (Metal giới hạn
+            // 0..7). TES là vertex stage → vẫn dùng 900 tạm như varying để
+            // link khớp tên với FS input, rồi rewrite location cuối.
             auto el = explicitLocs.find(res.stage_outputs[0].name);
             int loc = (el != explicitLocs.end() && el->second.location >= 0)
                           ? el->second.location
-                          : 0;
+                          : (isTessEval ? kTempLocBase : 0);
             msl.set_decoration(res.stage_outputs[0].id, spv::DecorationLocation,
                                (uint32_t)loc);
         }
@@ -1013,6 +1057,8 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         spirv_cross::MSLResourceBinding rb;
         rb.stage = isVertex ? spv::ExecutionModelVertex
                    : isCompute ? spv::ExecutionModelGLCompute
+                   : isTessControl ? spv::ExecutionModelTessellationControl
+                   : isTessEval ? spv::ExecutionModelTessellationEvaluation
                                : spv::ExecutionModelFragment;
         rb.desc_set = 0;
         rb.binding = (uint32_t)b.spirvBinding;
@@ -1023,6 +1069,8 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     const spv::ExecutionModel stageModel =
         isVertex ? spv::ExecutionModelVertex
         : isCompute ? spv::ExecutionModelGLCompute
+        : isTessControl ? spv::ExecutionModelTessellationControl
+        : isTessEval ? spv::ExecutionModelTessellationEvaluation
                     : spv::ExecutionModelFragment;
     for (size_t k = 0; k < res.sampled_images.size(); ++k) {
         auto& r = res.sampled_images[k];
@@ -1166,6 +1214,15 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         return false;
     };
     for (auto& p : params) {
+        // D-014 Phase 3: buffer I/O nội bộ do SPIRV-Cross sinh cho tess không
+        // phải uniform rời; giữ nguyên param và slot.
+        if ((isTessControl || isTessEval) &&
+            (p.name == "spvOut" || p.name == "spvIn" ||
+             p.name == "spvPatchOut" || p.name == "spvPatchIn" ||
+             p.name == "spvTessLevel" || p.name == "spvIndirectParams")) {
+            kept.push_back(p.text);
+            continue;
+        }
         bool isUniform = false;
         int bi = bufferIndex(p.attr);
         if (bi >= 0) {
@@ -1329,9 +1386,21 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     mslText.insert(insertAt, structDecl);
 
     // ---- rename entry/struct ----
-    const char* entryName = isVertex ? "TGLMT_vs" : isCompute ? "TGLMT_cs" : "TGLMT_fs";
-    mslText = ReplaceWord(mslText, "main0_out", isVertex ? "TGLMT_VOut" : "TGLMT_FOut");
-    mslText = ReplaceWord(mslText, "main0_in", isVertex ? "TGLMT_VIn" : "TGLMT_FIn");
+    const char* entryName = isVertex ? "TGLMT_vs"
+                          : isCompute ? "TGLMT_cs"
+                          : isTessControl ? "TGLMT_tcs"
+                          : isTessEval ? "TGLMT_tes"
+                                       : "TGLMT_fs";
+    const char* outStruct = isVertex ? "TGLMT_VOut"
+                          : isTessControl ? "TGLMT_TCOut"
+                          : isTessEval ? "TGLMT_TEOut"
+                                       : "TGLMT_FOut";
+    const char* inStruct = isVertex ? "TGLMT_VIn"
+                         : isTessControl ? "TGLMT_TCIn"
+                         : isTessEval ? "TGLMT_TEIn"
+                                      : "TGLMT_FIn";
+    mslText = ReplaceWord(mslText, "main0_out", outStruct);
+    mslText = ReplaceWord(mslText, "main0_in", inStruct);
     mslText = ReplaceWord(mslText, "main0", entryName);
 
     // ---- thân hàm: rewrite uniform identifier ----
@@ -1383,6 +1452,43 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     out->rawABI = true;
     out->uniformBufferSize = uniformBytes;
     out->fragStructOutputs = out->msl.find("[[color(") != std::string::npos;
+    out->isTessControl = isTessControl;
+    out->isTessEval = isTessEval;
+    if (isTessControl) {
+        out->tessVertices = (int)msl.get_execution_mode_argument(
+            spv::ExecutionModeOutputVertices, 0);
+        if (out->tessVertices <= 0) {
+            if (error) *error = "tess raw: TCS thiếu layout(vertices=N)";
+            return false;
+        }
+        out->tessFactorSlot =
+            out->msl.find("spvTessLevel [[buffer(26)]]") != std::string::npos ? 26 : -1;
+        out->tessHasPatchOut =
+            out->msl.find("spvPatchOut [[buffer(27)]]") != std::string::npos;
+        // TCS đọc input per-vertex (gl_in / in T x[]) cần VS capture; raw
+        // Phase 3 chưa nối capture → fallback legacy.
+        if (out->msl.find("spvIn [[buffer(22)]]") != std::string::npos) {
+            if (error) *error = "tess raw: TCS input cần VS capture (dùng legacy)";
+            return false;
+        }
+    }
+    if (isTessEval) {
+        const auto& bits = msl.get_execution_mode_bitset();
+        if (bits.get(spv::ExecutionModeTriangles)) out->tessPatchType = 3;
+        else if (bits.get(spv::ExecutionModeQuads)) out->tessPatchType = 4;
+        else if (bits.get(spv::ExecutionModeIsolines)) out->tessPatchType = 2;
+        if (out->tessPatchType != 3 && out->tessPatchType != 4) {
+            if (error) *error = "tess raw: chỉ hỗ trợ domain triangles/quads";
+            return false;
+        }
+        if (bits.get(spv::ExecutionModeSpacingFractionalEven)) out->tessSpacing = 1;
+        else if (bits.get(spv::ExecutionModeSpacingFractionalOdd)) out->tessSpacing = 2;
+        if (bits.get(spv::ExecutionModeVertexOrderCw)) out->tessVertexOrder = 1;
+        out->tesFactorSlot =
+            out->msl.find("spvTessLevel [[buffer(26)]]") != std::string::npos ? 26 : -1;
+        out->tessHasPatchIn =
+            out->msl.find("spvPatchIn [[buffer(20)]]") != std::string::npos;
+    }
 
     // Hàm điền chung cho varyings/attributes.
     auto fillIO = [&](const Resource& r, std::vector<GLSLVar>& dst, int ordinal) {
@@ -1426,6 +1532,32 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
             }
         }
     }
+    // D-014 Phase 3: kích thước struct TCS out / TES in do SPIRV-Cross sinh.
+    // Per-vertex và per-patch là 2 struct riêng (buffer 28/22 và 27/20); tính
+    // layout theo đúng thứ tự resource và kiểu MSL đã phát.
+    if (isTessControl || isTessEval) {
+        auto strideOf = [&](const auto& rs, bool patch) -> size_t {
+            size_t off = 0, al = 1;
+            for (auto& r : rs) {
+                const bool isPatch = msl.has_decoration(r.id, spv::DecorationPatch);
+                if (isPatch != patch) continue;
+                SizeAlign sa = LayoutOf(msl, msl.get_type(r.base_type_id));
+                if (!sa.ok || sa.size == 0) continue;
+                off = AlignUp(off, sa.align);
+                off += sa.size;
+                if (sa.align > al) al = sa.align;
+            }
+            return off ? AlignUp(off, al) : 0;
+        };
+        if (isTessControl) {
+            out->tessOutStride = strideOf(res.stage_outputs, false);
+            out->tessPatchOutStride = strideOf(res.stage_outputs, true);
+        } else {
+            out->tessInStride = strideOf(res.stage_inputs, false);
+            out->tessPatchInStride = strideOf(res.stage_inputs, true);
+        }
+    }
+
     if (finalLocs) {
         for (auto& v : out->inputs) {
             for (auto& fv : finalLocs->inputs)

@@ -5,6 +5,80 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 
 ---
 
+## Session 2026-11-27 — D-014 Phase 3: TCS/TES qua SPIR-V (subset raw + fallback)
+
+### Đã làm (file:line)
+- **Adapter raw tess** (`src/gl/glsl_to_msl_spirv.cpp`): nhận stage `0x8E88`
+  TCS / `0x8E87` TES; entry `TGLMT_tcs`/`TGLMT_tes`; TCS
+  `msl_options.multi_patch_workgroup=true`, TES
+  `msl_options.raw_buffer_tese_input=true`; struct rename `TGLMT_TCOut/TCIn`,
+  `TGLMT_TEOut/TEIn`; `stageModel`/`MSLResourceBinding::stage` đúng
+  TessellationControl/Evaluation; giữ internal params `spvOut`, `spvIn`,
+  `spvPatchOut`, `spvPatchIn`, `spvTessLevel`, `spvIndirectParams` khỏi bị coi
+  là plain uniform; tính `tessOutStride`/`tessPatchOutStride`/`tessInStride`/
+  `tessPatchInStride` từ `base_type_id` + `spv::DecorationPatch`; seed output
+  TES không explicit location = **900** để khớp FS.
+- **Subset guard**: reject (fallback legacy) isolines; resource/uniform trong
+  TCS/TES; TCS đọc input VS capture; source có `gl_in`/`gl_out`/
+  `gl_ClipDistance`. Lý do: cull/depth/MRT/clip cần đường legacy đã kiểm chứng;
+  raw Phase 3 trước hết chỉ nhận T4a (TCS sinh varying riêng, TES dựng position).
+- **Link** (`src/gl/gl_program.cpp`): raw tess branch; mixed raw/legacy ⇒
+  recompile **cả VS/TCS/TES/FS** legacy; patch factor quad→triangle
+  (`MTLTriangleTessellationFactorsHalf`, `.insideTessellationFactor` scalar);
+  patch TES `spvIn[gl_PrimitiveID * 0]` → `* N`; remap TES output → FS input
+  `[[user(locnN)]]` theo tên (sentinel 2000 hai pha); set `rawTess*` fields.
+- **Draw** (`src/gl/gl_apple_draw.cpp`): `AppleDrawTessRaw` trước
+  `AppleDrawTess`; non-indexed `GL_PATCHES`; TCS dispatch
+  `(totalPatches,1,1)` threads `(outputCP,1,1)`; bind zero UB 16, factor 26,
+  `spvOut` 28, `spvPatchOut` 27, indirect 29; TES bind `spvIn` 22,
+  `spvPatchIn` 20, factor 26, `usesStageIn=false`;
+  `drawPatches(outputCP,0,totalPatches)`.
+- **Fallback FS atomic** (`src/gl/gl_shader.cpp`): thêm lỗi
+  `atomic_uint binding is too large` vào `legacyErr` để FS quay về converter cũ
+  (glslang default limit thấp; test `test_tess_vs_capture_apple` binding 3).
+- **Test mới** `tests/unit/test_tess_spirv_raw.cpp`: entry, buffer 22/26/28/29,
+  patch 20/27, stride 8/16, factor slot, link `rawTess`, patch triangle,
+  `spvIn[gl_PrimitiveID * 3]`.
+
+### Kiểm chứng (test ID + output thật)
+- `ctest --test-dir build-work -j8`: **219/219 PASS**, `Total Test time
+  (real) = 57.23 sec` — nhãn `REFERENCE_ONLY` (Null backend).
+- `test_tess_spirv_raw`: PASS.
+- `test_tess_draw_apple` raw E2E trên macOS GPU: `mid=(255,0,0,255)` →
+  `test_tess_draw_apple PASS (GL tessellation via Metal drawPatches)` — nhãn
+  `OTHER_GPU`.
+- 11 test tess compile standalone với `build-metal-lib`, chạy macOS GPU:
+  `test_tess_draw_apple`, `test_tess_patch_apple`, `test_tess_quad_apple`,
+  `test_tess_tri_cp_apple`, `test_tess_spacing_apple`, `test_tess_cull_apple`,
+  `test_tess_mrt_msaa_depth_apple`, `test_tess_vs_capture_apple`,
+  `test_tess_clip_distance_apple`, `test_tess_instance_id_apple`,
+  `test_tess_gl_in_basevertex_apple` — **11/11 PASS**.
+- Fallback evidence: `test_tess_vs_capture_apple` log
+  `TGLMT legacy fallback (stage 0x8B30): ... atomic_uint binding is too large`
+  rồi PASS; `test_tess_cull_apple` `ccw=1(255,0,0) cw=0(0,0,0)`;
+  `test_tess_clip_distance_apple` `left=(0,0,255) right=(255,0,0)`.
+- `build-work` và `build-metal-lib` rebuild PASS.
+
+### Trạng thái
+- `PARTIALLY_IMPLEMENTED`: raw TCS/TES subset (không resource, không
+  `gl_in`/`gl_out`/clip); `EMULATED` đường legacy cho phần còn lại.
+- `NOT_VERIFIED`: raw tess trên A11; resource/VS capture/`gl_in`/`gl_out`/
+  clip trong raw; Iris shaderpack thật.
+
+### Blocker
+1. Volume `/Volumes/project` còn ~2.6GB — không build full test suite
+   `TGLMT_APPLE_METAL=ON`; dùng `build-metal-lib` + test standalone.
+2. Thiếu thiết bị A11 + Iris pack.
+
+### Bước tiếp theo
+1. D14.7b: mở raw tess cho UBO/SSBO/sampler/image/atomic/plain uniform, VS
+   capture, `gl_out`/`gl_in`, clip distance; bỏ dần fallback legacy.
+2. Raw FS atomic binding: nâng resource limit glslang hoặc giữ fallback có
+   kiểm soát; tránh mixed FS raw + TCS/TES legacy.
+3. Chạy lại toàn bộ test tess + `ctest`; chạy Iris + A11.
+
+---
+
 ## Session 2026-11-27 — D-014: hybrid ABI, re-emit MSL lúc link, fallback legacy/compat
 
 ### Đã làm (file:line)

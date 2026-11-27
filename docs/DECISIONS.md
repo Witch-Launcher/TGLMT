@@ -449,6 +449,27 @@ block; entry `TGLMT_cs`, `localSize` đọc từ execution mode. Link
 raw. Compute không có location nên không re-emit. Nếu adapter lỗi, compute quay
 về converter cũ (không fail cứng).
 
+**Phase 3 raw tess subset (2026-11-27).** TCS/TES core ≥330 đi SPIR-V khi
+thỏa subset; ngoài subset fallback cả VS/TCS/TES/FS về converter cũ:
+- TCS dùng `msl_options.multi_patch_workgroup = true`, entry `TGLMT_tcs`;
+  buffer nội bộ SPIRV-Cross: `spvIn` 22, `spvPatchOut` 27, `spvOut` 28,
+  `spvTessLevel` 26, `spvIndirectParams` 29.
+- TES dùng `msl_options.raw_buffer_tese_input = true`, entry `TGLMT_tes`;
+  `spvIn` 22, `spvPatchIn` 20, factor 26; không `[[stage_in]]`.
+- Adapter tính `tessOutStride`/`tessPatchOutStride`/`tessInStride`/
+  `tessPatchInStride` từ `base_type_id` + `spv::DecorationPatch`; TCS quad
+  factor phải patch sang `MTLTriangleTessellationFactorsHalf` + inside scalar;
+  TES `spvIn[gl_PrimitiveID * 0]` → `* N`; TES output → FS input remap theo tên.
+- Raw tess yêu cầu **cả TCS và TES raw**; một stage raw/một legacy ⇒
+  recompile cả 4 stage legacy.
+- Subset hiện tại **reject** (fallback legacy): isolines; resource/uniform
+  trong TCS/TES; TCS đọc input VS capture; source có `gl_in`/`gl_out`/
+  `gl_ClipDistance`; FS lỗi atomic binding vượt limit glslang.
+- `AppleDrawTessRaw`: non-indexed `GL_PATCHES`; TCS dispatch
+  `(totalPatches,1,1)` threads `(outputCP,1,1)`; bind zero UB 16, factor 26,
+  `spvOut` 28, `spvPatchOut` 27, indirect 29; TES bind `spvIn` 22,
+  `spvPatchIn` 20, factor 26; `drawPatches(outputCP,0,totalPatches)`.
+
 **D14.5b — separate sampler KHÔNG áp dụng cho desktop GL.** `uniform sampler s;`
 và `uniform texture2D t;` là cú pháp Vulkan GLSL/HLSL; glslang từ chối ở desktop
 GLSL (`unexpected IDENTIFIER`). Desktop GL dùng combined `sampler2D` +
@@ -468,7 +489,13 @@ GLSL (`unexpected IDENTIFIER`). Desktop GL dùng combined `sampler2D` +
 - 70 file MSL (35 VS + 35 FS) từ corpus sau re-emit location cuối:
   **70/70 compile bằng `xcrun -sdk macosx metal -x metal -std=metal3.0`**.
 - `build-metal-lib` (`TGLMT_APPLE_METAL=ON`, tests OFF): build thư viện PASS.
+- **Phase 3 raw tess:** `test_tess_spirv_raw` PASS; `test_tess_draw_apple` raw
+  E2E PASS trên macOS (`OTHER_GPU`, pixel giữa đỏ); 11 test tess
+  (`draw/patch/quad/tri_cp/spacing/cull/mrt_msaa_depth/vs_capture/clip/
+  instance_id/gl_in_basevertex`) PASS trên macOS; `ctest -j8` build-work
+  **219/219 PASS** — nhãn `REFERENCE_ONLY`.
 - **NOT_VERIFIED:** chạy pipeline/GPU trên A11 thật; Iris shaderpack thật;
   dual-source blending thật; storage image/atomic binding trong draw path
   (reflection đã có, draw chưa dùng hết); compute đặc biệt (specialization
-  constant local size, shared memory/barrier phức tạp) chưa phủ test.
+  constant local size, shared memory/barrier phức tạp) chưa phủ test; raw tess
+  cho resource/VS capture/`gl_in`/`gl_out`/clip chưa làm (fallback legacy).
