@@ -2,6 +2,7 @@
 // Spec §7 (Programs). Metal: newLibraryWithSource(MSL) + newRenderPipelineState.
 #include "tglmt/gl46.h"
 #include "tglmt/Context.h"
+#include "tglmt/GLSLToMSLSpirv.h"
 #include "tglmt/glsl_type.h"
 #include "tglmt/GeometryEmulation.h"
 #include <algorithm>
@@ -1454,6 +1455,7 @@ void glLinkProgram(GLuint p) {
         if (srcColor >= 0) pr.fragmentMSL = RewriteColorIndex(pr.fragmentMSL, srcColor, dstColor);
         pr.fragOutputs.push_back({o.name, loc, GlslTypeToGLEnum(o.glslType), outIdx});
         o.location = loc; // để debug/reflection phía sau
+        if (fsC.rawABI) o.index = (int)outIdx; // raw: re-emit cần index cuối
     }
     if (fsC.outputs.size() == 1 && !pr.fragOutputs.empty() && pr.fragOutputs[0].location > 0)
         pr.fragmentMSL = WrapSingleFragColor(pr.fragmentMSL, fsC.outputs[0].mslType,
@@ -1682,6 +1684,30 @@ void glLinkProgram(GLuint p) {
                     fprintf(stderr,
                             "[TGLMT] tintprog#%d prog=%u %s off=%zu size=%zu loc=%d vs=%d\n",
                             nTintProg, p, e.name.c_str(), e.offset, e.size, e.loc, (int)e.isVS);
+        }
+    }
+    // D-014: raw path — re-emit MSL từ SPIR-V với location cuối do link quyết
+    // định. Thay kết quả RewriteLocns/RewriteColorIndex/WrapSingleFragColor ở
+    // trên (các bước đó vẫn chạy cho legacy; raw bỏ bản text cũ).
+    if (vsC.rawABI || fsC.rawABI) {
+        std::string err;
+        if (vsC.rawABI && vs) {
+            GLSLConvertResult re;
+            if (!ReemitMSLFromSpirv(vs->source, vsC.spirv, 0x8B31, vsC, &re, &err)) {
+                pr.linked = false;
+                pr.infoLog = "error: re-emit MSL VS: " + err;
+                return;
+            }
+            pr.vertexMSL = re.msl;
+        }
+        if (fsC.rawABI && fs && hasV) {
+            GLSLConvertResult re;
+            if (!ReemitMSLFromSpirv(fs->source, fsC.spirv, 0x8B30, fsC, &re, &err)) {
+                pr.linked = false;
+                pr.infoLog = "error: re-emit MSL FS: " + err;
+                return;
+            }
+            pr.fragmentMSL = re.msl;
         }
     }
     pr.linked = true; ++pr.linkGen;

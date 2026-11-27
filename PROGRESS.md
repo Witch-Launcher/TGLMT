@@ -5,6 +5,201 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 
 ---
 
+## Session 2026-11-27 — D-014: hybrid ABI, re-emit MSL lúc link, fallback legacy/compat
+
+### Đã làm (file:line)
+- **ABI hybrid** (`include/tglmt/GLSLConverter.h`): `GLSLVar` thêm
+  `mslBufferSlot/mslTextureSlot/mslSamplerSlot/mslSize/mslStride/isSeparateSampler`;
+  `GLSLBlock` thêm `mslBufferSlot`; `GLSLConvertResult` thêm `rawABI/spirv`.
+  Plain uniform → slot 16; UBO/SSBO/atomic → 17+; texture/sampler raw.
+- **Adapter** (`src/gl/glsl_to_msl_spirv.cpp`):
+  - `NormalizeVersion` (`glsl_to_msl_spirv.cpp:47`): đưa `#version` đầu tiên lên đầu, bỏ
+    `#version` lặp trong include; xử lý Blaze3D prepend define.
+  - `DedupeIdenticalFunctions` (`glsl_to_msl_spirv.cpp:189`): bỏ function trùng byte-identical
+    (`rendertype_end_portal.vsh` import `projection.glsl` 2 lần).
+  - `ConvertImpl` nhận `prebuiltSpirv` + `finalLocs`; public wrapper
+    `ReemitMSLFromSpirv` (`glsl_to_msl_spirv.cpp:1910`).
+  - Reflection raw: `mslBufferSlot=16` cho plain uniform, `mslTextureSlot`/
+    `mslSamplerSlot` cho sampler, `mslBufferSlot` cho block, image/atomic
+    explicit slot; image/sampler tách/atomic có `MSLResourceBinding` tường minh.
+  - Dual-source: dùng `v.location` nguồn thay vì location autoMap; re-emit hạ
+    `[[color(N), index(I)]]` → `[[color(N+I)]]`.
+  - **Binding raw duy nhất** (`glsl_to_msl_spirv.cpp:984-1090`): block
+    `100000+slot`, sampled image `200000+k`, storage image `300000+k`,
+    separate sampler `310000+k`, atomic `320000+k`. Trước đó SSBO và atomic
+    cùng `layout(binding=0)` đè nhau: block mất slot, atomic mất param, image
+    trùng `texture(0)` với sampler.
+  - **Image tách dùng `storage_images`** (OpenGL) thay vì `separate_images`
+    (Vulkan) — trước đó `out->images` rỗng.
+  - **Atomic counter**: SPIRV-Cross không phát parameter; adapter chèn
+    `device atomic_uint& name [[buffer(N)]]` + bỏ cast `(thread atomic_uint*)`
+    (`glsl_to_msl_spirv.cpp:1870+`), giữ `atomicSlots` từ reflection.
+- **Link re-emit** (`src/gl/gl_program.cpp:1689+`): sau khi tính location cuối,
+  gọi `ReemitMSLFromSpirv` cho VS/FS raw, ghi đè `pr.vertexMSL`/`pr.fragmentMSL`;
+  set `o.index = outIdx` cho FS raw. Legacy/compute/tess giữ nguyên.
+- **Fallback** (`src/gl/gl_shader.cpp:93`): VS/FS core ≥330 → SPIR-V; legacy
+  (<330), compatibility, `subroutine`, compute/tess, `TGLMT_SPIRV_SHADER=0` →
+  converter cũ. Lỗi shader thật không fallback.
+- **Test corpus** (`tests/integration/test_mc_corpus.cpp`): `PORTAL_LAYERS`
+  được inject cho cả biến thể base (Blaze3D runtime define, không phải macro
+  điều kiện).
+
+### Kiểm chứng (test ID + output thật)
+- `ctest -j8` trong `build-work` (Debug, Null, `TGLMT_GLSLANG_SPIRV_CROSS=ON`):
+  **217/217 PASS**, `Total Test time (real) = 48.97 sec` — nhãn `REFERENCE_ONLY`.
+- `test_mc_corpus`: `pairs=35 ok=35 variants=40 convertFail=0 linkFail=0
+  post=9/9` → PASS.
+- `test_mc_terrain_ubo_real`: PASS (Fog 48/Globals 64/ChunkSection 96/Projection
+  64; atlas ROW_LENGTH/SKIP đúng).
+- `test_dual_source`: PASS; `test_subroutine_api`: PASS;
+  `test_compute_query_indirect`: PASS; `test_uniform_loc_reflection`: PASS.
+- `test_raw_abi_slots`: PASS — plain uniform slot 16, sampler 0, SSBO 17,
+  image 1, atomic 18; engine `fsShaderBlocks`/`fsImages`/`fsAtomics` khớp raw;
+  MSL compile bằng `xcrun metal` OK.
+- 70 MSL (35 VS + 35 FS) từ corpus sau re-emit location cuối:
+  **70/70 compile `xcrun -sdk macosx metal -x metal -std=metal3.0`** (chạy lại
+  sau fix binding raw).
+- `build-metal-lib` (`TGLMT_APPLE_METAL=ON`, tests OFF): build thư viện PASS.
+
+### NOT_VERIFIED
+- Chưa chạy pipeline/GPU trên **A11 thật**; mọi kết quả trên là `REFERENCE_ONLY`
+  (Null) hoặc `OTHER_GPU` (Metal compiler macOS, chưa chạy GPU).
+- Chưa có shaderpack **Iris thật**; mới có corpus vanilla 26.1.2 + test tự viết.
+- Dual-source blending thật trên Metal, separate sampler/image/atomic binding
+  trong draw path: reflection có, draw path chưa dùng hết.
+- Argument buffer fallback >31 buffer chưa làm; A11 tier 1 giới hạn sampler 16.
+
+### Blocker
+1. Volume `/Volumes/project` đầy (2.6GB free) — không build full test suite với
+   `TGLMT_APPLE_METAL=ON`; đã xoá `build-metal`/`build-ios-pkg`.
+2. Thiếu thiết bị A11 + Iris pack để chuyển nhãn `NOT_VERIFIED`.
+
+### Bước tiếp theo
+1. Phase 2: compute qua SPIR-V (adapter + `gl_program.cpp` compute path).
+2. Phase 3: TCS/TES qua SPIR-V; GS vẫn emulation.
+3. Draw path dùng `mslTextureSlot`/`mslSamplerSlot`/`mslBufferSlot` cho image/
+   atomic/separate sampler.
+4. Argument buffer fallback khi >31 buffer; báo `HARDWARE_LIMITED` khi vượt
+   sampler 16/texture 96.
+5. Chạy corpus Iris + pixel trên A11.
+
+---
+
+## Session 2026-11-23 — D-013b: SPIR-V là đường duy nhất cho VS/FS, bỏ fallback tự viết khỏi runtime
+
+### Đã làm (file:line)
+- **Bỏ fallback converter tự viết khỏi runtime** (`src/gl/gl_shader.cpp:92-141`):
+  `glCompileShader` cho VS/FS chỉ đi `ConvertGLLSLtoMSLSpirv()`; adapter từ chối
+  → `COMPILE_STATUS=false` + infoLog chi tiết (không còn im lặng rơi về
+  `ConvertGLSLtoMSL`). `TGLMT_SPIRV_SHADER=0` giờ báo lỗi rõ thay vì quay lại
+  converter cũ. Converter tự viết (`glsl_to_msl.cpp`) không còn được gọi từ
+  runtime VS/FS (chỉ còn dùng cho TCS/TES/GS/compute + tool debug).
+- **Adapter mở rộng** (`src/gl/glsl_to_msl_spirv.cpp`), các dạng shader pack
+  Iris/Minecraft hay dùng không còn bị từ chối:
+  - image thuần (image2D/uimage/iimage): reflection `out->images` +
+    `imageAccess` từ DecorationNonWritable/NonReadable, `imageBinding` từ
+    layout binding (`glsl_to_msl_spirv.cpp:1506-1555`);
+  - atomic counter: reflection `out->atomicCounters` + `atomicSlots` (slot bóc
+    từ `[[buffer(N)]]` trong MSL, offset scan từ `layout(offset=)`
+    `glsl_to_msl_spirv.cpp:1557-1615`);
+  - SSBO không còn bị từ chối sớm — `res.storage_buffers` đi đường block chung
+    (`glsl_to_msl_spirv.cpp:829-830`, `blockSlots` `isStorage=true`);
+  - sampler1D: không còn từ chối — `is1D=true` approx texture2d như converter
+    cũ (`glsl_to_msl_spirv.cpp:1408-1416`);
+  - struct-bool/mảng-bool uniform: không còn từ chối (`glsl_to_msl_spirv.cpp:958-966`);
+  - **MSL 2.2** thay vì 2.0 (`glsl_to_msl_spirv.cpp:705-710`): textureQueryLod
+    giờ phát `calculate_unclamped_lod` (MSL 2.0 bị SPIRV-Cross từ chối).
+- Build: thư viện + 12 test shader/regression pass (chi tiết dưới). Không tạo
+  build dir trong repo (disk full — build ở /var/folders temp).
+
+### Kiểm chứng (test ID + output thật)
+- `test_shader_corpus`: 7/7 convert + Metal-compile PASS
+- `test_glsl_coverage`: 324/324 feature PASS (4 N/A geometry)
+- `test_glsl_legacy_syntax`, `test_glsl_builtin_lang`, `test_glsl_builtin_legacy`,
+  `test_glsl_builtin_final`, `test_glsl_builtin_fn_math`, `test_glsl_builtin_fn_texture`,
+  `test_glsl_builtin_modern_io`: PASS (exit 0)
+- `test_regression_shader_semantics`: PASS (R4 textureQueryLod giờ sinh
+  calculate_unclamped_lod qua MSL 2.2)
+- `test_core_program_framebuffer_query`, `test_core_uniform_entrypoints`,
+  `test_regression_uniform_transpose`: PASS
+- Corpus Minecraft 79 shader (`tests/corpus/mc-26.1.2-shaders`): **79/79 OK,
+  0 fail** qua probe `tools/spirv_adapter_probe` + `xcrun metal` compile
+  (runner temp, không lưu trong repo).
+- `test_converter_proof`, `test_spirv_chain_apple`: SKIP "no MTL device"
+  (env máy không GPU Metal — pipeline compile thật phải chạy lại trên
+  `A11_DEVICE`/Mac GPU: `NOT_VERIFIED` cho pixel path).
+
+### Còn lại / giới hạn
+- TCS/TES/GS/compute vẫn dùng converter tự viết (`gl_program.cpp:777`,
+  `gl_program.cpp:564` VS-capture prepass, `gl_program.cpp:1006/1723` XFB) —
+ Việc mở rộng SPIR-V path sang các stage này là bước tiếp theo.
+- Renderer pixel cần GPU: mọi khẳng định runtime Metal trên device ghi
+  `NOT_VERIFIED` (máy build không có MTL device).
+- Disk volume project đầy: build dir nằm ở temp; build-spirv/ và build-work/
+  đã bị xoá khỏi repo.
+
+---
+
+## Session 2026-11-20 — D-013: glslang + SPIRV-Cross thành đường shader chính
+
+### Đã làm (file:line)
+- **Adapter mới** `src/gl/glsl_to_msl_spirv.cpp` + `include/tglmt/GLSLToMSLSpirv.h`
+  (GLSL→SPIR-V bằng glslang, SPIR-V→MSL bằng SPIRV-Cross) là đường mặc định
+  trong `src/gl/gl_shader.cpp:98-101`; env `TGLMT_SPIRV_SHADER=0` quay lại
+  converter cũ `glsl_to_msl.cpp` (giữ nguyên, không xoá).
+- Hợp nhất plain uniform vào `constant TGLMTUniforms& [[buffer(16)]]`:
+  reflection synthesize từ IR (`SPIRType::SampledImage` bị loại — sampler không
+  lọt thành float, `glsl_to_msl_spirv.cpp:1028`), double scalar → float 4 byte,
+  bool → uint + `!= 0`; `fillIO` dùng `type_id` để giữ `arraySize` khi reflection
+  XFB (`glsl_to_msl_spirv.cpp:1145`).
+- Block không khai báo binding: gán binding tổng hợp `100000+slot` bằng
+  `msl.set_decoration` trước compile, phân loại block theo TÊN (không theo
+  `bi>=17`) — sửa lỗi Metal "cannot reserve 'buffer' resource location at index
+  17" (`glsl_to_msl_spirv.cpp:811`, `test_sodium_chunk`).
+- **Attribute/varying không layout**: seed location tạm 900+ (như converter cũ)
+  trước compile, tránh glslang auto-map gán 0 trùng `[[attribute(0)]]`
+  (`glsl_to_msl_spirv.cpp:763`); link path `gl_program.cpp:1229-1305` vẫn gán
+  location thật theo tên. FS 1 output không layout giữ `color(0)` (Metal giới hạn
+  0..7); MRT dùng 900+ rồi link rewrite.
+- **Clip z**: chèn `out.gl_Position.z = z*0.5 + w*0.5` trước mọi `return out;` của
+  entry VS (`glsl_to_msl_spirv.cpp:1324`) — GL clip z [-1,1] → Metal NDC [0,1]
+  (mirror converter cũ). Không gọi `update_active_builtins()` lần hai sau compile:
+  lần hai throw "Array size for ClipDistance must be a literal"
+  (`glsl_to_msl_spirv.cpp:1350`).
+- Iris `in ivec3 iris_Entity`: khai `uint4 tglmt_attr_iris_Entity` +
+  `int3 iris_Entity = int3(...)` và thay thân `in.iris_Entity` → local signed
+  (`glsl_to_msl_spirv.cpp:1288`).
+- XFB matrix: `MatTypeToGL` đủ bảng matN/matCxR (`src/gl/gl_tess_xfb.cpp:126`).
+- Test mới `tests/regression/test_shaderpack_iris_entity_helper.cpp` (iris_Entity
+  qua helper không layout; MSL shim + reflection) PASS.
+
+### Kiểm chứng (output thật)
+- `build-verify` Debug, `TGLMT_GLSLANG_SPIRV_CROSS=ON`, **`TGLMT_APPLE_METAL=ON`**,
+  máy Intel UHD 630 / Metal 3 ⇒ nhãn **`OTHER_GPU`** (không phải A11).
+- `ctest -j8`: **216/216 PASS** (6 test apple chạy Metal thật).
+- `test_device_suite_apple`: **78 pass, 0 fail, 0 skip**
+  (gồm depth array, MSAA, stencil, DXT1, GS reflection, clip distance).
+- `test_copy_tex_image` PASS (depth copy đúng sau fix clip z);
+  `test_attr_fill_apple` PASS (iris_Entity auto loc 1, fill zero);
+  `test_ssbo_graphics_apple` PASS; `test_sodium_chunk` PASS.
+- Corpus `python3 build-spirv/run_corpus.py`: **79/79 OK, 0 fail**.
+- Spot-check `xcrun metal`: MSL `[[flat]]` tách group, bvec4 constant struct,
+  iris_Entity uint4 (sau normalize location 900+) đều compile.
+
+### NOT_VERIFIED
+- **Chưa chạy trên A11/iOS thật** cho pipeline shader mới; chưa có shaderpack
+  Iris thật + log từ người dùng để đối chiếu pixel/pipeline.
+- Clip distance >1 vẫn fallback converter cũ (adapter chỉ nhận 1, có guard).
+
+### Blocker / bước tiếp
+1. Chạy `apps/aquarium` + shaderpack Iris thật trên iPhone 8/X, thu log
+   `TGLMT_SPIRV_DEBUG=1` + ảnh, đối chiếu converter cũ/mới.
+2. Nếu gặp shader ngoài subset: fallback cũ đang che lỗi — log rõ lý do fallback
+   để mở rộng adapter.
+3. Đo benchmark D-013 (A8) trên cùng corpus trước khi chốt runtime vs precompile.
+
+---
+
 ## Session 2026-11-17 — Fix crash Minecraft/LWJGL "There is no OpenGL context current in the current thread"
 
 ### Triệu chứng (bằng chứng người dùng cung cấp)

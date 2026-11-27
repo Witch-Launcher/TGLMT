@@ -176,6 +176,8 @@ int main() {
         auto it = vsCache.find(key);
         if (it != vsCache.end()) return it->second;
         std::string src = InlineImports(vsMap[name], incDir);
+        if (src.find("PORTAL_LAYERS") != std::string::npos)
+            src = "#define PORTAL_LAYERS 16\n" + src;
         if (variant) src = definesPrefix(collectMacros(src)) + src;
         GLuint sh = glCreateShader(0x8B31);
         const char* p = src.c_str();
@@ -199,6 +201,8 @@ int main() {
         auto it = fsCache.find(key);
         if (it != fsCache.end()) return it->second;
         std::string src = InlineImports(fsMap[name], incDir);
+        if (src.find("PORTAL_LAYERS") != std::string::npos)
+            src = "#define PORTAL_LAYERS 16\n" + src;
         if (variant) src = definesPrefix(collectMacros(src)) + src;
         GLuint sh = glCreateShader(0x8B30);
         const char* p = src.c_str();

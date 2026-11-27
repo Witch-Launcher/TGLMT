@@ -122,6 +122,28 @@ static bool XfbArrayElem(const std::string& name, std::string& base, int& index)
     index = atoi(ns.c_str());
     return !base.empty();
 }
+// matN / matCxR → GL_FLOAT_MAT* (bảng đầy đủ; mat2/3/4 là matNxN).
+static GLenum MatTypeToGL(const std::string& t) {
+    if (t.size() < 4 || t.compare(0, 3, "mat") != 0) return 0;
+    int c = 0, r = 0;
+    if (t.size() == 4 && isdigit((unsigned char)t[3])) { c = r = t[3] - '0'; }
+    else if (t.size() == 6 && t[4] == 'x' && isdigit((unsigned char)t[3]) &&
+             isdigit((unsigned char)t[5])) { c = t[3] - '0'; r = t[5] - '0'; }
+    else return 0;
+    if (c < 2 || c > 4 || r < 2 || r > 4) return 0;
+    switch (c * 10 + r) {
+        case 22: return 0x8B5A;
+        case 23: return 0x8B65;
+        case 24: return 0x8B66;
+        case 32: return 0x8B67;
+        case 33: return 0x8B5B;
+        case 34: return 0x8B68;
+        case 42: return 0x8B69;
+        case 43: return 0x8B6A;
+        case 44: return 0x8B5C;
+    }
+    return 0;
+}
 static bool GlslTypeToGL(const std::string& t, GLenum* glType) {
     if (t == "float")  { *glType = 0x1406; return true; } // GL_FLOAT
     if (t == "vec2")   { *glType = 0x8B50; return true; } // GL_FLOAT_VEC2
@@ -164,10 +186,8 @@ void glGetTransformFeedbackVarying(GLuint p, GLuint i, GLsizei n, GLsizei* l, GL
         for (auto& v : sit->second.conv.outputs) {
             if (v.name != base) continue;
             if (!GlslTypeToGL(v.glslType, &glType)) {
-                if (v.glslType == "mat4" || v.glslType == "mat4x4") glType = 0x8B5C;
-                else if (v.glslType == "mat3" || v.glslType == "mat3x3") glType = 0x8B5B;
-                else if (v.glslType == "mat2" || v.glslType == "mat2x2") glType = 0x8B5A;
-                else glType = 0x1406;
+                GLenum mt = MatTypeToGL(v.glslType);
+                glType = mt ? mt : 0x1406;
             }
             if (isElem) {
                 size = 1;

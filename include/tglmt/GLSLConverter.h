@@ -82,6 +82,15 @@ struct GLSLVar {
     bool isAtomicCounter = false;
     int atomicBinding = -1;
     int atomicOffset = 0;
+    // D-014 raw SPIRV-Cross ABI: MSL argument slot do SPIRV-Cross cấp. -1 = ABI
+    // packed cũ (converter legacy). Với sampler, mslTextureSlot và mslSamplerSlot
+    // tách nhau (Metal có bảng texture và sampler riêng); samplerSlot giữ nghĩa cũ.
+    int mslBufferSlot = -1;
+    int mslTextureSlot = -1;
+    int mslSamplerSlot = -1;
+    size_t mslSize = 0;    // sizeof phần tử trong buffer arg (layout MSL)
+    size_t mslStride = 0;  // stride mảng (0 = không mảng)
+    bool isSeparateSampler = false; // `uniform sampler s;` (tách khỏi texture)
 };
 // Uniform block (UBO read-only): `layout(std140[, binding=N]) uniform Block { ... }`.
 struct GLSLBlock {
@@ -92,6 +101,8 @@ struct GLSLBlock {
     // P6f SSBO: block `buffer B { ... };` → device (read-write), khác UBO (constant).
     // member có mảng không kích thước (float v[]) → arraySize = -1 (MSL: device T*).
     bool isStorage = false;
+    // D-014 raw: MSL buffer slot do SPIRV-Cross cấp (-1 = legacy converter).
+    int mslBufferSlot = -1;
 };
 // Location tạm cho varying/attribute thiếu layout: LinkProgram viết lại số thật.
 constexpr int kTempLocBase = 900;
@@ -178,6 +189,12 @@ struct GLSLConvertResult {
     // P9 atomic: (tên, binding, offset, slot) — backend bind atomicBindPoints[binding]→buffer(slot+offset).
     struct AtomicSlot { std::string name; int binding; int offset; int slot; };
     std::vector<AtomicSlot> atomicSlots;
+    // D-014 raw SPIRV-Cross ABI: true = MSL do SPIRV-Cross sinh trực tiếp; slot
+    // nằm trong GLSLVar/GLSLBlock (mslBufferSlot/mslTextureSlot/mslSamplerSlot),
+    // engine bind theo slot đó thay vì ABI packed TGLMTUniforms cũ.
+    bool rawABI = false;
+    // SPIR-V gốc (giữ để re-emit MSL tại glLinkProgram với location cuối).
+    std::vector<uint32_t> spirv;
 };
 
 // Convert 1 shader stage. stage = 0x8B31 (VERTEX), 0x8B30 (FRAGMENT),

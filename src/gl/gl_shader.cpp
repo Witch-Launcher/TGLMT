@@ -5,6 +5,9 @@
 #include "tglmt/GeometryEmulation.h"
 #include "tglmt/Context.h"
 #include "tglmt/GLSLConverter.h"
+#include "tglmt/GLSLToMSLSpirv.h"
+#include <cstdio>
+#include <cstdlib>
 using namespace tglmt;
 
 namespace tglmt::gl {
@@ -86,7 +89,57 @@ void glCompileShader(GLuint s) {
             " shader ngoài subset (GS cần đường mesh riêng)";
         return;
     }
-    GLSLConvertResult r = ConvertGLSLtoMSL(it->second.source, stage);
+    GLSLConvertResult r;
+    // D-014: VS/FS hiện đại (core ≥330) đi glslang + SPIRV-Cross; legacy/
+    // compatibility/subroutine và compute/tess quay về converter cũ. Không
+    // fallback cho lỗi shader thật (cú pháp/feature) để không che giấu hỏng.
+    const bool rawStage = (stage == 0x8B31 || stage == 0x8B30);
+    const char* off = getenv("TGLMT_SPIRV_SHADER");
+    const bool spirvEnabled =
+        GLSLSpirvPathAvailable() && rawStage && !(off && off[0] == '0');
+    if (spirvEnabled) {
+        std::string err;
+        bool spirvOk = ConvertGLSLtoMSLSpirv(it->second.source, stage, &r, &err);
+        if (!spirvOk) {
+            const bool legacyErr =
+                err.find("version 330 or higher") != std::string::npos ||
+                err.find("compatibility profile") != std::string::npos ||
+                err.find("subroutine") != std::string::npos;
+            if (!legacyErr) {
+                it->second.conv = GLSLConvertResult{};
+                it->second.msl.clear();
+                it->second.compiled = false;
+                it->second.infoLog = "error: " + err;
+                if (getenv("TGLMT_SPIRV_DEBUG")) {
+                    fprintf(stderr, "TGLMT spirv compile FAIL (stage 0x%X): %s\n", stage,
+                            err.c_str());
+                }
+                return;
+            }
+            r = ConvertGLSLtoMSL(it->second.source, stage);
+            if (!r.ok) {
+                it->second.conv = GLSLConvertResult{};
+                it->second.msl.clear();
+                it->second.compiled = false;
+                it->second.infoLog = "error: SPIR-V: " + err + "; legacy: " + r.log;
+                return;
+            }
+            if (getenv("TGLMT_SPIRV_DEBUG")) {
+                fprintf(stderr, "TGLMT legacy fallback (stage 0x%X): %s\n", stage,
+                        err.c_str());
+            }
+        }
+    } else {
+        // Compute/tess, legacy build hoặc TGLMT_SPIRV_SHADER=0: converter cũ.
+        r = ConvertGLSLtoMSL(it->second.source, stage);
+        if (!r.ok) {
+            it->second.conv = GLSLConvertResult{};
+            it->second.msl.clear();
+            it->second.compiled = false;
+            it->second.infoLog = "error: " + r.log;
+            return;
+        }
+    }
     it->second.conv = r;
     it->second.msl = r.ok ? r.msl : "";
     it->second.compiled = r.ok;

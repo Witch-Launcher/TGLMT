@@ -7,6 +7,35 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
 
 ---
 
+## D-014 — Hybrid ABI + raw VS/FS path (2026-11-27)
+
+- [x] **D14.1** Adapter raw VS/FS core ≥330: plain uniform slot 16, UBO/SSBO/
+  atomic 17+, texture/sampler raw; reflection `msl*Slot`; explicit image/atomic
+  binding. Test: `test_mc_corpus`, `test_dual_source`, `test_mc_terrain_ubo_real`.
+- [x] **D14.2** Re-emit MSL lúc link với location cuối; overwrite
+  `pr.vertexMSL`/`pr.fragmentMSL`. Test: `test_mc_corpus` 35/35 + 70/70 MSL
+  compile `xcrun metal`.
+- [x] **D14.3** Compatibility shim: `NormalizeVersion`,
+  `DedupeIdenticalUniformBlocks`, `DedupeIdenticalFunctions`. Test:
+  `test_mc_corpus` (end_portal, terrain).
+- [x] **D14.4** Fallback converter cũ cho legacy/compatibility/subroutine/
+  compute/tess/`TGLMT_SPIRV_SHADER=0`. Test: `test_subroutine_api`,
+  `test_compute_query_indirect`, `test_uniform_loc_reflection`.
+- [x] **D14.5a** Image/atomic raw slot + binding duy nhất (block 100000+,
+  sampled image 200000+, storage image 300000+, atomic 320000+); sửa
+  `storage_images` vs `separate_images`; chèn atomic param. Test:
+  `test_raw_abi_slots` PASS, 217/217 ctest, 70/70 MSL Metal compile.
+- [ ] **D14.5b** Separate sampler (`uniform sampler s`) reflection + draw bind;
+  hiện adapter gán MSL sampler slot nhưng `out->samplers` chưa có entry.
+- [ ] **D14.6** Compute qua SPIR-V (Phase 2) — bỏ fallback compute.
+- [ ] **D14.7** TCS/TES qua SPIR-V (Phase 3) — bỏ fallback tess.
+- [ ] **D14.8** Argument buffer fallback khi >31 buffer; báo `HARDWARE_LIMITED`
+  khi vượt sampler 16/texture 96 trên A11.
+- [ ] **D14.9** Chạy Iris shaderpack thật + pipeline/pixel trên A11; chuyển nhãn
+  `REFERENCE_ONLY` → `A11_DEVICE`.
+
+---
+
 ## T0 — Nền tảng (exit gate: tạo được context cho mọi version/profile; inventory tự động; harness chạy được)
 
 - [x] **T0.1** Inventory tự động (version × profile) từ `gl.xml`
@@ -161,6 +190,33 @@ ngưỡng differential test)
   (3 GS + 1 giới hạn phần cứng `gl_ClipDistance[1]`).
   *Gate:* `tools/glsl_probe.cpp` + `tests/shaders/test_glsl_coverage.cpp`
   (CTest) — còn test `test_glsl_coverage` PASS (324/324).
+- [x] **T1.9.4** **D-013** — glslang + SPIRV-Cross thành đường shader chính
+  (fallback `glsl_to_msl.cpp` qua `TGLMT_SPIRV_SHADER=0`).
+  → `src/gl/glsl_to_msl_spirv.cpp`, `include/tglmt/GLSLToMSLSpirv.h`,
+  `src/gl/gl_shader.cpp:98-101`.
+  *Test:* `ctest` **216/216 PASS** với `TGLMT_APPLE_METAL=ON` (OTHER_GPU,
+  Intel UHD 630/Metal 3); `test_device_suite_apple` 78/78; `test_copy_tex_image`,
+  `test_attr_fill_apple`, `test_ssbo_graphics_apple`, `test_sodium_chunk` PASS;
+  corpus `build-spirv/run_corpus.py` **79/79 OK**.
+  *Ghi chú:* uniform hợp nhất buffer(16), block binding tổng hợp, attribute loc
+  tạm 900+, clip-z conversion, iris_Entity shim.
+- [x] **T1.9.6** **D-013b** — SPIR-V là đường DUY NHẤT cho VS/FS (bỏ fallback
+  converter tự viết khỏi runtime).
+  → `src/gl/gl_shader.cpp:92-141` (compile fail rõ khi adapter từ chối, không
+  còn rơi `ConvertGLSLtoMSL`); adapter mở rộng không còn từ chối: image thuần
+  (`glsl_to_msl_spirv.cpp:1506+`), atomic counters + atomicSlots, SSBO đi đường
+  block chung, sampler1D (is1D approx), struct-bool uniform, MSL **2.2** cho
+  textureQueryLod→calculate_unclamped_lod.
+  *Test:* test_shader_corpus 7/7; test_glsl_coverage 324/324; 8 test
+  glsl_builtin/legacy PASS; test_regression_shader_semantics PASS (R4);
+  corpus Minecraft **79/79 OK** (probe + xcrun metal).
+  *Còn lại:* TCS/TES/GS/compute vẫn dùng converter cũ (gl_program.cpp:777,
+  :564, :1006, :1723); mở rộng SPIR-V cho các stage này = bước tiếp.
+- [ ] **T1.9.5** Xác minh D-013/D-013b trên **A11/iOS thật** với shaderpack Iris thật
+  (macro lồng, struct varying, overload, `#if`): thu log `TGLMT_SPIRV_DEBUG=1`
+  + ảnh, đối chiếu converter cũ; log rõ shader nào fallback và vì sao.
+  *Vì sao:* mọi test hiện tại là `OTHER_GPU`/corpus compile, **chưa** chứng minh
+  pipeline shader thật trên A11.
 
 ---
 

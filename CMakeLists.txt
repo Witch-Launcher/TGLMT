@@ -9,6 +9,7 @@ option(TGLMT_APPLE_METAL "Biên dịch AppleMetalBridge.mm (chỉ macOS/iOS)" OF
 option(TGLMT_BUILD_TESTS "Build tests" ON)
 option(TGLMT_BUILD_SHARED "Build tglmt.dylib shared cho launcher render" ON)
 option(TGLMT_FORCE_DIAG "Chẩn đoán luôn-on (máy thật; TGLMT_DIAG=1 không set được từ launcher)" OFF)
+option(TGLMT_GLSLANG_SPIRV_CROSS "Dùng glslang + SPIRV-Cross để dịch GLSL → MSL (D-013)" ON)
 if(TGLMT_FORCE_DIAG)
   add_compile_definitions(TGLMT_FORCE_DIAG=1)
 endif()
@@ -52,6 +53,30 @@ file(GLOB TGLMT_CORE CONFIGURE_DEPENDS src/core/*.cpp)
 file(GLOB TGLMT_GL CONFIGURE_DEPENDS src/gl/*.cpp)
 list(FILTER TGLMT_GL EXCLUDE REGEX ".*AppleMetalBridge.*")
 
+# glslang + SPIRV-Cross (D-013): chỉ lấy backend GLSL→SPIR-V→MSL. KHÔNG kéo
+# tầng IR/parser/passes tự viết (không cần cho đường glslang).
+set(TGLMT_GLSLANG_LIBS "")
+set(TGLMT_COMPILER_BACKEND_GLSLANG "")
+if(TGLMT_GLSLANG_SPIRV_CROSS AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/glslang/CMakeLists.txt)
+  set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
+  set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
+  set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
+  set(ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+  set(ENABLE_PCH OFF CACHE BOOL "" FORCE)
+  set(BUILD_EXTERNAL OFF CACHE BOOL "" FORCE)
+  add_subdirectory(third_party/glslang EXCLUDE_FROM_ALL)
+
+  set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+  set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+  add_subdirectory(third_party/SPIRV-Cross EXCLUDE_FROM_ALL)
+
+  list(APPEND TGLMT_GLSLANG_LIBS glslang glslang-default-resource-limits spirv-cross-msl)
+  file(GLOB TGLMT_COMPILER_BACKEND_GLSLANG CONFIGURE_DEPENDS src/compiler/backend/glslang/*.cpp)
+  add_compile_definitions(TGLMT_GLSLANG_SPIRV_CROSS=1)
+endif()
+
 set(TGLMT_METAL src/metal/NullMetalBackend.cpp)
 if(TGLMT_APPLE_METAL AND APPLE)
   enable_language(OBJCXX)
@@ -65,8 +90,14 @@ endif()
 # từng target với cùng danh sách source → MỖI file .cpp biên dịch HAI LẦN
 # (một cho tglmt static, một cho tglmt_shared) → build sạch tốn ~2× thời gian.
 # Giờ biên dịch 1 lần, link ra 2 target.
-add_library(tglmt_objs OBJECT ${TGLMT_CORE} ${TGLMT_GL} ${TGLMT_METAL})
+add_library(tglmt_objs OBJECT ${TGLMT_CORE} ${TGLMT_GL} ${TGLMT_METAL} ${TGLMT_COMPILER_BACKEND_GLSLANG})
 target_include_directories(tglmt_objs PUBLIC include)
+if(TGLMT_GLSLANG_SPIRV_CROSS)
+  target_include_directories(tglmt_objs PUBLIC
+    ${CMAKE_SOURCE_DIR}/third_party/glslang
+    ${CMAKE_SOURCE_DIR}/third_party/SPIRV-Cross)
+  target_link_libraries(tglmt_objs PUBLIC ${TGLMT_GLSLANG_LIBS})
+endif()
 set_target_properties(tglmt_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 # glsl_to_msl.cpp biên dịch -O3 mất ~29s (file này có MỘT hàm ConvertGLSLtoMSL
@@ -79,6 +110,9 @@ set_source_files_properties(src/gl/glsl_to_msl.cpp PROPERTIES COMPILE_OPTIONS "-
 
 add_library(tglmt STATIC $<TARGET_OBJECTS:tglmt_objs>)
 target_include_directories(tglmt PUBLIC include)
+if(TGLMT_GLSLANG_SPIRV_CROSS)
+  target_link_libraries(tglmt PUBLIC ${TGLMT_GLSLANG_LIBS})
+endif()
 
 if(APPLE AND TGLMT_APPLE_METAL)
   target_link_libraries(tglmt PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
@@ -89,6 +123,9 @@ endif()
 if(TGLMT_BUILD_SHARED)
   add_library(tglmt_shared SHARED $<TARGET_OBJECTS:tglmt_objs>)
   target_include_directories(tglmt_shared PUBLIC include)
+  if(TGLMT_GLSLANG_SPIRV_CROSS)
+    target_link_libraries(tglmt_shared PRIVATE ${TGLMT_GLSLANG_LIBS})
+  endif()
   set_target_properties(tglmt_shared PROPERTIES
     OUTPUT_NAME tglmt
     VERSION ${PROJECT_VERSION}
