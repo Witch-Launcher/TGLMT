@@ -34,19 +34,28 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
   - **Atomic counter**: SPIRV-Cross không phát parameter; adapter chèn
     `device atomic_uint& name [[buffer(N)]]` + bỏ cast `(thread atomic_uint*)`
     (`glsl_to_msl_spirv.cpp:1870+`), giữ `atomicSlots` từ reflection.
+  - **Compute raw** (`glsl_to_msl_spirv.cpp:789-810,1023,1330,1370`): nhận
+    stage `0x91B9`, entry `TGLMT_cs`, `localSize` từ execution mode; plain
+    uniform 16, block/atomic 17+, image/sampler raw; `isCompute` set.
+    Sửa block `MSLResourceBinding::stage` cho compute (trước đó hard-code
+    Vertex/Fragment ⇒ MSL block rơi về `[[buffer(0)]]` dù reflection slot 17).
+  - **Link raw image slot** (`gl_program.cpp:918-935,1514-1525`): dùng
+    `im.mslTextureSlot` do adapter cấp; legacy (slot -1) giữ công thức
+    `samplerCount+k`.
 - **Link re-emit** (`src/gl/gl_program.cpp:1689+`): sau khi tính location cuối,
   gọi `ReemitMSLFromSpirv` cho VS/FS raw, ghi đè `pr.vertexMSL`/`pr.fragmentMSL`;
   set `o.index = outIdx` cho FS raw. Legacy/compute/tess giữ nguyên.
-- **Fallback** (`src/gl/gl_shader.cpp:93`): VS/FS core ≥330 → SPIR-V; legacy
-  (<330), compatibility, `subroutine`, compute/tess, `TGLMT_SPIRV_SHADER=0` →
-  converter cũ. Lỗi shader thật không fallback.
+- **Fallback** (`src/gl/gl_shader.cpp:93`): VS/FS core ≥330 + compute →
+  SPIR-V; legacy (<330), compatibility, `subroutine`, tess,
+  `TGLMT_SPIRV_SHADER=0` → converter cũ. Compute tự fallback nếu adapter raw
+  lỗi; VS/FS lỗi shader thật không fallback.
 - **Test corpus** (`tests/integration/test_mc_corpus.cpp`): `PORTAL_LAYERS`
   được inject cho cả biến thể base (Blaze3D runtime define, không phải macro
   điều kiện).
 
 ### Kiểm chứng (test ID + output thật)
 - `ctest -j8` trong `build-work` (Debug, Null, `TGLMT_GLSLANG_SPIRV_CROSS=ON`):
-  **217/217 PASS**, `Total Test time (real) = 48.97 sec` — nhãn `REFERENCE_ONLY`.
+  **218/218 PASS**, `Total Test time (real) = 104.41 sec` — nhãn `REFERENCE_ONLY`.
 - `test_mc_corpus`: `pairs=35 ok=35 variants=40 convertFail=0 linkFail=0
   post=9/9` → PASS.
 - `test_mc_terrain_ubo_real`: PASS (Fog 48/Globals 64/ChunkSection 96/Projection
@@ -56,6 +65,17 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 - `test_raw_abi_slots`: PASS — plain uniform slot 16, sampler 0, SSBO 17,
   image 1, atomic 18; engine `fsShaderBlocks`/`fsImages`/`fsAtomics` khớp raw;
   MSL compile bằng `xcrun metal` OK.
+- `test_compute_spirv_raw` (mới): PASS — compute `rawABI/isCompute`, MSL
+  `TGLMT_cs`, `tglmt_u [[buffer(16)]]`, SSBO 17, atomic 18, sampled image 0,
+  storage image 1, `localSize=8x4x2`; link `computeMSL`/`computeLocalSize`/
+  `computeBlockSlots`/`computeAtomics`/`computeImages`/`computeUBSize` khớp;
+  MSL compile `xcrun -sdk macosx metal -x metal -std=metal3.0` OK.
+- `test_glsl_coverage` + `test_glsl_builtin_modern_io`: trước đó fail khi
+  `ctest -j8` do cùng ghi `/tmp/tglmt-glslprobe`; đã đổi sang thư mục theo PID
+  (`glsl_coverage_cases.h:349`) và file modern_io theo PID → PASS, 324/324 case.
+- **D14.5b N/A**: `uniform sampler s;`/`texture2D` là cú pháp Vulkan GLSL;
+  glslang báo syntax error ở desktop GLSL. Desktop dùng combined `sampler2D` +
+  `glBindSampler` (đã có).
 - 70 MSL (35 VS + 35 FS) từ corpus sau re-emit location cuối:
   **70/70 compile `xcrun -sdk macosx metal -x metal -std=metal3.0`** (chạy lại
   sau fix binding raw).
@@ -75,10 +95,11 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 2. Thiếu thiết bị A11 + Iris pack để chuyển nhãn `NOT_VERIFIED`.
 
 ### Bước tiếp theo
-1. Phase 2: compute qua SPIR-V (adapter + `gl_program.cpp` compute path).
-2. Phase 3: TCS/TES qua SPIR-V; GS vẫn emulation.
-3. Draw path dùng `mslTextureSlot`/`mslSamplerSlot`/`mslBufferSlot` cho image/
-   atomic/separate sampler.
+1. Phase 3: TCS/TES qua SPIR-V; GS vẫn emulation.
+2. Draw path dùng `mslTextureSlot`/`mslBufferSlot` cho storage image/atomic
+   (reflection đã có, draw chưa dùng hết).
+3. Compute nâng cao: specialization-constant local size, shared memory/barrier
+   phức tạp, indirect dispatch; thêm test.
 4. Argument buffer fallback khi >31 buffer; báo `HARDWARE_LIMITED` khi vượt
    sampler 16/texture 96.
 5. Chạy corpus Iris + pixel trên A11.

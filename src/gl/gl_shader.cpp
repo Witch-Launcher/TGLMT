@@ -90,10 +90,10 @@ void glCompileShader(GLuint s) {
         return;
     }
     GLSLConvertResult r;
-    // D-014: VS/FS hiện đại (core ≥330) đi glslang + SPIRV-Cross; legacy/
-    // compatibility/subroutine và compute/tess quay về converter cũ. Không
-    // fallback cho lỗi shader thật (cú pháp/feature) để không che giấu hỏng.
-    const bool rawStage = (stage == 0x8B31 || stage == 0x8B30);
+    // D-014: VS/FS hiện đại (core ≥330) và compute đi glslang + SPIRV-Cross;
+    // legacy/compatibility/subroutine và tess quay về converter cũ. Compute
+    // fallback nếu adapter raw lỗi; VS/FS lỗi shader thật không fallback.
+    const bool rawStage = (stage == 0x8B31 || stage == 0x8B30 || stage == 0x91B9);
     const char* off = getenv("TGLMT_SPIRV_SHADER");
     const bool spirvEnabled =
         GLSLSpirvPathAvailable() && rawStage && !(off && off[0] == '0');
@@ -102,6 +102,7 @@ void glCompileShader(GLuint s) {
         bool spirvOk = ConvertGLSLtoMSLSpirv(it->second.source, stage, &r, &err);
         if (!spirvOk) {
             const bool legacyErr =
+                stage == 0x91B9 || // compute: raw chưa phủ hết → fallback cũ
                 err.find("version 330 or higher") != std::string::npos ||
                 err.find("compatibility profile") != std::string::npos ||
                 err.find("subroutine") != std::string::npos;

@@ -120,8 +120,9 @@ std::string StructBody(const std::string& msl, const char* name) {
 // user(locn900) phải được chấp nhận (đo thật: pipeline tạo OK, draw OK).
 bool MetalCompilesRaw(const std::string& msl, std::string* err) {
     if (std::system("xcrun -sdk macosx metal --version >/dev/null 2>&1") != 0) return true;  // không có compiler ⇒ bỏ qua
-    const char* path = "/tmp/tglmt_modern_io_raw.metal";
-    FILE* f = fopen(path, "wb");
+    const std::string path = "/tmp/tglmt_modern_io_raw-" +
+                             std::to_string((long)getpid()) + ".metal";
+    FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;
     fputs(msl.c_str(), f);
     fclose(f);

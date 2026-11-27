@@ -428,7 +428,8 @@ với `[[attribute(N)]]`/`[[user(locnN)]]`/`[[color(N)]]` đúng, ghi đè
 **Fallback.** Giữ converter cũ `glsl_to_msl.cpp` cho:
 - GLSL <330 / compatibility profile;
 - `subroutine` (glslang từ chối khi sinh SPIR-V);
-- compute/tess (Phase 2/3 sẽ chuyển sau);
+- compute khi adapter raw thất bại (đường raw đã bật cho compute phổ thông);
+- tess (Phase 3 sẽ chuyển sau);
 - `TGLMT_SPIRV_SHADER=0` (opt-out tường minh).
 Lỗi shader thật (cú pháp/feature) **không** fallback; báo COMPILE_STATUS=false
 + infoLog. Điều này thay đổi D-013b (D-013b bỏ fallback hoàn toàn).
@@ -440,9 +441,25 @@ Lỗi shader thật (cú pháp/feature) **không** fallback; báo COMPILE_STATUS
 - `DedupeIdenticalFunctions`: glslang từ chối function trùng y hệt
   (`rendertype_end_portal.vsh` import `projection.glsl` 2 lần).
 
+**Compute raw (2026-11-27).** Adapter nhận stage `0x91B9`: plain uniform vẫn
+slot 16, UBO/SSBO 17+, sampled image 0.., storage image sau sampled, atomic sau
+block; entry `TGLMT_cs`, `localSize` đọc từ execution mode. Link
+`gl_program.cpp` đã điền `computeMSL`/`computeLocalSize`/`computeBlockSlots`/
+`computeImages`/`computeAtomics`/`computeUBSize`; `gl_compute.cpp` bind theo slot
+raw. Compute không có location nên không re-emit. Nếu adapter lỗi, compute quay
+về converter cũ (không fail cứng).
+
+**D14.5b — separate sampler KHÔNG áp dụng cho desktop GL.** `uniform sampler s;`
+và `uniform texture2D t;` là cú pháp Vulkan GLSL/HLSL; glslang từ chối ở desktop
+GLSL (`unexpected IDENTIFIER`). Desktop GL dùng combined `sampler2D` +
+`glBindSampler` (đã có trong draw path). Không thêm list riêng cho desktop.
+
 **Bằng chứng (2026-11-27):**
 - `ctest -j8` trong `build-work` (Debug, Null backend, `TGLMT_GLSLANG_SPIRV_CROSS=ON`):
-  **217/217 PASS** — nhãn `REFERENCE_ONLY`.
+  **218/218 PASS** — nhãn `REFERENCE_ONLY`.
+- `test_compute_spirv_raw` PASS: plain uniform 16, SSBO 17, atomic 18,
+  sampled image 0, storage image 1; `localSize=8x4x2`; MSL `TGLMT_cs` compile
+  `xcrun -sdk macosx metal -x metal -std=metal3.0` OK.
 - `test_raw_abi_slots` PASS: SSBO/atomic cùng `binding=0` không còn đè nhau
   (block 17, image texture 1, atomic buffer 18); MSL compile `xcrun metal` OK.
 - `test_mc_corpus`: **35/35 cặp, 40 biến thể, 0 convertFail, 0 linkFail**;
@@ -452,5 +469,6 @@ Lỗi shader thật (cú pháp/feature) **không** fallback; báo COMPILE_STATUS
   **70/70 compile bằng `xcrun -sdk macosx metal -x metal -std=metal3.0`**.
 - `build-metal-lib` (`TGLMT_APPLE_METAL=ON`, tests OFF): build thư viện PASS.
 - **NOT_VERIFIED:** chạy pipeline/GPU trên A11 thật; Iris shaderpack thật;
-  dual-source blending thật; separate sampler/image/atomic binding trong draw
-  path (reflection đã có, draw chưa dùng hết).
+  dual-source blending thật; storage image/atomic binding trong draw path
+  (reflection đã có, draw chưa dùng hết); compute đặc biệt (specialization
+  constant local size, shared memory/barrier phức tạp) chưa phủ test.

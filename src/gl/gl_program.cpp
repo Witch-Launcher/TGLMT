@@ -741,7 +741,8 @@ void glLinkProgram(GLuint p) {
             // P6g images: slot = samplerCount + index, binding = layout hoặc units.
             for (size_t k = 0; k < its->second.conv.images.size(); ++k) {
                 auto& im = its->second.conv.images[k];
-                int slot = (int)pr.computeSamplers.size() + (int)k;
+                int slot = im.mslTextureSlot >= 0 ? im.mslTextureSlot
+                                                  : (int)pr.computeSamplers.size() + (int)k;
                 int binding = im.imageBinding;
                 if (binding < 0) {
                     auto uit = pr.samplerUnits.find(im.name);
@@ -919,7 +920,10 @@ void glLinkProgram(GLuint p) {
                                  size_t samplerCount) {
                 for (size_t k = 0; k < sh.conv.images.size(); ++k) {
                     const auto& im = sh.conv.images[k];
-                    int slot = (int)samplerCount + (int)k;
+                    // D-014: raw image slot do adapter cấp (sau sampled images);
+                    // legacy converter không set → giữ công thức samplerCount+k.
+                    int slot = im.mslTextureSlot >= 0 ? im.mslTextureSlot
+                                                      : (int)samplerCount + (int)k;
                     int binding = im.imageBinding;
                     if (binding < 0) {
                         auto uit = pr.samplerUnits.find(im.name);

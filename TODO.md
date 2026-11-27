@@ -19,15 +19,20 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
   `DedupeIdenticalUniformBlocks`, `DedupeIdenticalFunctions`. Test:
   `test_mc_corpus` (end_portal, terrain).
 - [x] **D14.4** Fallback converter cũ cho legacy/compatibility/subroutine/
-  compute/tess/`TGLMT_SPIRV_SHADER=0`. Test: `test_subroutine_api`,
-  `test_compute_query_indirect`, `test_uniform_loc_reflection`.
+  compute (khi adapter raw lỗi)/tess/`TGLMT_SPIRV_SHADER=0`. Test:
+  `test_subroutine_api`, `test_compute_query_indirect`,
+  `test_uniform_loc_reflection`.
 - [x] **D14.5a** Image/atomic raw slot + binding duy nhất (block 100000+,
   sampled image 200000+, storage image 300000+, atomic 320000+); sửa
   `storage_images` vs `separate_images`; chèn atomic param. Test:
   `test_raw_abi_slots` PASS, 217/217 ctest, 70/70 MSL Metal compile.
-- [ ] **D14.5b** Separate sampler (`uniform sampler s`) reflection + draw bind;
-  hiện adapter gán MSL sampler slot nhưng `out->samplers` chưa có entry.
-- [ ] **D14.6** Compute qua SPIR-V (Phase 2) — bỏ fallback compute.
+- [x] **D14.5b** **N/A desktop GL**: `uniform sampler s`/`texture2D` là cú pháp
+  Vulkan GLSL; glslang từ chối ở desktop GL. Desktop dùng combined `sampler2D`
+  + `glBindSampler` (đã có). Không thêm list riêng.
+- [x] **D14.6** Compute qua SPIR-V (Phase 2) — adapter + link + dispatch slot
+  raw; fallback converter cũ khi adapter lỗi. Test: `test_compute_spirv_raw`
+  (plain uniform 16, SSBO 17, atomic 18, image 0/1, localSize 8x4x2), MSL
+  compile `xcrun metal`; `ctest` 218/218.
 - [ ] **D14.7** TCS/TES qua SPIR-V (Phase 3) — bỏ fallback tess.
 - [ ] **D14.8** Argument buffer fallback khi >31 buffer; báo `HARDWARE_LIMITED`
   khi vượt sampler 16/texture 96 trên A11.

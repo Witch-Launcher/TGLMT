@@ -781,16 +781,20 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     return false;
 #else
     if (!out) return false;
-    if (stage != 0x8B31u && stage != 0x8B30u) {
-        if (error) *error = "SPIR-V path chỉ hỗ trợ vertex/fragment";
+    if (stage != 0x8B31u && stage != 0x8B30u && stage != 0x91B9u) {
+        if (error) *error = "SPIR-V path chỉ hỗ trợ vertex/fragment/compute";
         return false;
     }
     const bool isVertex = stage == 0x8B31u;
+    const bool isCompute = stage == 0x91B9u;
+    const bool isFragment = stage == 0x8B30u;
     EnsureGlslang();
 
     const std::string src = NormalizeVersion(glsl);
     GlslEnv env = DetectGlslEnv(src);
-    EShLanguage lang = isVertex ? EShLangVertex : EShLangFragment;
+    EShLanguage lang = isVertex ? EShLangVertex
+                     : isCompute ? EShLangCompute
+                                 : EShLangFragment;
     std::string text = DedupeIdenticalUniformBlocks(src);
     text = DedupeIdenticalFunctions(text);
     if (text.empty() || text.back() != '\n') text += '\n';
@@ -802,7 +806,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         glslang::TShader shader(lang);
         const char* strings[1] = {text.c_str()};
         int lengths[1] = {(int)text.size()};
-        const char* names[1] = {isVertex ? "vertex" : "fragment"};
+        const char* names[1] = {isVertex ? "vertex" : isCompute ? "compute" : "fragment"};
         shader.setStringsWithLengthsAndNames(strings, lengths, names, 1);
         shader.setSourceEntryPoint("main");
         shader.setEntryPoint("main");
@@ -1007,7 +1011,9 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     }
     for (auto& b : blocks) {
         spirv_cross::MSLResourceBinding rb;
-        rb.stage = isVertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
+        rb.stage = isVertex ? spv::ExecutionModelVertex
+                   : isCompute ? spv::ExecutionModelGLCompute
+                               : spv::ExecutionModelFragment;
         rb.desc_set = 0;
         rb.binding = (uint32_t)b.spirvBinding;
         rb.count = 1;
@@ -1015,7 +1021,9 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         msl.add_msl_resource_binding(rb);
     }
     const spv::ExecutionModel stageModel =
-        isVertex ? spv::ExecutionModelVertex : spv::ExecutionModelFragment;
+        isVertex ? spv::ExecutionModelVertex
+        : isCompute ? spv::ExecutionModelGLCompute
+                    : spv::ExecutionModelFragment;
     for (size_t k = 0; k < res.sampled_images.size(); ++k) {
         auto& r = res.sampled_images[k];
         spirv_cross::MSLResourceBinding rb;
@@ -1321,7 +1329,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     mslText.insert(insertAt, structDecl);
 
     // ---- rename entry/struct ----
-    const char* entryName = isVertex ? "TGLMT_vs" : "TGLMT_fs";
+    const char* entryName = isVertex ? "TGLMT_vs" : isCompute ? "TGLMT_cs" : "TGLMT_fs";
     mslText = ReplaceWord(mslText, "main0_out", isVertex ? "TGLMT_VOut" : "TGLMT_FOut");
     mslText = ReplaceWord(mslText, "main0_in", isVertex ? "TGLMT_VIn" : "TGLMT_FIn");
     mslText = ReplaceWord(mslText, "main0", entryName);
@@ -1361,6 +1369,16 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     out->msl = std::move(mslText);
     out->entryPoint = entryName;
     out->isVertex = isVertex;
+    out->isCompute = isCompute;
+    if (isCompute) {
+        // get_entry_point() là protected; dùng execution mode công khai.
+        out->localSize[0] = (int)msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 0);
+        out->localSize[1] = (int)msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 1);
+        out->localSize[2] = (int)msl.get_execution_mode_argument(spv::ExecutionModeLocalSize, 2);
+        if (out->localSize[0] <= 0) out->localSize[0] = 1;
+        if (out->localSize[1] <= 0) out->localSize[1] = 1;
+        if (out->localSize[2] <= 0) out->localSize[2] = 1;
+    }
     out->spirv = spirv;
     out->rawABI = true;
     out->uniformBufferSize = uniformBytes;
@@ -1440,7 +1458,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     // Dual-source (layout(location=N, index=I)): MSL của SPIRV-Cross phát
     // `[[color(N), index(I)]]`; ABI TGLMT (và link RewriteColorIndex) dùng
     // `[[color(N+I)]]` như converter cũ. GL 3.3 chỉ hợp lệ index≠0 tại location 0.
-    if (!isVertex && !finalLocs) {
+    if (isFragment && !finalLocs) {
         for (auto& v : out->outputs) {
             int idx = 0, fromL = -1;
             bool hasIdx = false;
@@ -1478,7 +1496,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
 
     // Re-emit (finalLocs): giữ ABI [[color(N+I)]] như converter cũ. Link đã
     // gán location/index cuối; SPIRV-Cross phát native [[color(N), index(I)]].
-    if (!isVertex && finalLocs) {
+    if (isFragment && finalLocs) {
         for (auto& v : out->outputs) {
             if (v.location < 0) continue;
             for (int idx = 0; idx <= v.index; ++idx) {
@@ -1528,7 +1546,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         if (isVertex) {
             remap(out->inputs, res.stage_inputs, "[[attribute(%d)]]", false);
             remap(out->outputs, res.stage_outputs, "[[user(locn%d)]]", false);
-        } else {
+        } else if (isFragment) {
             remap(out->inputs, res.stage_inputs, "[[user(locn%d)]]", false);
             remap(out->outputs, res.stage_outputs, "[[color(%d)]]", true);
         }
@@ -1628,7 +1646,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         out->usesInstanceID = hasB(spv::BuiltInInstanceIndex, spv::StorageClassInput) ||
                               hasB(spv::BuiltInInstanceId, spv::StorageClassInput);
         out->usesClipDistance = hasB(spv::BuiltInClipDistance, spv::StorageClassOutput);
-    } else {
+    } else if (isFragment) {
         out->usesFragCoord = hasB(spv::BuiltInFragCoord, spv::StorageClassInput);
         out->usesPointCoord = hasB(spv::BuiltInPointCoord, spv::StorageClassInput);
         out->usesFrontFacing = hasB(spv::BuiltInFrontFacing, spv::StorageClassInput);

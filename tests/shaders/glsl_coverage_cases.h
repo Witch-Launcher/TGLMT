@@ -20,6 +20,7 @@
 #include <cstdlib>
 #include <string>
 #include <vector>
+#include <unistd.h>
 
 namespace tglmt {
 
@@ -342,33 +343,38 @@ inline int GLSLProbeRunAll(const std::vector<GLSLProbeCase>& all,
     }
 
     if (GLSLProbeMetalAvail()) {
+        // Thư mục RIÊNG theo PID: CTest -j8 chạy nhiều test cùng gọi
+        // GLSLProbeRunAll; dùng chung /tmp/tglmt-glslprobe sẽ đè file/log của
+        // nhau ⇒ fail giả (test_glsl_coverage + test_glsl_builtin_modern_io).
+        const std::string dir = "/tmp/tglmt-glslprobe-" + std::to_string((long)getpid());
         {   // dọn thư mục tạm TRƯỚC khi ghi file .metal
-            std::string mk = "rm -rf /tmp/tglmt-glslprobe && mkdir -p /tmp/tglmt-glslprobe";
+            std::string mk = "rm -rf " + dir + " && mkdir -p " + dir;
             std::system(mk.c_str());
         }
-        std::string cmd = "cd /tmp/tglmt-glslprobe && xcrun -sdk macosx metal -c";
+        std::string cmd = "cd " + dir + " && xcrun -sdk macosx metal -c";
         std::vector<std::string> files(N);
         bool any = false;
         for (size_t i = 0; i < N; ++i) {
             if (!convOk[i]) continue;
-            char buf[64];
-            snprintf(buf, sizeof(buf), "/tmp/tglmt-glslprobe/s%03zu.metal", i);
-            files[i] = buf;
-            FILE* f = fopen(buf, "w");
+            char name[64];
+            snprintf(name, sizeof(name), "s%03zu.metal", i);
+            const std::string path = dir + "/" + name;
+            files[i] = path;
+            FILE* f = fopen(path.c_str(), "w");
             if (!f) continue;
             fputs(msl[i].c_str(), f);
             fclose(f);
-            cmd += " " + std::string(buf + 21) + " ";
+            cmd += " " + std::string(name) + " ";
             any = true;
         }
         if (any) {
-            cmd += "> /tmp/tglmt-glslprobe/compile.log 2>&1";
+            cmd += "> " + dir + "/compile.log 2>&1";
             std::system(cmd.c_str());
             // CHỐNG AN TOÀN: nếu chính lệnh metal hỏng (sai tham số, ...) thì
             // KHÔNG file nào được biên dịch ⇒ mọi case sẽ "pass" giả. Phải
             // phát hiện và báo lỗi harness, không báo pass.
             {
-                FILE* lf = fopen("/tmp/tglmt-glslprobe/compile.log", "r");
+                FILE* lf = fopen((dir + "/compile.log").c_str(), "r");
                 std::string lg0;
                 if (lf) {
                     char b[4096]; size_t n;
@@ -385,7 +391,7 @@ inline int GLSLProbeRunAll(const std::vector<GLSLProbeCase>& all,
             }
             std::string lg;
             {
-                FILE* f = fopen("/tmp/tglmt-glslprobe/compile.log", "r");
+                FILE* f = fopen((dir + "/compile.log").c_str(), "r");
                 if (f) {
                     char b[4096];
                     size_t n;
