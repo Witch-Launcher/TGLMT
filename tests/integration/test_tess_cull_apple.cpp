@@ -83,6 +83,13 @@ int main() {
     glDisable(0x0B71); glDisable(0x0BE2); glDisable(0x0B90);
     tglmt::GLuint pccw = Build("ccw"), pcw = Build("cw");
     if (!pccw || !pcw) return 1;
+    for (tglmt::GLuint pp : {pccw, pcw}) {
+        auto pit = ctx.programs.find(pp);
+        if (pit == ctx.programs.end() || !pit->second.rawTess) {
+            printf("FAIL: cull tess không đi raw (fallback legacy)\n");
+            return 1;
+        }
+    }
     unsigned char a[4] = {}, b[4] = {};
     bool accw = Rendered(pccw, a);
     bool acw = Rendered(pcw, b);

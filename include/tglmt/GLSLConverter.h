@@ -160,6 +160,14 @@ struct GLSLConvertResult {
     size_t tessPatchInStride = 0;
     bool tessHasPatchOut = false;
     bool tessHasPatchIn = false;
+    // Raw TCS đọc input per-vertex (spvIn buffer 22) — cần VS capture.
+    bool tessReadsInput = false;
+    struct TessInputField {
+        std::string name;
+        std::string mslType;
+        int arraySize = 0;
+    };
+    std::vector<TessInputField> tessInputFields;
     // Buffer slot cho tess I/O (T4 bind theo bảng này; tess I/O không có GL binding).
     struct TessIOSlot {
         std::string name;   // tên var GLSL (gl_in.* ghi "gl_Position"/"gl_PointSize")

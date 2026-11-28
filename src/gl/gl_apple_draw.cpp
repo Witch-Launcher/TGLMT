@@ -825,8 +825,6 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
                           GLint baseVertex, GLint first, GLsizei inst,
                           GLuint baseInstance) {
     if (mode != 0x000E /*PATCHES*/) return false;
-    // Raw tess subset chỉ có non-indexed; indexed cần VS capture chưa nối.
-    if (pr.rawTess && indexed) return false;
     if (inst == 0) return true;
     if (inst < 0) return false;
     if (!pr.appleTCS || !pr.appleTCSPipeline || !pr.appleTES || !pr.appleFS) return false;
@@ -1116,7 +1114,13 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
     metal::IBuffer* rawOut = nullptr;
     metal::IBuffer* rawPatchOut = nullptr;
     metal::IBuffer* rawIndirect = nullptr;
+    metal::IBuffer* rawIn = nullptr;
     if (pr.rawTess) {
+        if (pr.rawTessReadsInput) {
+            const size_t inStride = pr.rawTessInStride ? pr.rawTessInStride : 16;
+            rawIn = alloc((size_t)inputVerts * inStride);
+            if (!rawIn) return false;
+        }
         const size_t outStride = pr.rawTessOutStride ? pr.rawTessOutStride : 16;
         rawOut = alloc((size_t)totalPatches * outputCP * outStride);
         if (!rawOut) return false;
@@ -1261,6 +1265,10 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
         ce->setBuffer(indexBuf, (uint32_t)pr.vsCaptureIndexSlot, indexOff);
         ce->setBuffer(drawBuf, (uint32_t)pr.vsCaptureDrawSlot);
         ce->setBuffer(descBuf, (uint32_t)pr.vsCaptureDescSlot);
+        if (pr.rawTessReadsInput)
+            ce->setBuffer(rawIn, (uint32_t)(pr.rawTessCaptureSlot >= 0
+                                                ? pr.rawTessCaptureSlot
+                                                : 27));
         uint32_t groups = (uint32_t)(((size_t)inputVerts + 63) / 64);
         ce->dispatchGroups3D(groups, 1, 1, 64, 1, 1);
         if (!ce->endAndCommit()) return false;
@@ -1285,6 +1293,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
         bindComputeAtomics(ce.get(), pr.tcsAtomics);
         if (pr.tessFactorSlot >= 0) ce->setBuffer(factors, (uint32_t)pr.tessFactorSlot);
         if (pr.rawTess) {
+            if (pr.rawTessReadsInput) ce->setBuffer(rawIn, 22);
             ce->setBuffer(rawOut, 28);
             if (rawPatchOut) ce->setBuffer(rawPatchOut, 27);
             ce->setBuffer(rawIndirect, 29);

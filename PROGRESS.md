@@ -5,6 +5,75 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 
 ---
 
+## Session 2026-11-28 — D14.7c: raw tess VS capture/gl_in/gl_out/clip/indexed
+
+### Đã làm (file:line)
+- **VS capture cho raw TCS** (`src/gl/gl_program.cpp:648`): link chèn
+  `struct TGLMT_TCIn` + `device TGLMT_TCIn* [[buffer(slot)]]` vào kernel
+  `TGLMT_vs_capture`; slot trống **17..27**, lưu `rawTessCaptureSlot`.
+  Capture ghi `_out.tglmt_position`/`tglmt_ptSize`/field theo tên; field lạ
+  hoặc array → fallback legacy. Draw cấp `rawIn` (`inputVerts * stride`) và
+  bind slot capture + TCS `spvIn` 22 (`src/gl/gl_apple_draw.cpp:1119,1268,1296`).
+- **gl_in.length()** (`src/gl/glsl_to_msl_spirv.cpp:996`): chỉ trong TCS/TES,
+  rewrite thành `gl_PatchVerticesIn` trước glslang (SPIRV-Cross raw không biết
+  độ dài con trỏ). Link patch TES `uint gl_PatchVerticesIn = 0;` → `outCP`
+  (`src/gl/gl_program.cpp:949`).
+- **gl_out/gl_ClipDistance**: bỏ guard reject; SPIRV-Cross phát buffer
+  `spvOut`/clip attribute; raw draw đã bind. **Indexed/baseVertex** raw: bỏ
+  reject `rawTess && indexed` (`src/gl/gl_apple_draw.cpp:825`).
+- **Stride interstage** (`src/gl/glsl_to_msl_spirv.cpp:406,525,1750`): parse
+  định nghĩa MSL `TGLMT_TCOut/TCIn/TEIn` + alias `main0_patchOut/patchIn`;
+  tính sizeof/align thay vì reflection `stage_outputs` (builtin block chứa
+  member không active). Nếu TCS out/TES in lệch stride hoặc patch layout →
+  `forceLegacyAll` (`src/gl/gl_program.cpp:844`).
+- **Image reflection** (`src/gl/glsl_to_msl_spirv.cpp:671`): bỏ
+  `readonly/writeonly/coherent/volatile/restrict/highp/mediump/lowp` sau
+  `uniform` để `uniform readonly image2D uImg` giữ đúng binding/slot.
+- **glslang atomic limits** (`src/gl/glsl_to_msl_spirv.cpp:271`):
+  `SpirvResources()` đặt atomic counter binding/size tối thiểu desktop GL 4.6
+  (8 binding, 16384 byte) thay default glslang 1 → FS atomic binding 3 raw.
+- Test mới `tests/integration/test_tess_raw_input_apple.cpp`; thêm assertion
+  raw vào `test_tess_vs_capture_apple`, `test_tess_cull_apple`,
+  `test_tess_clip_distance_apple`, `test_tess_tri_cp_apple`,
+  `test_tess_quad_apple`.
+
+### Kiểm chứng (test ID + output thật)
+- `ctest -j8` trong `build-work`: **221/221 PASS**, `Total Test time (real) =
+  41.67 sec` — nhãn `REFERENCE_ONLY`.
+- 13/13 test tess standalone trên macOS GPU (`OTHER_GPU`) PASS:
+  `test_tess_raw_input_apple PASS (raw TCS gl_in + VS capture)`;
+  `test_tess_vs_capture_apple PASS (VS capture + gl_in + indexed baseVertex +
+  per-stage uniforms/samplers/UBO/SSBO/image/atomic + TCS gl_out->TES gl_in +
+  FBO/MSAA/MRT + instancing)`;
+  `test_tess_tri_cp_apple PASS (triangle domain, 2 patches, input CP 3 !=
+  output CP 5)`; `test_tess_quad_apple PASS (quad domain, 2 patches, input CP
+  3 != output CP 5, runtime counts)`;
+  `test_tess_cull_apple PASS (cull + cw/ccw đúng)`;
+  `test_tess_clip_distance_apple PASS`; các test tess còn lại PASS.
+- `test_tess_vs_capture_apple` không còn log fallback atomic; assertion
+  `rawTess` PASS. `test_tess_spacing_apple` PASS nhưng chưa assert raw.
+- `build-work` và `build-metal-lib` rebuild PASS.
+
+### Trạng thái
+- `PARTIALLY_IMPLEMENTED`: raw TCS/TES subset gồm resource, VS capture,
+  `gl_in`/`gl_out`, clip distance, indexed/baseVertex, CP3→CP5.
+- Fallback legacy còn lại: isolines, mixed ABI, stride/patch mismatch, capture
+  field lạ/array, hết slot capture.
+- `NOT_VERIFIED`: raw tess trên A11; Iris shaderpack thật; spacing raw.
+
+### Blocker
+1. Volume `/Volumes/project` còn ~2.6GB — không build full test suite
+   `TGLMT_APPLE_METAL=ON`; dùng `build-metal-lib` + test standalone.
+2. Thiếu thiết bị A11 + Iris pack.
+
+### Bước tiếp theo
+1. D14.8: argument buffer fallback khi >31 buffer; báo `HARDWARE_LIMITED`
+   khi vượt sampler 16/texture 96 trên A11.
+2. Chạy Iris + A11; kiểm tra raw spacing/isolines; mở rộng raw tess nếu cần.
+3. Rà soát `third_party/` (submodule/vendor) trước commit.
+
+---
+
 ## Session 2026-11-27 — D-014 Phase 3: TCS/TES qua SPIR-V (subset raw + fallback)
 
 ### Đã làm (file:line)

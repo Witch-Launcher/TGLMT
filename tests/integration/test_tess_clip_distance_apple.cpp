@@ -47,6 +47,7 @@ int main() {
     glLinkProgram(p);
     tglmt::GLint ok=0; glGetProgramiv(p,0x8B82,&ok);
     if(!ok){ char log[4096]={}; glGetProgramInfoLog(p,sizeof(log),nullptr,log); printf("link: %s\n",log); return 1; }
+    { auto pit=ctx.programs.find(p); if(pit==ctx.programs.end()||!pit->second.rawTess){ printf("FAIL: clip tess không đi raw\n"); return 1; } }
     tglmt::GLuint vao=0; glGenVertexArrays(1,&vao); glBindVertexArray(vao);
     glViewport(0,0,64,64); glDisable(0x0B71); glDisable(0x0B44); glDisable(0x0BE2);
     glClearColor(0,0,1,1); glClear(0x4000);

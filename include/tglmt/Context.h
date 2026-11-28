@@ -310,6 +310,9 @@ struct ProgramObject {
     bool rawTessHasPatchOut = false;
     bool rawTessHasPatchIn = false;
     bool rawTessTesReadsInput = false;
+    bool rawTessReadsInput = false;
+    size_t rawTessInStride = 0;
+    int rawTessCaptureSlot = -1; // buffer slot VS capture ghi TGLMT_TCIn
     // T4b stage 2: uniform (không phải block/sampler) theo TỪNG stage tess.
     // Mỗi stage có TGLMTUniforms riêng nên backend copy từ pr.uniforms[loc]
     // vào buffer stage-local trước khi bind buffer(16).

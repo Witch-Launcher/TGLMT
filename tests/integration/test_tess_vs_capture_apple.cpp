@@ -24,9 +24,9 @@ static const char* kTCS =
     "#version 460 core\n"
     "layout(vertices = 3) out;\n"
     "in vec2 vPos[];\n"
-    "out vec2 vPos[];\n"
+    "out vec2 tcPos[];\n"
     "in float vBias[];\n"
-    "out float vBias[];\n"
+    "out float tcBias[];\n"
     "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
     "out gl_PerVertex { vec4 gl_Position; } gl_out[];\n"
     "uniform vec4 uPatchColor;\n"
@@ -37,9 +37,9 @@ static const char* kTCS =
     "layout(binding = 3, offset = 0) uniform atomic_uint uCounter;\n"
     "patch out vec4 pColor;\n"
     "void main() {\n"
-    "  vPos[gl_InvocationID] = vPos[gl_InvocationID];\n"
-    "  vBias[gl_InvocationID] = vBias[gl_InvocationID];\n"
-    "  gl_out[gl_InvocationID].gl_Position = vec4(vPos[gl_InvocationID], 0.25, 1.0);\n"
+    "  tcPos[gl_InvocationID] = vPos[gl_InvocationID];\n"
+    "  tcBias[gl_InvocationID] = vBias[gl_InvocationID];\n"
+    "  gl_out[gl_InvocationID].gl_Position = vec4(tcPos[gl_InvocationID], 0.25, 1.0);\n"
     "  uint cnt = atomicCounterIncrement(uCounter);\n"
     "  if (gl_InvocationID == 0) {\n"
     "    pColor = (vBias[0] > 0.5)\n"
@@ -53,7 +53,8 @@ static const char* kTES =
     "#version 460 core\n"
     "layout(triangles) in;\n"
     "in gl_PerVertex { vec4 gl_Position; } gl_in[];\n"
-    "in vec2 vPos[];\n"
+    "in vec2 tcPos[];\n"
+    "in float tcBias[];\n"
     "patch in vec4 pColor;\n"
     "uniform vec4 uTint;\n"
     "uniform sampler2D uTex;\n"
@@ -63,9 +64,8 @@ static const char* kTES =
     "layout(binding = 3, offset = 0) uniform atomic_uint uCounter;\n"
     "out vec4 vColor;\n"
     "void main() {\n"
-    "  vec2 p = vPos[0] * gl_TessCoord.x + vPos[1] * gl_TessCoord.y + vPos[2] * gl_TessCoord.z;\n"
-    "  float cpW = (gl_in[0].gl_Position.z > 0.2 ? 1.0 : 0.0) *\n"
-    "              (gl_in.length() == 3 ? 1.0 : 0.0);\n"
+    "  vec2 p = tcPos[0] * gl_TessCoord.x + tcPos[1] * gl_TessCoord.y + tcPos[2] * gl_TessCoord.z;\n"
+    "  float cpW = (gl_in[0].gl_Position.z > 0.2 && gl_in[2].gl_Position.z > 0.2) ? 1.0 : 0.0;\n"
     "  vColor = pColor * uTint * texture(uTex, vec2(0.5)) * uBlockColor * uSsboColor * imageLoad(uImg, ivec2(0)) * cpW;\n"
     "  gl_Position = vec4(p, 0.0, 1.0);\n"
     "}\n";
@@ -139,6 +139,8 @@ int main() {
         printf("FAIL link: %s\n", log);
         return 1;
     }
+    { auto pit = ctx.programs.find(p); if (pit == ctx.programs.end() || !pit->second.rawTess) {
+        printf("FAIL: vs_capture không đi raw (fallback legacy)\n"); return 1; } }
     tglmt::GLint al0 = glGetAttribLocation(p, "aPos");
     tglmt::GLint al1 = glGetAttribLocation(p, "aBias");
     if (al0 != 0 || al1 != 1) {

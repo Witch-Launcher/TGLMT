@@ -39,12 +39,13 @@ static const char* kTES =
     "out vec4 vColor;\n"
     "void main() {\n"
     "  vec3 uv = gl_TessCoord;\n"
-    "  vec2 p0 = gl_in[0].gl_Position.xy;\n"
-    "  vec2 p1 = gl_in[1].gl_Position.xy;\n"
-    "  vec2 p2 = gl_in[2].gl_Position.xy;\n"
+    "  vec2 p0 = vPos[0];\n"
+    "  vec2 p1 = vPos[1];\n"
+    "  vec2 p2 = vPos[2];\n"
     "  vec2 p = p0*uv.x + p1*uv.y + p2*uv.z;\n"
     "  vec4 col = pColor;\n"
     "  if (gl_PatchVerticesIn != 5 || gl_in.length() != 5\n"
+    "      || gl_in[0].gl_Position.w < 0.5\n"
     "      || gl_TessLevelOuter[0] < 1.5 || gl_TessLevelOuter[2] < 1.5\n"
     "      || gl_TessLevelInner[0] < 1.5\n"
     "      || gl_PrimitiveID > 1)\n"
@@ -96,6 +97,8 @@ int main() {
     glLinkProgram(p);
     tglmt::GLint ok = 0;
     glGetProgramiv(p, 0x8B82, &ok);
+    if (ok) { auto pit = ctx.programs.find(p); if (pit == ctx.programs.end() || !pit->second.rawTess) {
+        printf("FAIL: tri/quad tess không đi raw (fallback legacy)\n"); return 1; } }
     if (!ok) {
         char log[4096] = {};
         glGetProgramInfoLog(p, sizeof(log), nullptr, log);

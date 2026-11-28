@@ -642,6 +642,83 @@ static bool FinishGeometryProgram(Context& c, ProgramObject& pr, ShaderObject* v
     return true;
 }
 
+// D14.7c: VS capture ghi thêm struct TGLMT_TCIn (raw TCS input) vào slot trống 17..27.
+// Capture kernel đã có sẵn _out; chỉ cần nối field cùng tên. Field lạ/array đã
+// bị adapter từ chối để fallback legacy trước khi tới đây.
+static bool InjectRawTessInputCapture(ProgramObject& pr, const GLSLConvertResult& tcs,
+                                      std::string* err) {
+    if (!tcs.tessReadsInput) return true;
+    if (tcs.tessInputFields.empty()) {
+        if (err) *err = "raw tess input rỗng";
+        return false;
+    }
+    const std::string& src = tcs.msl;
+    size_t sp = src.find("struct TGLMT_TCIn");
+    if (sp == std::string::npos) {
+        if (err) *err = "raw tess input: thiếu TGLMT_TCIn";
+        return false;
+    }
+    size_t sb = src.find('{', sp);
+    size_t se = sb == std::string::npos ? std::string::npos : src.find("};", sb);
+    if (se == std::string::npos) {
+        if (err) *err = "raw tess input: TGLMT_TCIn không đóng";
+        return false;
+    }
+    std::string def = src.substr(sp, se + 2 - sp);
+    std::string& out = pr.vertexCaptureMSL;
+    size_t kp = out.find("kernel void TGLMT_vs_capture");
+    if (kp == std::string::npos) {
+        if (err) *err = "raw tess input: thiếu VS capture kernel";
+        return false;
+    }
+    out.insert(kp, def + "\n");
+    const std::string sig = "    uint tglmt_tid [[thread_position_in_grid]]) {";
+    size_t sp2 = out.find(sig);
+    if (sp2 == std::string::npos) {
+        if (err) *err = "raw tess input: không thấy signature capture";
+        return false;
+    }
+    int slot = -1;
+    for (int cand = 27; cand >= 17; --cand) {
+        bool used = false;
+        for (auto& cs : pr.vsCaptureSlots)
+            if (cs.slot == cand) { used = true; break; }
+        if (!used) { slot = cand; break; }
+    }
+    if (slot < 0) {
+        if (err) *err = "raw tess input: hết buffer slot cho VS capture";
+        return false;
+    }
+    out.replace(sp2, sig.size(),
+                "    device TGLMT_TCIn* tglmt_rawIn [[buffer(" +
+                    std::to_string(slot) + ")]],\n" + sig);
+    pr.rawTessCaptureSlot = slot;
+    std::string body;
+    for (auto& f : tcs.tessInputFields) {
+        bool captured = false;
+        for (auto& cs : pr.vsCaptureSlots)
+            if (cs.name == f.name) { captured = true; break; }
+        if (!captured) {
+            if (err) *err = "raw tess input: VS capture thiếu field `" + f.name + "`";
+            return false;
+        }
+        std::string expr;
+        if (f.name == "gl_Position") expr = "_out.tglmt_position";
+        else if (f.name == "gl_PointSize") expr = "_out.tglmt_ptSize";
+        else expr = "_out." + f.name;
+        body += "  tglmt_rawIn[tglmt_tid]." + f.name + " = " + expr + ";\n";
+    }
+    size_t end = out.rfind('}');
+    if (end == std::string::npos) {
+        if (err) *err = "raw tess input: capture kernel không đóng";
+        return false;
+    }
+    out.insert(end, body);
+    pr.rawTessReadsInput = true;
+    pr.rawTessInStride = tcs.tessInStride;
+    return true;
+}
+
 void glLinkProgram(GLuint p) {
     Context& c = Context::Current();
     auto itp = c.programs.find(p);
@@ -764,28 +841,42 @@ void glLinkProgram(GLuint p) {
     // link thay vì link OK nhưng vẽ sai/câm (trung thực, đúng nếp P6f).
     // Draw path cũng đã từ chối hasTessStages + PATCHES (trace-only, xem AppleDrawGL).
     bool rawTessProgram = false;
+    auto forceLegacyAll = [&]() -> bool {
+        auto toLegacy = [&](ShaderObject* sh) -> bool {
+            if (!sh) return true;
+            GLSLConvertResult lr = ConvertGLSLtoMSL(sh->source, sh->type);
+            if (!lr.ok) {
+                pr.infoLog = "error: legacy tess convert: " + lr.log;
+                return false;
+            }
+            sh->conv = std::move(lr);
+            sh->msl = sh->conv.msl;
+            return true;
+        };
+        if (!toLegacy(vs) || !toLegacy(tcs) || !toLegacy(tes) || !toLegacy(fs))
+            return false;
+        pr.vertexMSL = vs->msl;
+        pr.fragmentMSL = fs->msl;
+        pr.tessControlMSL = tcs->msl;
+        pr.tessEvalMSL = tes->msl;
+        rawTessProgram = false;
+        return true;
+    };
     if (pr.hasTessStages) {
         // TCS/TES phải cùng một ABI. Nếu compile-time một stage đi raw còn
         // stage kia fallback legacy (ví dụ TCS có input nhưng TES không), ép
         // CẢ bốn stage về legacy trước khi link; trộn ABI sẽ bind sai buffer.
         if (tcs && tes && tcs->conv.rawABI != tes->conv.rawABI) {
-            auto toLegacy = [&](ShaderObject* sh) -> bool {
-                if (!sh) return true;
-                GLSLConvertResult lr = ConvertGLSLtoMSL(sh->source, sh->type);
-                if (!lr.ok) {
-                    pr.infoLog = "error: legacy tess convert: " + lr.log;
-                    return false;
-                }
-                sh->conv = std::move(lr);
-                sh->msl = sh->conv.msl;
-                return true;
-            };
-            if (!toLegacy(vs) || !toLegacy(tcs) || !toLegacy(tes) || !toLegacy(fs))
-                return;
-            pr.vertexMSL = vs->msl;
-            pr.fragmentMSL = fs->msl;
-            pr.tessControlMSL = tcs->msl;
-            pr.tessEvalMSL = tes->msl;
+            if (!forceLegacyAll()) return;
+        }
+        // Raw interstage là buffer thô: layout TCS out và TES in phải trùng
+        // tuyệt đối. Shader hợp lệ có thể prune varying không dùng ở TES; khi
+        // đó dùng legacy (đã hỗ trợ) thay vì fail link.
+        if (tcs && tes && tcs->conv.rawABI && tes->conv.rawABI &&
+            (tcs->conv.tessOutStride != tes->conv.tessInStride ||
+             tcs->conv.tessHasPatchOut != tes->conv.tessHasPatchIn ||
+             tcs->conv.tessPatchOutStride != tes->conv.tessPatchInStride)) {
+            if (!forceLegacyAll()) return;
         }
         // D-014 Phase 3: TCS/TES do SPIRV-Cross sinh (multi_patch_workgroup /
         // raw_buffer_tese_input). Subset: resource raw (uniform/UBO/SSBO/
@@ -852,6 +943,15 @@ void glLinkProgram(GLuint p) {
             for (size_t q = 0; (q = tesMsl.find(zeroStride, q)) != std::string::npos;
                  q += realStride.size())
                 tesMsl.replace(q, zeroStride.size(), realStride);
+            // SPIRV-Cross dịch TES riêng stage nên không biết input patch size
+            // (TCS output CP) và hardcode gl_PatchVerticesIn = 0. Link đã biết
+            // outCP; thay để gl_in.length()/gl_PatchVerticesIn đúng GL.
+            const std::string pvZero = "uint gl_PatchVerticesIn = 0;";
+            const std::string pvReal =
+                "uint gl_PatchVerticesIn = " + std::to_string(outCP) + ";";
+            for (size_t q = 0; (q = tesMsl.find(pvZero, q)) != std::string::npos;
+                 q += pvReal.size())
+                tesMsl.replace(q, pvZero.size(), pvReal);
             // TES output → FS input: link theo tên như varying GL, không dựa
             // location tạm 900 của Metal interstage.
             {
@@ -925,6 +1025,7 @@ void glLinkProgram(GLuint p) {
         // T4b: VS prepass. Link theo tên (GLSL varying match), không dựa
         // location của Metal interstage vì các stage giao tiếp qua buffer.
         bool needCapture = false;
+        if (rawTessProgram && tcs->conv.tessReadsInput) needCapture = true;
         for (auto& a : vs->conv.inputs) {
             if (a.location < 0 || a.location >= 16) {
                 pr.infoLog = "error: T4b yêu cầu VS attribute có layout(location=0..15) "
@@ -1148,6 +1249,13 @@ void glLinkProgram(GLuint p) {
                 pr.vsCaptureDescSlot = capConv.captureDescSlot;
                 for (auto& s : capConv.captureSlots)
                     pr.vsCaptureSlots.push_back({s.name, s.slot, s.mslType, s.isGlIn, s.arraySize});
+                if (rawTessProgram && tcs->conv.tessReadsInput) {
+                    std::string ierr;
+                    if (!InjectRawTessInputCapture(pr, tcs->conv, &ierr)) {
+                        pr.infoLog = "error: " + ierr;
+                        return;
+                    }
+                }
                 // Mọi gl_in/TCS in phải có capture slot (gl_Position/PointSize luôn có).
                 for (auto& s : tcv.tessSlots) {
                     if (!s.isInput) continue;

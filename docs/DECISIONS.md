@@ -468,13 +468,33 @@ thỏa subset; ngoài subset fallback cả VS/TCS/TES/FS về converter cũ:
   Link dùng chung đường resource của tess legacy (`tcsUniforms`/`tesUniforms`,
   `tcsSamplers`/`tesSamplers`, `tcsShaderBlocks`/`tesShaderBlocks`,
   `tcsImages`/`tesImages`, `tcsAtomics`/`tesAtomics`); draw bind theo stage.
-- Subset hiện tại **reject** (fallback legacy): isolines; TCS đọc input VS
-  capture (`spvIn`); source có `gl_in`/`gl_out`/`gl_ClipDistance`; FS/TCS lỗi
-  atomic binding vượt limit glslang.
-- Raw draw nằm trong `AppleDrawTess` (không còn hàm riêng): non-indexed
+- Subset hiện tại **reject** (fallback legacy): isolines; mixed ABI; TCS/TES
+  lệch stride hoặc patch layout; capture field lạ/array; hết slot capture.
+- Raw draw nằm trong `AppleDrawTess` (không còn hàm riêng): non-indexed/indexed
   `GL_PATCHES`; TCS dispatch `(totalPatches,1,1)` threads `(outputCP,1,1)`;
   bind `spvOut` 28, `spvPatchOut` 27, indirect 29, factor 26; TES bind `spvIn`
   22, `spvPatchIn` 20, factor 26; `drawPatches(outputCP,0,totalPatches)`.
+
+**D14.7c — raw tess VS capture/gl_in/gl_out/clip/indexed (2026-11-28).**
+- VS capture kernel nhận thêm `device TGLMT_TCIn* [[buffer(slot)]]` ở slot
+  trống **17..27**; link chèn struct + field từ `_out`
+  (`gl_program.cpp:648`); draw cấp `rawIn` và bind slot capture + TCS
+  `spvIn` 22 (`gl_apple_draw.cpp:1119,1268,1296`).
+- `gl_in.length()` (chỉ TCS/TES) rewrite thành `gl_PatchVerticesIn` trước
+  glslang; TES link patch `gl_PatchVerticesIn = 0` → `outCP`
+  (`glsl_to_msl_spirv.cpp:996`, `gl_program.cpp:949`).
+- Bỏ guard reject `gl_in`/`gl_out`/`gl_ClipDistance` và `rawTess && indexed`;
+  SPIRV-Cross phát buffer/attribute, draw bind tương ứng.
+- Stride interstage parse trực tiếp struct MSL (`TGLMT_TCOut/TCIn/TEIn`,
+  alias `main0_patchOut/patchIn`); lệch stride/patch → ép cả 4 stage legacy
+  (`glsl_to_msl_spirv.cpp:406,525,1750`, `gl_program.cpp:844`).
+- Image reflection bỏ memory/precision qualifier sau `uniform`; glslang
+  atomic limits nâng lên 8 binding / 16384 byte (`SpirvResources`).
+- **Bằng chứng:** `ctest -j8` **221/221 PASS**; 13/13 test tess trên macOS
+  `OTHER_GPU` PASS; `test_tess_raw_input_apple`, `test_tess_vs_capture_apple`
+  (raw assertion), tri/quad CP3→CP5, cull/clip raw đều PASS. Fallback còn:
+  isolines, mixed ABI, stride/patch mismatch, capture field lạ/array, hết slot.
+  **NOT_VERIFIED:** A11 + Iris thật; `test_tess_spacing_apple` raw.
 
 **D14.5b — separate sampler KHÔNG áp dụng cho desktop GL.** `uniform sampler s;`
 và `uniform texture2D t;` là cú pháp Vulkan GLSL/HLSL; glslang từ chối ở desktop
@@ -506,4 +526,4 @@ GLSL (`unexpected IDENTIFIER`). Desktop GL dùng combined `sampler2D` +
   dual-source blending thật; storage image/atomic binding trong draw path
   (reflection đã có, draw chưa dùng hết); compute đặc biệt (specialization
   constant local size, shared memory/barrier phức tạp) chưa phủ test; raw tess
-  cho VS capture/`gl_in`/`gl_out`/clip chưa làm (fallback legacy).
+  cho spacing/isolines chưa kiểm chứng; raw tess trên A11/Iris thật.

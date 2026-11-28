@@ -268,6 +268,30 @@ using spirv_cross::ShaderResources;
 using spirv_cross::SPIRType;
 using spirv_cross::SPIRVariable;
 
+const TBuiltInResource* SpirvResources() {
+    static const TBuiltInResource r = [] {
+        TBuiltInResource x = *GetDefaultResources();
+        // Desktop GL 4.6 yêu cầu tối thiểu 8 atomic counter binding; default
+        // glslang là 1 (đủ cho sample cũ, thiếu cho shader thật/Iris).
+        x.maxAtomicCounterBindings = 8;
+        x.maxVertexAtomicCounters = 8;
+        x.maxTessControlAtomicCounters = 8;
+        x.maxTessEvaluationAtomicCounters = 8;
+        x.maxGeometryAtomicCounters = 8;
+        x.maxFragmentAtomicCounters = 8;
+        x.maxCombinedAtomicCounters = 8;
+        x.maxVertexAtomicCounterBuffers = 8;
+        x.maxTessControlAtomicCounterBuffers = 8;
+        x.maxTessEvaluationAtomicCounterBuffers = 8;
+        x.maxGeometryAtomicCounterBuffers = 8;
+        x.maxFragmentAtomicCounterBuffers = 8;
+        x.maxCombinedAtomicCounterBuffers = 8;
+        x.maxAtomicCounterBufferSize = 16384;
+        return x;
+    }();
+    return &r;
+}
+
 void EnsureGlslang() {
     static std::once_flag once;
     std::call_once(once, [] { glslang::InitializeProcess(); });
@@ -360,6 +384,156 @@ SizeAlign LayoutOf(CompilerMSL& msl, const SPIRType& t) {
         case SPIRType::Double: return {8, 8, true};
         default: return {4, 4, true};
     }
+}
+
+
+// ---------- MSL struct layout (interstage raw tess) ----------
+// SPIRV-Cross không expose struct interstage qua Resource; builtin block chứa
+// cả member không active. Parse đúng định nghĩa MSL đã sinh để lấy sizeof/field.
+struct MslFieldText {
+    std::string type;
+    std::string name;
+    int array = 0;
+};
+
+std::string MslTrim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace((unsigned char)s[a])) ++a;
+    while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+
+bool MslStructFields(const std::string& text, const std::string& name,
+                     std::vector<MslFieldText>& out, int depth = 0) {
+    if (depth > 8) return false;
+    const std::string key = "struct " + name;
+    size_t p = text.find(key);
+    if (p == std::string::npos) return false;
+    p = text.find('{', p + key.size());
+    if (p == std::string::npos) return false;
+    size_t e = text.find("};", p + 1);
+    if (e == std::string::npos) return false;
+    std::string body = text.substr(p + 1, e - p - 1);
+    size_t pos = 0;
+    while (pos < body.size()) {
+        size_t semi = body.find(';', pos);
+        if (semi == std::string::npos) break;
+        std::string line = body.substr(pos, semi - pos);
+        pos = semi + 1;
+        // bỏ attribute [[...]]
+        for (;;) {
+            size_t a = line.find("[[");
+            if (a == std::string::npos) break;
+            size_t b = line.find("]]", a + 2);
+            if (b == std::string::npos) { line.erase(a); break; }
+            line.erase(a, b + 2 - a);
+        }
+        line = MslTrim(line);
+        if (line.empty() || line.rfind("//", 0) == 0) continue;
+        MslFieldText f;
+        // mảng C: T name[N]
+        size_t lb = line.rfind('[');
+        if (lb != std::string::npos && line.back() == ']') {
+            std::string n = line.substr(lb + 1, line.size() - lb - 2);
+            if (!n.empty() && n.find_first_not_of("0123456789") == std::string::npos) {
+                f.array = std::atoi(n.c_str());
+                line = MslTrim(line.substr(0, lb));
+            }
+        }
+        size_t sp = line.find_last_of(" \t");
+        if (sp == std::string::npos) continue;
+        f.type = MslTrim(line.substr(0, sp));
+        f.name = MslTrim(line.substr(sp + 1));
+        if (f.name.empty()) continue;
+        // spvUnsafeArray<T, N> (SPIRV-Cross dùng cho mảng)
+        if (f.type.rfind("spvUnsafeArray<", 0) == 0 && f.type.back() == '>') {
+            std::string inner = f.type.substr(15, f.type.size() - 16);
+            size_t comma = inner.rfind(',');
+            if (comma == std::string::npos) continue;
+            std::string n = MslTrim(inner.substr(comma + 1));
+            f.type = MslTrim(inner.substr(0, comma));
+            f.array = std::atoi(n.c_str());
+        }
+        out.push_back(std::move(f));
+    }
+    return !out.empty();
+}
+
+SizeAlign MslTextLayout(const std::string& text, const std::string& rawType,
+                        int array, int depth = 0) {
+    if (depth > 8) return {};
+    std::string t = rawType;
+    t.erase(std::remove_if(t.begin(), t.end(),
+                           [](char c) { return std::isspace((unsigned char)c) != 0; }),
+            t.end());
+    if (array > 0) {
+        SizeAlign e = MslTextLayout(text, t, 0, depth + 1);
+        if (!e.ok) return e;
+        return {AlignUp(e.size, e.align) * (size_t)array, e.align, true};
+    }
+    if (t == "float" || t == "int" || t == "uint" || t == "bool" ||
+        t == "atomic_uint")
+        return {4, 4, true};
+    if (t == "half" || t == "short" || t == "ushort") return {2, 2, true};
+    if (t == "char" || t == "uchar") return {1, 1, true};
+    if (t == "long" || t == "ulong") return {8, 8, true};
+    auto vec = [&](const std::string& base, int n, size_t scalar, size_t a2, size_t a3) {
+        if (t != base + std::to_string(n)) return SizeAlign{};
+        if (n == 2) return SizeAlign{a2, a2, true};
+        if (n == 3) return SizeAlign{a3, a3, true};
+        return SizeAlign{a3, a3, true};
+    };
+    for (auto& b : {"float", "int", "uint"}) {
+        for (int n = 2; n <= 4; ++n) {
+            SizeAlign v = vec(b, n, 4, 8, 16);
+            if (v.ok) return v;
+        }
+    }
+    for (int n = 2; n <= 4; ++n) {
+        SizeAlign v = vec("half", n, 2, 4, 8);
+        if (v.ok) return v;
+    }
+    // ma trận floatCxR/halfCxR
+    auto mat = [&](const std::string& base) -> SizeAlign {
+        if (t.rfind(base, 0) != 0) return {};
+        size_t x = t.find('x');
+        if (x == std::string::npos) return {};
+        int cols = std::atoi(t.substr(base.size(), x - base.size()).c_str());
+        int rows = std::atoi(t.substr(x + 1).c_str());
+        if (cols <= 0 || rows <= 0) return {};
+        size_t col = rows == 2 ? 8 : 16;
+        size_t align = rows == 2 ? 8 : 16;
+        return {col * (size_t)cols, align, true};
+    };
+    for (auto& b : {"float", "half"}) {
+        SizeAlign m = mat(b);
+        if (m.ok) return m;
+    }
+    std::vector<MslFieldText> fields;
+    if (!MslStructFields(text, t, fields, depth + 1)) return {};
+    size_t off = 0, al = 1;
+    for (auto& f : fields) {
+        SizeAlign sa = MslTextLayout(text, f.type, f.array, depth + 1);
+        if (!sa.ok) return {};
+        off = AlignUp(off, sa.align);
+        off += sa.size;
+        al = std::max(al, sa.align);
+    }
+    return {AlignUp(off, al), al, true};
+}
+
+SizeAlign MslStructLayout(const std::string& text, const std::string& name) {
+    std::vector<MslFieldText> fields;
+    if (!MslStructFields(text, name, fields)) return {};
+    size_t off = 0, al = 1;
+    for (auto& f : fields) {
+        SizeAlign sa = MslTextLayout(text, f.type, f.array);
+        if (!sa.ok) return {};
+        off = AlignUp(off, sa.align);
+        off += sa.size;
+        al = std::max(al, sa.align);
+    }
+    return {AlignUp(off, al), al, true};
 }
 
 bool StructHasBoolMember(CompilerMSL& msl, const SPIRType& t) {
@@ -567,6 +741,19 @@ std::map<std::string, SrcLoc> ScanExplicitLocations(const std::string& src) {
             if (before == d) { ++d; }
         }
         (void)isUniform;
+        // Bỏ memory/precision qualifier của image: `uniform readonly image2D u;`
+        // (nếu không, `readonly` bị coi là type và reflection mất tên image).
+        for (;;) {
+            SkipSpace(src, d);
+            size_t before = d;
+            std::string q = ReadIdent(src, d);
+            if (q == "readonly" || q == "writeonly" || q == "coherent" ||
+                q == "volatile" || q == "restrict" || q == "highp" ||
+                q == "mediump" || q == "lowp")
+                continue;
+            d = before;
+            break;
+        }
         // Khai báo: TYPE a, b[N]; (uniform block: TYPE { ... };)
         SkipSpace(src, d);
         std::string type = ReadIdent(src, d);
@@ -802,6 +989,13 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
                                   : EShLangFragment;
     std::string text = DedupeIdenticalUniformBlocks(src);
     text = DedupeIdenticalFunctions(text);
+    // SPIRV-Cross raw TES không biết độ dài gl_in (con trỏ buffer) nên
+    // `gl_in.length()` thành false. Trong TCS/TES, độ dài này chính là
+    // gl_PatchVerticesIn (TCS: input CP; TES: input patch = TCS output CP).
+    if (isTessControl || isTessEval) {
+        for (size_t p = 0; (p = text.find("gl_in.length()", p)) != std::string::npos;)
+            text.replace(p, strlen("gl_in.length()"), "gl_PatchVerticesIn");
+    }
     if (text.empty() || text.back() != '\n') text += '\n';
     std::vector<uint32_t> spirv;
     if (prebuiltSpirv) {
@@ -826,7 +1020,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         shader.setEnvClient(glslang::EShClientOpenGL, glslang::EShTargetOpenGL_450);
         shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
 
-        if (!shader.parse(GetDefaultResources(), defaultVersion, false, EShMsgDefault)) {
+        if (!shader.parse(SpirvResources(), defaultVersion, false, EShMsgDefault)) {
             if (error) *error = std::string("glslang parse: ") + FirstLog(shader);
             return false;
         }
@@ -904,14 +1098,8 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     // chứng cull/depth/clip; raw tess chỉ nhận T4a (TCS sinh varying riêng,
     // TES dựng position). Resource (uniform/UBO/SSBO/sampler/image/atomic) đã
     // được raw hỗ trợ qua buffer slot 17..19 + texture/sampler.
-    if (isTessControl || isTessEval) {
-        if (text.find("gl_in") != std::string::npos ||
-            text.find("gl_out") != std::string::npos ||
-            text.find("gl_ClipDistance") != std::string::npos) {
-            if (error) *error = "tess raw: gl_in/gl_out/clip chưa hỗ trợ (dùng legacy)";
-            return false;
-        }
-    }
+    // Raw TCS input lấy từ VS capture (xem D14.7c). gl_out và clip distance
+    // đã dùng buffer/attribute do SPIRV-Cross sinh.
 
     // D-013b: path SPIR-V là duy nhất — SSBO/atomic/image KHÔNG bị từ chối
     // nữa. SPIRV-Cross phát MSL đầy đủ cho cả ba (device T* / device
@@ -1474,11 +1662,23 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
             out->msl.find("spvTessLevel [[buffer(26)]]") != std::string::npos ? 26 : -1;
         out->tessHasPatchOut =
             out->msl.find("spvPatchOut [[buffer(27)]]") != std::string::npos;
-        // TCS đọc input per-vertex (gl_in / in T x[]) cần VS capture; raw
-        // Phase 3 chưa nối capture → fallback legacy.
-        if (out->msl.find("spvIn [[buffer(22)]]") != std::string::npos) {
-            if (error) *error = "tess raw: TCS input cần VS capture (dùng legacy)";
-            return false;
+        // TCS đọc input per-vertex (gl_in / in T x[]) cần VS capture; link
+        // chèn capture field vào kernel VS (D14.7c). Field lạ/array → fallback.
+        out->tessReadsInput =
+            out->msl.find("spvIn [[buffer(22)]]") != std::string::npos;
+        if (out->tessReadsInput) {
+            std::vector<MslFieldText> fields;
+            if (!MslStructFields(out->msl, "TGLMT_TCIn", fields)) {
+                if (error) *error = "tess raw: không đọc được TGLMT_TCIn";
+                return false;
+            }
+            for (auto& f : fields) {
+                if (f.array > 0) {
+                    if (error) *error = "tess raw: TCS input mảng chưa hỗ trợ (dùng legacy)";
+                    return false;
+                }
+                out->tessInputFields.push_back({f.name, f.type, f.array});
+            }
         }
     }
     if (isTessEval) {
@@ -1545,25 +1745,23 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     // Per-vertex và per-patch là 2 struct riêng (buffer 28/22 và 27/20); tính
     // layout theo đúng thứ tự resource và kiểu MSL đã phát.
     if (isTessControl || isTessEval) {
-        auto strideOf = [&](const auto& rs, bool patch) -> size_t {
-            size_t off = 0, al = 1;
-            for (auto& r : rs) {
-                const bool isPatch = msl.has_decoration(r.id, spv::DecorationPatch);
-                if (isPatch != patch) continue;
-                SizeAlign sa = LayoutOf(msl, msl.get_type(r.base_type_id));
-                if (!sa.ok || sa.size == 0) continue;
-                off = AlignUp(off, sa.align);
-                off += sa.size;
-                if (sa.align > al) al = sa.align;
-            }
-            return off ? AlignUp(off, al) : 0;
+        // Struct interstage do SPIRV-Cross sinh chứa cả builtin; parse đúng
+        // định nghĩa MSL để lấy sizeof (builtin block có member không active).
+        auto setStride = [&](const char* name, size_t* dst) {
+            SizeAlign sa = MslStructLayout(out->msl, name);
+            if (sa.ok) *dst = sa.size;
         };
         if (isTessControl) {
-            out->tessOutStride = strideOf(res.stage_outputs, false);
-            out->tessPatchOutStride = strideOf(res.stage_outputs, true);
+            setStride("TGLMT_TCOut", &out->tessOutStride);
+            setStride("TGLMT_TCPatchOut", &out->tessPatchOutStride);
+            if (!out->tessPatchOutStride) setStride("main0_patchOut", &out->tessPatchOutStride);
+            if (!out->tessPatchOutStride) setStride("patchOut", &out->tessPatchOutStride);
+            setStride("TGLMT_TCIn", &out->tessInStride);
         } else {
-            out->tessInStride = strideOf(res.stage_inputs, false);
-            out->tessPatchInStride = strideOf(res.stage_inputs, true);
+            setStride("TGLMT_TEIn", &out->tessInStride);
+            setStride("TGLMT_TEPatchIn", &out->tessPatchInStride);
+            if (!out->tessPatchInStride) setStride("main0_patchIn", &out->tessPatchInStride);
+            if (!out->tessPatchInStride) setStride("patchIn", &out->tessPatchInStride);
         }
     }
 

@@ -33,7 +33,8 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
   raw; fallback converter cũ khi adapter lỗi. Test: `test_compute_spirv_raw`
   (plain uniform 16, SSBO 17, atomic 18, image 0/1, localSize 8x4x2), MSL
   compile `xcrun metal`; `ctest` 218/218.
-- [~] **D14.7** TCS/TES qua SPIR-V (Phase 3) — subset raw đã chạy E2E.
+- [x] **D14.7** TCS/TES qua SPIR-V (Phase 3) — subset raw chạy E2E; phần
+  ngoài subset (isolines, stride/patch mismatch) vẫn fallback legacy.
   - [x] **D14.7a** Adapter/link/draw raw cho TCS/TES không resource, không
     `gl_in`/`gl_out`/`gl_ClipDistance`; patch factor quad→triangle, TES
     `spvIn` stride, TES→FS location. Test: `test_tess_spirv_raw` PASS;
@@ -43,8 +44,11 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
     17..19, sampler/image; reserve buffer nội bộ 20..30. Test:
     `test_tess_raw_resources_apple` PASS (TCS: uniform + sampler + UBO + SSBO
     + atomic + image; TES: uniform + sampler + UBO + image), `ctest` 220/220.
-  - [ ] **D14.7c** Raw tess VS capture (`gl_in` từ VS), `gl_out`/`gl_in`
-    control-point position, clip distance; hiện các case này fallback legacy.
+  - [x] **D14.7c** Raw tess VS capture (`gl_in` từ VS), `gl_out`/`gl_in`
+    control-point position, clip distance, indexed/baseVertex. Test:
+    `test_tess_raw_input_apple` PASS; `test_tess_vs_capture_apple` PASS raw;
+    tri/quad CP3→CP5 PASS raw; cull/clip PASS raw; 13/13 test tess PASS;
+    `ctest` 221/221.
 - [ ] **D14.8** Argument buffer fallback khi >31 buffer; báo `HARDWARE_LIMITED`
   khi vượt sampler 16/texture 96 trên A11.
 - [ ] **D14.9** Chạy Iris shaderpack thật + pipeline/pixel trên A11; chuyển nhãn
