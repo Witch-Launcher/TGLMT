@@ -77,8 +77,8 @@ Each row gives:
 | L14 | No floating-point atomics (Apple7+) | `HARDWARE_LIMITED` | **OPEN** | — |
 | L15 | No texture (image) atomics (Apple6+; API iOS 17) | `HARDWARE_LIMITED` | **OPEN** | — |
 | L16 | Buffer argument table = 31 entries per stage | `HARDWARE_LIMITED` | **OPEN** | `GL_MAX_UNIFORM_BUFFER_BINDINGS` = 36 over-reports; the converter **fails at compile time** with a diagnostic |
-| L17 | Texture argument table: 31 (FST-2017) vs 96 (FST-2026) | `NOT_VERIFIED` | **OPEN** | `GL_MAX_TEXTURE_IMAGE_UNITS` = 32 — unsafe under either table |
-| L18 | Sampler argument table = 16 per stage | `HARDWARE_LIMITED` | **OPEN** | Unused samplers pruned; no hard count check |
+| L17 | Texture argument table: 31 (FST-2017) vs 96 (FST-2026) | `NOT_VERIFIED` | **OPEN** | Reports 16; link preflight enforces 96, so no Metal abort; 31 vs 96 still unproven on A11 |
+| L18 | Sampler argument table = 16 per stage | `HARDWARE_LIMITED` | **CLOSED** | Link preflight rejects >16 used samplers with `HARDWARE_LIMITED`; `GL_MAX_TEXTURE_IMAGE_UNITS` = 16 |
 | L19 | No layered rendering (Apple5+) | `HARDWARE_LIMITED` | **OPEN** | `makeMSAATargetLayered` uses `MTLTextureType2DMultisampleArray` (Apple7 for layered MSAA) |
 | L20 | No Metal 4 tier-2 barriers (`MTLAccessor`) | `HARDWARE_LIMITED` | **CLOSED** | Encoder-boundary ordering |
 | L21 | No geometry-shader stage in Metal; no mesh shader on A11 | `MISSING` (D-018 forbids HARDWARE_LIMITED) | **OPEN** | GS programs draw nothing |
@@ -94,7 +94,7 @@ Each row gives:
 | L31 | `glBlitFramebuffer` `GL_LINEAR` implemented as NEAREST | `MISSING` | **OPEN** | Visible divergence |
 | L32 | `glReadPixels` supports RGBA8 sources only | `MISSING` | **OPEN** | Float attachments read back wrong |
 | L33 | `glDrawTransformFeedback` replay does not restore attribute bindings | `MISSING` | **OPEN** | — |
-| L34 | `GL_MAX_VIEWPORTS` / `GL_MAX_CLIP_DISTANCES` / `GL_MAX_TEXTURE_IMAGE_UNITS` over-reported | `MISSING` | **OPEN** | App can be led into a Metal validation abort |
+| L34 | `GL_MAX_VIEWPORTS` / `GL_MAX_CLIP_DISTANCES` / `GL_MAX_UNIFORM_BUFFER_BINDINGS` over-reported | `MISSING` | **OPEN** | App can be led into a Metal validation abort; texture units now 16 |
 | L35 | `GL_MAX_TEXTURE_SIZE` etc. under-reported (8192 vs 16384) | `MISSING` (conservative) | **OPEN** | — |
 
 ---
@@ -321,8 +321,8 @@ feature, the fallback, and the status.
 | **Limit** | Apple's two Feature Set Table editions **disagree** about the A11: FST-2017 p.3 gives **31** for `iOS_GPUFamily4_v1`; FST p.7 gives **96** for Apple4. |
 | **Runtime query** | Compile a fragment function with N `[[texture(i)]]` bindings and find the largest N that compiles (the probe's `probeTextureBindingLimit()` in `docs/METAL_A11_CAPABILITIES.md` §4). The Metal compiler's error states the limit. |
 | **Affected GL** | `GL_MAX_TEXTURE_IMAGE_UNITS`, `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS`, and any shader with many texture units |
-| **Fallback** | TGLMT reports `GL_MAX_TEXTURE_IMAGE_UNITS` = **32** (`src/gl/gl_get.cpp:159`) and `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` = **48** (`include/tglmt/limits.h:13`). Under the 2017 table, 32 > 31 → a 32-texture fragment shader aborts the Metal command buffer. Under the 2026 table, 32 ≤ 96 → fine. |
-| **Status** | **OPEN** — `NOT_VERIFIED`. Until the device probe runs, the safe value is **16** (the GL 4.6 minimum for `GL_MAX_TEXTURE_IMAGE_UNITS`, safe under either table). `docs/METAL_A11_LIMITATIONS.md` §3 asserts the 31 figure as fact; **this document does not** — it is `NOT_VERIFIED` because Apple's own current documentation contradicts it. |
+| **Fallback** | TGLMT reports `GL_MAX_TEXTURE_IMAGE_UNITS` = **16** (`src/gl/gl_get.cpp:176`) and `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` = **48** (`include/tglmt/limits.h:13`). Link preflight counts texture slots per stage (`include/tglmt/ResourceLimits.h`) and rejects >96 with a clear `HARDWARE_LIMITED` infoLog before Metal compile. Reporting 16 is safe under both the 2017 (31) and 2026 (96) tables. |
+| **Status** | **OPEN** — `NOT_VERIFIED` for the *actual A11 value* (31 vs 96). The TGLMT behavior is safe: 16 reported, 96 enforced, no Metal abort. `docs/METAL_A11_LIMITATIONS.md` §3 asserts 31 as fact; **this document does not** — Apple's own current documentation contradicts it. |
 | **Class / evidence** | `NOT_VERIFIED` (not `HARDWARE_LIMITED` — the hardware limit is real, its *value* is unknown) · evidence: FST-2017 p.3 vs FST p.7. |
 
 ---
@@ -334,8 +334,8 @@ feature, the fallback, and the status.
 | **Limit** | Metal's **sampler state** argument table holds **16 entries per graphics or kernel function** on every Apple family. FST p.7: 16 for Apple2…Apple10, with footnote 3 adding that inline `constexpr` samplers declared in MSL **also count** against the same 16. FST-2017 p.3 gives 16 for `iOS_GPUFamily4_v1`. |
 | **Runtime query** | Compile a fragment function with N `[[sampler(i)]]` arguments and find the largest N that compiles (same probe technique as L17). |
 | **Affected GL** | `GL_MAX_TEXTURE_IMAGE_UNITS` (each GL texture unit carries its own sampler), `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` |
-| **Fallback** | The GLSL→MSL converter **prunes samplers that the shader does not actually reference** (`src/gl/glsl_to_msl.cpp:11907-11930`) so that only the *used* ones consume a `[[sampler(i)]]` slot; the texture slot is the sampler's index and the sampler slot is a separate counter (`sampSlot++`, `:11968-11970`). TGLMT's `kMaxTextureUnits` = **32** (`include/tglmt/StateTracker.h:17`) and the bridge's binding cache is `kBindSlots = 32` (`src/metal/AppleMetalBridge.mm:1121`). **There is no hard check that the used-sampler count ≤ 16** — a shader that genuinely uses more than 16 samplers will produce MSL with `[[sampler(16)]]`… and the **Metal library compiler** rejects it. That rejection is a clean compile error (`compileLibrary` returns `nullptr`, `src/metal/AppleMetalBridge.mm:1797-1800`) which TGLMT turns into `pr.infoLog = "error: MSL FS compile: …"` and `GL_LINK_STATUS = false` (`src/gl/gl_program.cpp:800-805`) — again **a diagnosable GL error, not a runtime abort**. |
-| **Status** | **OPEN** — `MISSING` (no pre-flight count check, no corrected limit query). The failure is safe (compile-time), but the app gets a link error instead of a clear "too many texture units". |
+| **Fallback** | The converter prunes unused samplers; link now counts **used** sampler slots per stage (`CountStageTableUse`, `include/tglmt/ResourceLimits.h`) and rejects >16 before MSL compile. `glLinkProgram` sets `GL_LINK_STATUS = false` with e.g. `error: fragment dùng 17 sampler, vượt Metal sampler argument table (16) — HARDWARE_LIMITED` (`src/gl/gl_program.cpp:727,1253,1394,1453,2002`). `GL_MAX_TEXTURE_IMAGE_UNITS` is **16** (`src/gl/gl_get.cpp:176`), so apps do not over-allocate. Test: `test_argument_table_limits` (16 PASS, 17 FAIL). |
+| **Status** | **CLOSED for TGLMT** — preflight + corrected query. A11 device execution is still `NOT_VERIFIED`; the hardware 16-entry limit itself remains. |
 | **Class / evidence** | `HARDWARE_LIMITED` · `REFERENCE_ONLY` · FST p.7 + footnote 3, FST-2017 p.3. |
 
 ---
@@ -387,7 +387,7 @@ Listing them here is the point of the document — they must not be filed under
 | L31 | **`glBlitFramebuffer` filtering** | `MTLBlitCommandEncoder` performs a straight copy; scaling + filtering needs a render pass — entirely doable on A11. | `GL_LINEAR` + scaling is implemented as **NEAREST**; MRT blits only handle attachment 0 (`src/metal/AppleMetalBridge.mm:2301-2314`; `docs/OPENGL_46_METAL_MAPPING.md` §2.4). | Do the scaled blit as a full-screen textured quad. | **OPEN** — `INCORRECT` |
 | L32 | **`glReadPixels` format coverage** | A GPU readback of any format is possible. | Only RGBA8 sources are supported; float attachments return quantised or zero data (`docs/OPENGL_46_METAL_MAPPING.md` §2.4). | Add a conversion pass. | **OPEN** — `PARTIAL` |
 | L33 | **`glDrawTransformFeedback` replay** | Purely a TGLMT implementation detail. | The replay does not restore the original attribute bindings (`docs/OPENGL_46_METAL_MAPPING.md` §2.5). | Rebuild the vertex descriptor from the captured varyings. | **OPEN** — `PARTIAL` |
-| L34 | **Over-reported limits** | These are TGLMT's own numbers, not the device's. | `GL_MAX_VIEWPORTS` = 16 (real: 1, L3); `GL_MAX_CLIP_DISTANCES` = 8 (real: 1, L4); `GL_MAX_TEXTURE_IMAGE_UNITS` = 32 (real: ≤ 31 or 96, L17); `GL_MAX_UNIFORM_BUFFER_BINDINGS` = 36 (real: 31, L16); `GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS` = 16 (real: 31 total across kinds). | Report the true value, or advertise the GL minimum **and** enforce the Metal limit so the failure is a GL error rather than a Metal abort. | **OPEN** — `INCORRECT` |
+| L34 | **Over-reported limits** | These are TGLMT's own numbers, not the device's. | `GL_MAX_VIEWPORTS` = 16 (real: 1, L3); `GL_MAX_CLIP_DISTANCES` = 8 (real: 1, L4); `GL_MAX_UNIFORM_BUFFER_BINDINGS` = 36 (real: 31, L16); `GL_MAX_SHADER_STORAGE_BUFFER_BINDINGS` = 16 (real: 31 total across kinds). `GL_MAX_TEXTURE_IMAGE_UNITS` is now 16 (sampler table, L18) and >96 textures fail preflight (L17). | Report the true value, or advertise the GL minimum **and** enforce the Metal limit so the failure is a GL error rather than a Metal abort. | **OPEN** — `INCORRECT` |
 | L35 | **Under-reported limits** | Conservative, not wrong — but it makes apps give up capability they could have. | `GL_MAX_TEXTURE_SIZE` = 8192 (real 16 384), `GL_MAX_CUBE_MAP_TEXTURE_SIZE` = 8192, `GL_MAX_RENDERBUFFER_SIZE` = 8192, `GL_MAX_VIEWPORT_DIMS` = 8192², `GL_MAX_FRAMEBUFFER_WIDTH/HEIGHT` = 8192 (`src/gl/gl_get.cpp:149-153, 244, 401-402`). FST p.8 gives 16 384 for all of these on Apple4. | Query the device (or use the documented family values) instead of hard-coding 8192. | **OPEN** — `PARTIAL` |
 
 ---

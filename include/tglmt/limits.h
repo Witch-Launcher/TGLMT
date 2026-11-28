@@ -15,4 +15,10 @@ inline constexpr int kMaxCombinedTextureImageUnits = 48;
 // GL_MAX_IMAGE_UNITS — số image unit cho mỗi stage.
 inline constexpr int kMaxImageUnits = 8;
 
+// Metal argument table per stage (A11/Apple4): sampler 16, texture 96.
+// GL_MAX_TEXTURE_IMAGE_UNITS phải <= sampler limit vì mỗi texture unit mang
+// sampler state; texture-only (texelFetch/image) vẫn có thể dùng tới 96.
+inline constexpr int kMetalMaxSamplersPerStage = 16;
+inline constexpr int kMetalMaxTexturesPerStage = 96;
+
 }  // namespace tglmt

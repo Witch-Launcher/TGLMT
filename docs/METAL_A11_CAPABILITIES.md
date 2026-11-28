@@ -257,7 +257,7 @@ is the one that decides A11. "A11?" below = **is the hardware family ≤ Apple4?
 | Texture atomics | `MTLTextureUsageShaderAtomic` | **17.0** | **No** (and beyond A11's max OS) | `MTLTexture.h:104` | No |
 | Storage modes | `MTLStorageModeShared` / `Private` / `Memoryless` | 8.0 | Yes | `MTLStorageMode` in `MTLTypes.h` | **Yes** — `DefaultTextureStorage()` (`:69-75`); depth is always Private (`:1429`, `:1567`, `:1577`, `:1604`, `:1632`, `:1650`, `:2189`) |
 | Max buffers per stage (argument table) | FST limits | — | **31** | FST p.7 "Maximum number of entries in the buffer argument table, per graphics or kernel function": Apple2–Apple10 = **31**; FST-2017 p.3 same row = 31 for `iOS_GPUFamily4_v1` | **Yes, but TGLMT over-reports** — `GL_MAX_UNIFORM_BUFFER_BINDINGS` = **36** (`src/gl/gl_get.cpp:183`) > 31. The *effective* budget is smaller still: the converter allocates graphics blocks from slot 17 and **refuses to compile** past slot 30 (`src/gl/glsl_to_msl.cpp:10736`, `:10694`) ⇒ **14 UBO+SSBO blocks per graphics stage**. That failure is a clean `GL_COMPILE_STATUS = false` with a diagnostic, **not** a runtime Metal abort — see `docs/HARDWARE_LIMITATIONS.md` L16. |
-| Max textures per stage (argument table) | FST limits | — | **31 (2017 table) / 96 (2026 table)** — **disagreement; see §2.5** | FST-2017 p.3 `iOS_GPUFamily4_v1` = 31; FST p.7 Apple4 = 96 | **TGLMT reports `GL_MAX_TEXTURE_IMAGE_UNITS` = 32** (`src/gl/gl_get.cpp:159`) — over 31 if the 2017 figure applies, under 96 if the 2026 figure applies. **Must be resolved on device.** |
+| Max textures per stage (argument table) | FST limits | — | **31 (2017 table) / 96 (2026 table)** — **disagreement; see §2.5** | FST-2017 p.3 `iOS_GPUFamily4_v1` = 31; FST p.7 Apple4 = 96 | **TGLMT reports `GL_MAX_TEXTURE_IMAGE_UNITS` = 16** (`src/gl/gl_get.cpp:176`) and preflights >16 sampler / >96 texture at link (`include/tglmt/ResourceLimits.h`) — safe under both tables; the actual A11 texture-table value is still `NOT_VERIFIED`. |
 | Max samplers per stage (argument table) | FST limits | — | **16** | FST p.7: 16 for every family; FST-2017 p.3 `iOS_GPUFamily4_v1` = 16. Footnote 3: inline `constexpr` samplers count toward the limit | **Yes** — `kBindSlots = 32` cache is a *cache* size, not a limit; the sampler limit is 16 |
 | Max vertex attributes per descriptor | FST limits | — | **31** | FST p.7; FST-2017 p.3 = 31 | **Yes** — `MTLVertexDescriptor` (`:1839-1844`) |
 | Max constant-buffer args per stage | FST limits | — | **31** | FST p.7 | Yes |
@@ -282,7 +282,7 @@ where they disagree:
 
 | Limit | FST-2017 (`iOS_GPUFamily4_v1`) | FST-2026 (Apple4) | Why it matters |
 |---|---|---|---|
-| Max entries in the **texture argument table** per graphics/kernel function | **31** | **96** | TGLMT reports `GL_MAX_TEXTURE_IMAGE_UNITS` = **32**. If the 2017 figure is the one the A11 enforces, a 32-texture fragment shader exceeds Metal's table. `docs/METAL_A11_LIMITATIONS.md` §3 asserts exactly this ("Metal tier-1 table of 31") — **but the 2026 table says 96 for Apple4**, so the assertion is not settled by the documentation. |
+| Max entries in the **texture argument table** per graphics/kernel function | **31** | **96** | TGLMT reports `GL_MAX_TEXTURE_IMAGE_UNITS` = **16** and preflights texture count at 96, so a shader cannot reach either table's limit unnoticed. `docs/METAL_A11_LIMITATIONS.md` §3 asserts exactly this ("Metal tier-1 table of 31") — **but the 2026 table says 96 for Apple4**, so the assertion is not settled by the documentation. |
 | Max `[[stage_in]]` inputs (scalars/vectors) **and** input components per fragment function | **60** | **124** | A GLSL fragment shader with >60 varyings (or >60 components) would fail to link on A11 if the 2017 figure applies. |
 
 **Important measurement detail discovered while writing this document** (and
@@ -306,8 +306,9 @@ vertex attributes and does not disturb the vertex-attribute limit.
 
 These **cannot** be resolved from documentation. They require the runtime probe
 in §4. Until then they are **`NOT_VERIFIED`** and the corresponding GL limit
-queries (`GL_MAX_TEXTURE_IMAGE_UNITS`, `GL_MAX_VARYING_COMPONENTS`,
-`GL_MAX_VARYING_VECTORS`) must be treated as unproven.
+queries (`GL_MAX_VARYING_COMPONENTS`, `GL_MAX_VARYING_VECTORS`) must be
+treated as unproven; `GL_MAX_TEXTURE_IMAGE_UNITS` is deliberately clamped to
+16 and >96 textures fail link preflight.
 
 ### 2.6 Compute, sync and barriers
 

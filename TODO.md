@@ -49,8 +49,12 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
     `test_tess_raw_input_apple` PASS; `test_tess_vs_capture_apple` PASS raw;
     tri/quad CP3→CP5 PASS raw; cull/clip PASS raw; 13/13 test tess PASS;
     `ctest` 221/221.
-- [ ] **D14.8** Argument buffer fallback khi >31 buffer; báo `HARDWARE_LIMITED`
-  khi vượt sampler 16/texture 96 trên A11.
+- [~] **D14.8** Argument table limits: preflight sampler 16/texture 96;
+  argument buffer fallback khi >31 buffer (deferred).
+  - [x] Preflight sampler/texture per stage trước MSL compile; link fail với
+    infoLog `HARDWARE_LIMITED`; `GL_MAX_TEXTURE_IMAGE_UNITS` = 16. Test:
+    `test_argument_table_limits` (16 PASS, 17 FAIL), `ctest` 222/222.
+  - [ ] Argument buffer fallback khi >31 buffer (chưa làm).
 - [ ] **D14.9** Chạy Iris shaderpack thật + pipeline/pixel trên A11; chuyển nhãn
   `REFERENCE_ONLY` → `A11_DEVICE`.
 

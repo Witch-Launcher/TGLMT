@@ -3,6 +3,7 @@
 #include "tglmt/gl46.h"
 #include "tglmt/Context.h"
 #include "tglmt/GLSLToMSLSpirv.h"
+#include "tglmt/ResourceLimits.h"
 #include "tglmt/glsl_type.h"
 #include "tglmt/GeometryEmulation.h"
 #include <algorithm>
@@ -719,6 +720,16 @@ static bool InjectRawTessInputCapture(ProgramObject& pr, const GLSLConvertResult
     return true;
 }
 
+// D14.8 (phần preflight): Metal có 16 sampler + 96 texture entry mỗi stage.
+// Kiểm tra trước khi compile MSL để shader vượt limit fail link với thông báo
+// rõ ràng thay vì lỗi Metal compiler khó hiểu. Argument buffer fallback (>31
+// buffer) vẫn là việc riêng, chưa bật.
+static bool CheckStageArgumentTables(const GLSLConvertResult* conv, const char* stage,
+                                     std::string* err) {
+    if (!conv) return true;
+    return ValidateStageTableUse(CountStageTableUse(*conv), stage, err);
+}
+
 void glLinkProgram(GLuint p) {
     Context& c = Context::Current();
     auto itp = c.programs.find(p);
@@ -760,6 +771,7 @@ void glLinkProgram(GLuint p) {
     pr.rawTessPatchInStride = 0; pr.rawTessHasPatchOut = false;
     pr.rawTessHasPatchIn = false; pr.rawTessTesReadsInput = false;
     ShaderObject *vs = nullptr, *fs = nullptr, *tcs = nullptr, *tes = nullptr, *gsh = nullptr;
+    ShaderObject *cs = nullptr;
     bool hasV = false, hasF = false, hasTC = false, hasTE = false;
     pr.hasTessStages = false; pr.hasGeometryStage = false;
     for (GLuint s : pr.shaders) {
@@ -780,6 +792,7 @@ void glLinkProgram(GLuint p) {
         if (its->second.type == 0x8E88) { hasTC = true; tcs = &its->second; pr.tessControlMSL = tcs->msl; }
         if (its->second.type == 0x8E87) { hasTE = true; tes = &its->second; pr.tessEvalMSL = tes->msl; }
         if (its->second.type == 0x91B9) { // COMPUTE_SHADER
+            cs = &its->second;
             pr.computeMSL = its->second.msl;
             pr.computeLocalSize[0] = its->second.conv.localSize[0];
             pr.computeLocalSize[1] = its->second.conv.localSize[1];
@@ -1235,6 +1248,16 @@ void glLinkProgram(GLuint p) {
                 return;
             }
         }
+        {
+            std::string terr;
+            if (!CheckStageArgumentTables(vs ? &vs->conv : nullptr, "vertex", &terr) ||
+                !CheckStageArgumentTables(tcs ? &tcs->conv : nullptr, "tess-control", &terr) ||
+                !CheckStageArgumentTables(tes ? &tes->conv : nullptr, "tess-evaluation", &terr) ||
+                !CheckStageArgumentTables(fs ? &fs->conv : nullptr, "fragment", &terr)) {
+                pr.infoLog = terr;
+                return;
+            }
+        }
         if (c.device && !c.device->isNull()) {
             std::string err;
             if (needCapture) {
@@ -1366,6 +1389,13 @@ void glLinkProgram(GLuint p) {
     if (!pr.computeMSL.empty()) {
         // P6f: compute program — biên dịch MTLLibrary + tạo compute pipeline ngay
         // tại link (lỗi → link fail thật, đúng cam kết advertise ⇔ implement).
+        {
+            std::string terr;
+            if (!CheckStageArgumentTables(cs ? &cs->conv : nullptr, "compute", &terr)) {
+                pr.infoLog = terr;
+                return;
+            }
+        }
         if (c.device && !c.device->isNull()) {
             std::string err;
             pr.appleCS = c.device->compileLibrary(pr.computeMSL, err);
@@ -1417,6 +1447,13 @@ void glLinkProgram(GLuint p) {
         if (!gsh->compiled) {
             pr.infoLog = "error: geometry shader chưa compile được: " + gsh->infoLog;
             return;
+        }
+        {
+            std::string terr;
+            if (!CheckStageArgumentTables(&gsh->conv, "geometry", &terr)) {
+                pr.infoLog = terr;
+                return;
+            }
         }
         if (!PrepareGeometryProgram(c, pr, vs, fs, gsh, &gsInfo, &vsC, &fsC)) return;
         hasGeometry = true;
@@ -1958,6 +1995,14 @@ void glLinkProgram(GLuint p) {
                 return;
             }
             pr.fragmentMSL = re.msl;
+        }
+    }
+    {
+        std::string terr;
+        if (!CheckStageArgumentTables(vs ? &vsC : nullptr, "vertex", &terr) ||
+            !CheckStageArgumentTables(fs ? &fsC : nullptr, "fragment", &terr)) {
+            pr.infoLog = terr;
+            return;
         }
     }
     pr.linked = true; ++pr.linkGen;

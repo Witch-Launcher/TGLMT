@@ -134,7 +134,7 @@ reproduced individually: all bits behave like a full barrier.
 | `GL_MAX_RENDERBUFFER_SIZE` | 8 192 | 16 384 | under-reports | `gl_get.cpp:129` |
 | `GL_MAX_VIEWPORT_DIMS` | 8192×8192 | 16384×16384 | under-reports | `gl_get.cpp:220` |
 | `GL_MAX_FRAMEBUFFER_WIDTH/HEIGHT` | 8 192 | 16 384 | under-reports | `gl_get.cpp:374` |
-| **`GL_MAX_TEXTURE_IMAGE_UNITS`** | **32** | **31** | **over-reports** | `gl_get.cpp:135` |
+| **`GL_MAX_TEXTURE_IMAGE_UNITS`** | **16** | **31 (2017) / 96 (2026)** | **safe under both** | `gl_get.cpp:176` |
 | `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` | 48 | 62 | under-reports | `gl_get.cpp:137` |
 | **`GL_MAX_UNIFORM_BUFFER_BINDINGS`** | **36** | **31** | **over-reports** | `gl_get.cpp:159` |
 | `GL_MAX_VIEWPORTS` | 16 | 1 | over-reports | `gl_get.cpp:275` |
@@ -143,11 +143,11 @@ reproduced individually: all bits behave like a full barrier.
 | `GL_MAX_COMPUTE_WORK_GROUP_INVOCATIONS` | 1 024 | 1 024 | correct, **not enforced** | `gl_get.cpp:174` |
 | `GL_MAX_COMPUTE_SHARED_MEMORY_SIZE` | 32 768 | 32 768 | correct, **not enforced** | `gl_get.cpp:169` |
 
-The two **over-reports that can crash a real app** are
-`GL_MAX_TEXTURE_IMAGE_UNITS = 32` (a 32-sampler fragment shader produces
-`texture(31)`, which exceeds Metal's tier-1 table of 31 and aborts Metal
-validation) and `GL_MAX_UNIFORM_BUFFER_BINDINGS = 36` (bindings beyond slot
-30 are silently dropped by `gl_apple_draw.cpp:3078`).
+The remaining **over-report that can crash a real app** is
+`GL_MAX_UNIFORM_BUFFER_BINDINGS = 36` (bindings beyond slot 30 are silently
+dropped by `gl_apple_draw.cpp:3078`). Texture/sampler over-reporting is closed:
+`GL_MAX_TEXTURE_IMAGE_UNITS = 16` and `glLinkProgram` preflights >16 sampler /
+>96 texture with a `HARDWARE_LIMITED` link error (`include/tglmt/ResourceLimits.h`).
 
 ---
 

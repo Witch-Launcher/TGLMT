@@ -173,7 +173,7 @@ static bool StaticLimit(GLenum p, GLint* v) {
         case 0x8824: *v = 8; break;      // MAX_DRAW_BUFFERS (Iris GlFramebuffer check!)
         case 0x88FC: *v = 1; break;      // MAX_DUAL_SOURCE_DRAW_BUFFERS (GL 3.3 core)
         case 0x8869: *v = 16; break;     // MAX_VERTEX_ATTRIBS
-        case 0x8872: *v = 32; break;     // MAX_TEXTURE_IMAGE_UNITS
+        case 0x8872: *v = tglmt::kMetalMaxSamplersPerStage; break; // MAX_TEXTURE_IMAGE_UNITS (Metal sampler table 16)
         case 0x8B4C: *v = 16; break;     // MAX_VERTEX_TEXTURE_IMAGE_UNITS
         case 0x8B4D: *v = tglmt::kMaxCombinedTextureImageUnits; break; // MAX_COMBINED_TEXTURE_IMAGE_UNITS
         case 0x8B4A: *v = 4096; break;   // MAX_VERTEX_UNIFORM_COMPONENTS

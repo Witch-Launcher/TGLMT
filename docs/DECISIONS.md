@@ -496,6 +496,21 @@ thỏa subset; ngoài subset fallback cả VS/TCS/TES/FS về converter cũ:
   isolines, mixed ABI, stride/patch mismatch, capture field lạ/array, hết slot.
   **NOT_VERIFIED:** A11 + Iris thật; `test_tess_spacing_apple` raw.
 
+**D14.8 preflight argument-table limits (2026-11-28).** Trước khi làm argument
+buffer fallback, chặn sớm hai giới hạn Metal ảnh hưởng trực tiếp app:
+- Mỗi stage có **16 sampler** và **96 texture** entry. Link đếm slot thực tế
+  từ reflection (`CountStageTableUse`) và fail `GL_LINK_STATUS=false` với
+  infoLog `HARDWARE_LIMITED` nếu vượt; không để Metal compiler abort.
+- `GL_MAX_TEXTURE_IMAGE_UNITS` đổi **32 → 16** (sampler table); texture-only
+  vẫn được phép tới 96. `GL_MAX_COMBINED_TEXTURE_IMAGE_UNITS` giữ 48.
+- Preflight chạy cho VS/FS, TCS/TES, compute và geometry trước khi compile MSL
+  (`gl_program.cpp:727,1253,1394,1453,2002`).
+- **Chưa làm:** argument buffer fallback khi >31 buffer; `GL_MAX_UNIFORM_BUFFER_BINDINGS`
+  vẫn 36 và converter vẫn từ chối slot >30. Đây là phần còn lại của D14.8.
+- **Bằng chứng:** `test_argument_table_limits` PASS (16 sampler link OK;
+  17 sampler fail với `HARDWARE_LIMITED`; 96/97 texture helper; query 16);
+  `ctest -j8` **222/222 PASS**. Nhãn `REFERENCE_ONLY`; A11 chưa chạy.
+
 **D14.5b — separate sampler KHÔNG áp dụng cho desktop GL.** `uniform sampler s;`
 và `uniform texture2D t;` là cú pháp Vulkan GLSL/HLSL; glslang từ chối ở desktop
 GLSL (`unexpected IDENTIFIER`). Desktop GL dùng combined `sampler2D` +

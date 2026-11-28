@@ -5,6 +5,54 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 
 ---
 
+## Session 2026-11-28 — D14.8 preflight: sampler 16 / texture 96
+
+### Đã làm (file:line)
+- **Helper đếm/validate** (`include/tglmt/ResourceLimits.h`):
+  `CountStageTableUse` đếm sampler state + texture slot theo reflection (bỏ
+  `samplerBuffer` khỏi sampler count; tính image/buffer vào texture count).
+  `ValidateStageTableUse` trả lỗi `HARDWARE_LIMITED` khi >16 sampler hoặc
+  >96 texture.
+- **Link preflight** (`src/gl/gl_program.cpp:727`): gọi trước khi compile MSL
+  cho VS/FS (`:2002`), TCS/TES (`:1253`), compute (`:1394`), geometry
+  (`:1453`). Shader vượt limit → `GL_LINK_STATUS=false`, infoLog rõ stage +
+  số lượng + limit, không để Metal compiler abort.
+- **Query limit** (`src/gl/gl_get.cpp:176`): `GL_MAX_TEXTURE_IMAGE_UNITS` =
+  `kMetalMaxSamplersPerStage` = **16** (trước 32). Texture-only vẫn được
+  preflight tới 96; combined texture units giữ 48.
+- Test mới `tests/integration/test_argument_table_limits.cpp`: 16 sampler
+  link PASS; 17 sampler FAIL với `HARDWARE_LIMITED`; helper 96/97 image và
+  biên 16/96 PASS; query trả 16.
+
+### Kiểm chứng (test ID + output thật)
+- `ctest -j8` trong `build-work`: **222/222 PASS**, `Total Test time (real) =
+  44.40 sec` — nhãn `REFERENCE_ONLY`.
+- `test_argument_table_limits` PASS; output thật:
+  `error: fragment dùng 17 sampler, vượt Metal sampler argument table (16) —
+  HARDWARE_LIMITED`.
+- `test_glsl_coverage` 324/324 case PASS sau khi đổi query 16.
+- `build-work` và `build-metal-lib` rebuild PASS.
+
+### Trạng thái
+- `HARDWARE_LIMITED` + preflight: sampler >16 / texture >96 bị chặn ở link;
+  `GL_MAX_TEXTURE_IMAGE_UNITS` = 16.
+- `PARTIALLY_IMPLEMENTED`: argument buffer fallback khi >31 buffer **chưa
+  làm**; `GL_MAX_UNIFORM_BUFFER_BINDINGS` vẫn 36 và converter vẫn fail slot
+  >30.
+- `NOT_VERIFIED`: preflight/limit trên A11 thật; texture table 31 vs 96.
+
+### Blocker
+1. Volume `/Volumes/project` còn ~2.6GB — không build full test suite
+   `TGLMT_APPLE_METAL=ON`; dùng `build-metal-lib` + test standalone.
+2. Thiếu thiết bị A11 + Iris pack.
+
+### Bước tiếp theo
+1. D14.8 phần còn lại: argument buffer fallback khi >31 buffer (cần thiết kế
+   argument encoder + bind path VS/FS/tess/compute).
+2. Chạy Iris + A11; xác nhận texture table thật (31 hay 96).
+
+---
+
 ## Session 2026-11-28 — D14.7c: raw tess VS capture/gl_in/gl_out/clip/indexed
 
 ### Đã làm (file:line)
