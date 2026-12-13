@@ -68,7 +68,13 @@ Context::Context(const std::string& backend) : backendName(backend) {
     // nên atomic sống đúng bằng device — không còn UAF khi Context chết trước
     // khi CB đang bay complete (handler cũ ghi vào raw pointer &member đã bị
     // phá: counters khai báo sau device nên chết trước device).
-    if (device) device->setCommandBufferCounters(cbCommitted, cbCompleted);
+    if (device) {
+        device->setCommandBufferCounters(cbCommitted, cbCompleted);
+        // Same-CB batching: batch CB commit (FinishCB tăng cbCommitted trước)
+        // → đóng dấu lại stamps bằng gen thật của batch. Null backend: no-op,
+        // observer không bao giờ bắn (fallback ở FlushPendingEncoder lo).
+        device->setBatchCommitObserver([this]() { RestampPendingAtBatchCommit(); });
+    }
     // Dựng gate mask mặc định (4.6 Core, khớp glMajor/glMinor/glProfile/
     // glVersionSlot mặc định). KHÔNG có bước này thì mọi Context tạo trực tiếp
     // (Renderer/GLFWShim, fallback context, tests) có glGateMask toàn 0 ⇒
@@ -80,6 +86,11 @@ Context::Context(const std::string& backend) : backendName(backend) {
     SetVersionProfile(glMajor, glMinor, glProfile, glContextFlags);
 }
 Context::~Context() {
+    // Gỡ batch observer TRƯỚC mọi flush trong destructor: lambda capture
+    // `this`, mà device có thể được giữ sống lâu hơn Context bởi shared_ptr
+    // bên ngoài — flush batch sau khi Context chết sẽ bắn vào this treo.
+    // Các flush dưới đây đi qua fallback đóng dấu của FlushPendingEncoder.
+    if (device) device->setBatchCommitObserver(nullptr);
     // Deferred IR owns an open MTLRenderCommandEncoder until a flush point.
     // Tests and embeddings may destroy the Context without EndFrame; close it
     // here so Metal never sees an encoder released without endEncoding.
@@ -109,13 +120,28 @@ Context::~Context() {
     ownerThreadId_.store(0, std::memory_order_relaxed);
 }
 // Đọc cấu hình runtime từ env (launcher setenv trước khi tạo Context).
-// Không hợp lệ/để trống → giữ mặc định compile-time; luôn kẹp [1..8] để không
-// bao giờ biến thành vòng lặp throttle hoặc pool vô hạn.
+// Không hợp lệ/để trống → giữ mặc định compile-time. TGLMT_FRAMES_IN_FLIGHT
+// hợp lệ trong [1..256] nhưng giá trị 1..15 bị kẹp lên 16 khi áp dụng (ngân
+// sách CB đang bay tối thiểu cho same-CB batching + pipeline hiện tại;
+// giá trị nhỏ hơn sẽ biến thành vòng lặp throttle); 16..256 áp nguyên.
 Context::Options Context::LoadOptions() {
     Options o;
     if (const char* e = std::getenv("TGLMT_FRAMES_IN_FLIGHT")) {
         int v = std::atoi(e);
-        if (v >= 1 && v <= 8) o.framesInFlight = (uint32_t)v;
+        if (v >= 1 && v <= 256) {
+            const uint32_t applied = (v < 16) ? 16u : (uint32_t)v;
+            o.framesInFlight = applied;
+            if (applied != (uint32_t)v) {
+                static bool warnedClampedFif = false; // 1 lần/process, không spam mỗi Context
+                if (!warnedClampedFif) {
+                    warnedClampedFif = true;
+                    fprintf(stderr,
+                            "[TGLMT] WARN TGLMT_FRAMES_IN_FLIGHT=%d (<16, clamped to 16) "
+                            "overrides shipped default %u\n",
+                            v, (unsigned)kMaxFramesInFlight);
+                }
+            }
+        }
     }
     if (const char* e = std::getenv("TGLMT_BUF_POOL")) {
         int v = std::atoi(e);
@@ -260,6 +286,29 @@ void Context::FlushPendingCompute(bool wait) {
         pendingCompute->endEncodingNoCommit();
         pendingCompute->commitNoWait();
     }
+    // Đóng dấu lại bằng gen CB THẬT của compute vừa commit (mirror
+    // FlushPendingEncoder): gen dự đoán lúc bind (cbCommitted+1) lệch khi có
+    // CB khác commit xen giữa bind và commit này. Bridge commitNoWait tăng
+    // cbCommitted đồng bộ (fetch_add trước [cb commit]) và endAndCommit đi
+    // qua commitNoWait nên counter hiện tại là gen thật ở cả 2 đường.
+    // Chỉ chạy khi thật sự có pendingCompute để commit (early-return trên):
+    // stamp của render encoder đang mở không bị xóa oan ở đây.
+    if (cbCommitted) {
+        const uint64_t gen = cbCommitted->load(std::memory_order_relaxed);
+        for (const auto& [bufId, slotBuf] : pendingPoolStamps) {
+            auto bit = buffers.find(bufId);
+            if (bit == buffers.end()) continue;
+            for (auto& sl : bit->second.pool)
+                if (sl.buf && sl.buf.get() == slotBuf.get()) sl.usedGen = gen;
+        }
+        for (GLuint texId : pendingTextureStamps) {
+            auto tit = textures.find(texId);
+            if (tit != textures.end()) tit->second.lastReadGen = gen;
+        }
+    }
+    pendingPoolStamps.clear();
+    pendingTextureStamps.clear();
+    pendingComputeUsedBuffers.clear();
     pendingCompute.reset();
     pendingComputeDispatches = 0;
     ++appleStats.computeCBs;
@@ -272,39 +321,59 @@ void Context::SyncComputeWritesTo(GLuint buf) {
     if (pendingCompute || GpuBusy()) CommitAndWait();
     else computeWriteBuffers.clear(); // GPU đã execute hết, không cần chờ
 }
-void Context::FlushPendingEncoder() {
+// Same-CB batching: đóng dấu lại stamps bằng gen CB THẬT tại thời điểm
+// batch CB commit. Gen dự đoán lúc bind (cbCommitted+1) lệch khi có CB khác
+// (compute/blit/present/own-CB fallback) commit xen giữa bind và batch
+// commit → slot pool/texture bị tưởng là đã xong sớm và ghi đè dữ liệu CB
+// này còn đọc (entity méo, texture xé/chớp). Bridge tăng cbCommitted đồng bộ
+// trong FinishCB TRƯỚC khi bắn observer này nên gen hiện tại chính là gen
+// của batch vừa commit. Xoá cả 4 list (stamps + used của render);
+// pendingComputeUsedBuffers không thuộc batch (FlushPendingCompute lo).
+// Cũng dùng làm fallback khi observer không bắn (Null backend / batch rỗng):
+// gen khi đó là counter hiện tại — đúng semantics đóng dấu cũ sau own-CB commit.
+void Context::RestampPendingAtBatchCommit() {
+    if (cbCommitted) {
+        const uint64_t gen = cbCommitted->load(std::memory_order_relaxed);
+        for (const auto& [bufId, slotBuf] : pendingPoolStamps) {
+            auto bit = buffers.find(bufId);
+            if (bit == buffers.end()) continue;
+            for (auto& sl : bit->second.pool)
+                if (sl.buf && sl.buf.get() == slotBuf.get()) sl.usedGen = gen;
+        }
+        for (GLuint texId : pendingTextureStamps) {
+            auto tit = textures.find(texId);
+            if (tit != textures.end()) tit->second.lastReadGen = gen;
+        }
+    }
+    pendingPoolStamps.clear();
+    pendingTextureStamps.clear();
+    pendingUsedBuffers.clear();
+    pendingUsedTextures.clear();
+}
+// Same-CB batching: kết thúc encoder đang mở mà KHÔNG commit batch CB.
+// Dùng ở các điểm chuyển pass trong cùng frame (đổi target / feedback-hazard
+// split / trước clear / trước tess): encoder kế tiếp nối vào cùng batch CB
+// (Metal chạy các pass nối tiếp đúng thứ tự trong 1 CB), batch chỉ commit ở
+// điểm flush thật (present/blit/compute/mipgen/readback/commitAndWait/frame
+// end qua FlushPendingEncoder đầy đủ). Shadow state + pendingKeep reset như
+// flush cũ (bind state thuộc encoder đã end; temp buffer đã encode được CB
+// giữ), nhưng stamps/used GIỮ NGUYÊN cho tới khi batch commit — MustFlush*
+// không cần chúng nữa vì pendingEncoder==nullptr (trả false ngay), còn
+// observer cần stamps để đóng dấu gen thật.
+void Context::EndPendingEncoderOnly() {
     // Draw/open render pass phải nằm SAU compute CB đang dồn (thứ tự GL draw
     // trước/sau compute). Commit compute trước khi mở render encoder mới.
     FlushPendingCompute(false);
-    if (!pendingEncoder) {
-        pendingTarget.reset();
-        pendingPipeline.reset();
-        pendingHasDepth = false;
-        pendingDrawFBO = 0xFFFFFFFFu;
-        pendingColorTex = 0xFFFFFFFFu;
-        pendingColorCount = 0;
-        pendingDepthTex = 0;
-        pendingDepthLevel = 0;
-        pendingDepthLayer = -1;
-        pendingDepthPtr = nullptr;
-        pendingSamples = 1;
-        pendingViewportValid = false;
-        pendingCullValid = false;
-        pendingDepthClampValid = false;
-        pendingBlendValid = false;
-        pendingDepthValid = false;
-        pendingDepthState.reset();
-        pendingFillValid = false;
-        pendingScissorValid = false;
-        pendingKeep.clear();
-        pendingUsedBuffers.clear();
-        pendingUsedTextures.clear();
-        return;
+    if (pendingEncoder) {
+        // endAndCommitNoWait trả false khi encoder đã fail — vẫn phải xóa để
+        // draw sau tạo encoder mới (không kẹt pending hỏng). Trên batch CB
+        // (ownCB=false) hàm này chỉ endEncoding; own-CB fallback (chồng lấn)
+        // thì commit CB riêng của encoder đó như cũ.
+        (void)pendingEncoder->endAndCommitNoWait();
+        pendingEncoder.reset();
     }
-    // endAndCommitNoWait trả false khi encoder đã fail — vẫn phải xóa để draw sau
-    // tạo encoder mới (không kẹt pending hỏng).
-    (void)pendingEncoder->endAndCommitNoWait();
-    pendingEncoder.reset();
+    // Reset vô điều kiện (kể cả không có encoder): idempotent, giữ đúng
+    // semantics nhánh sớm của FlushPendingEncoder cũ cho shadow/keep.
     pendingTarget.reset();
     pendingPipeline.reset();
     pendingHasDepth = false;
@@ -326,10 +395,26 @@ void Context::FlushPendingEncoder() {
     pendingScissorValid = false;
     // Bind state thuộc encoder cũ → encoder mới bắt đầu từ state mặc định
     // Metal ⇒ phải reset để draw sau bind lại (nếu không sẽ đọc texture/buffer
-    // của draw trước).
+    // của draw trước). pendingKeep cũng reset: temp đã encode vào batch CB
+    // (CB giữ resource đã encode tới khi commit+hoàn tất).
     pendingKeep.clear();
-    pendingUsedBuffers.clear();
-    pendingUsedTextures.clear();
+    // stamps/used cố ý KHÔNG xoá ở đây — xem chú thích đầu hàm.
+}
+void Context::FlushPendingEncoder() {
+    EndPendingEncoderOnly();
+    // Commit batch CB (nếu có): FinishCB tăng cbCommitted rồi bắn observer →
+    // stamps/used được đóng dấu gen thật + xoá trong RestampPendingAtBatchCommit.
+    // Kể cả khi không có pendingEncoder vừa rồi (đã EndOnly ở lần trước) batch
+    // vẫn có thể đang dồn các pass đã end → vẫn phải flush tại điểm full này.
+    if (device) device->flushClearBatch();
+    // Fallback khi observer không bắn: Null backend (flushClearBatch no-op,
+    // encoder là mock), batch rỗng (stamps thuộc own-CB encoder đã commit ở
+    // EndOnly, hoặc không encoder nào tạo batch). Đóng dấu bằng gen hiện tại
+    // + xoá list như semantics cũ để không rò sang frame sau. Khi observer đã
+    // bắn thì cả 4 list đã rỗng → nhánh này bỏ qua (đóng dấu đúng 1 lần).
+    if (!pendingPoolStamps.empty() || !pendingTextureStamps.empty() ||
+        !pendingUsedBuffers.empty() || !pendingUsedTextures.empty())
+        RestampPendingAtBatchCommit();
     // uniformCache giữ trong cùng frame (bytes so sánh vẫn đúng sau flush).
     // Ring buffers giữ sống (triple-buffer, xoay theo frame chứ không theo flush
     // để GPU async vẫn đọc an toàn). Cursor không reset ở đây. Cache bị
@@ -354,6 +439,25 @@ bool Context::DiagOn() {
 void Context::NoteBufferUsed(GLuint buf) {
     if (!buf) return;
     if (!UsedHas(pendingUsedBuffers, buf)) pendingUsedBuffers.push_back({buf});
+}
+// Cùng logic StampBufferPoolGen (gl_apple_draw.cpp) nhưng dùng chung cho
+// đường compute (BufOf trong gl_compute.cpp): đóng dấu slot pool khớp
+// bo.gpu bằng gen CB dự đoán (cbCommitted+1) ngay, đồng thời ghi
+// (bufId, slot) vào pendingPoolStamps để commit đóng lại bằng gen thật —
+// compute commit ở FlushPendingCompute, draw commit ở FlushPendingEncoder
+// (2 encoder không cùng tồn tại nên 1 list dùng chung là đủ và không lẫn).
+void Context::StampPoolBuffer(GLuint bufId, BufferObject& bo) {
+    if (!bo.gpu) return;
+    const uint64_t nextGen =
+        cbCommitted ? cbCommitted->load(std::memory_order_relaxed) + 1 : 1;
+    for (auto& sl : bo.pool) {
+        if (sl.buf == bo.gpu) {
+            sl.usedGen = nextGen;
+            if ((pendingEncoder || pendingCompute) && bufId)
+                pendingPoolStamps.push_back({bufId, bo.gpu});
+            break;
+        }
+    }
 }
 // GPU đã execute xong mọi command đã commit → buffer đọc trước đó an toàn để
 // ghi tại chỗ. Tăng waitGen để FlushBufferStaging phân biệt in-flight.
@@ -612,6 +716,16 @@ void Context::DumpTexBindRing(const char* tag) {
 void Context::NoteTextureUsed(GLuint tex) {
     if (!tex) return;
     if (!UsedHas(pendingUsedTextures, tex)) pendingUsedTextures.push_back({tex});
+}
+// Đóng dấu gen CB đọc texture: dự đoán cbCommitted+1 lúc bind (đủ để chặn
+// ghi đè ngay trong cùng encoder đang mở), rồi FlushPendingEncoder (draw)
+// hoặc FlushPendingCompute (compute) đóng lại bằng gen thật sau commit.
+// Chỉ ghi pending list khi có encoder đang mở (render hay compute);
+// bind ngoài encoder (sync dispatch tự commit+wait) giữ gen dự đoán —
+// CB sync là commit kế tiếp và đã wait xong nên gen đó không còn "bay".
+void Context::StampTextureRead(TextureObject& tx, GLuint texId) {
+    tx.lastReadGen = cbCommitted ? cbCommitted->load(std::memory_order_relaxed) + 1 : 1;
+    if ((pendingEncoder || pendingCompute) && texId) pendingTextureStamps.push_back(texId);
 }
 // Conditional-flush: chỉ flush khi tài nguyên stage đã được dùng trong pass
 // đang mở. Stage "lạ" (scratch/PBO/atlas chưa bind) thì giữ batching.

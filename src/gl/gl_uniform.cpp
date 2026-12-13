@@ -82,6 +82,7 @@ static void StoreU(ProgramObject::UniformSlot& slot, const void* v, size_t n,
 //   storeType: kiểu byte đang lưu (GL_FLOAT/GL_INT/GL_UNSIGNED_INT/GL_DOUBLE)
 //   để glGetUniform* biết cách chuyển đổi khi đọc lại.
 static void SetU(ProgramObject& pr, GLint loc, const void* v, size_t n, uint32_t storeType = 0) {
+    ++pr.uniformGen; // staging cache biết phải dựng lại (xem AppleDrawGL)
     // MỘT phép tra hash duy nhất (spec + bytes gộp chung trong UniformSlot).
     ProgramObject::UniformSlot& slot = pr.uniforms[loc];
     // Uniform bool (bool/bvecN): GL quy đổi giá trị về TRUE/FALSE — mọi giá
@@ -336,6 +337,7 @@ static ProgramObject::UniformSlot* UniformSlotOk(Context& c, ProgramObject& pr, 
         c.errors.Record(0x0502);
         return nullptr;
     }
+    ++pr.uniformGen; // setter sẽ ghi bytes ngay sau (StoreU) — hủy staging cache
     return &sit->second;
 }
 // Lấy program theo id cho đường DSA (glProgramUniform*).
@@ -546,6 +548,7 @@ void glUniformSubroutinesuiv(GLenum a, GLsizei b, const GLuint* c_) {
         pr->uniforms[li->second].bytes.assign((const uint8_t*)&ordinals[(size_t)i],
                                               (const uint8_t*)&ordinals[(size_t)i] + 4);
     }
+    ++pr->uniformGen; // subroutine ordinals đổi → staging phải dựng lại
 }
 // ============ glUniform* (đường non-DSA: program đang dùng) ============
 void glUniform1f(GLint l, GLfloat a0) {

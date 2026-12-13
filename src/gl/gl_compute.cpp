@@ -20,11 +20,20 @@ std::shared_ptr<metal::IBuffer> ZeroBuf(Context& c) {
     if (b) cache[c.device.get()] = b;
     return b;
 }
-// Lấy IBuffer từ GL buffer id (đã upload gpu).
+// Lấy IBuffer từ GL buffer id (đã upload gpu). Funnel bind duy nhất của
+// compute: đóng dấu pool slot bằng gen CB sắp chứa dispatch (như đường
+// draw) + ghi pendingComputeUsedBuffers để FlushBufferStaging biết buffer
+// này đang được pendingCompute (chưa commit) đọc/ghi — nếu không, flush
+// staging xen giữa encode và commit sẽ ghi đè dữ liệu dispatch sắp đọc.
 metal::IBuffer* BufOf(Context& c, GLuint id) {
     if (!id) return nullptr;
     auto it = c.buffers.find(id);
-    return (it == c.buffers.end() || !it->second.gpu) ? nullptr : it->second.gpu.get();
+    if (it == c.buffers.end() || !it->second.gpu) return nullptr;
+    BufferObject& bo = it->second;
+    c.StampPoolBuffer(id, bo);
+    if (!Context::UsedHas(c.pendingComputeUsedBuffers, id))
+        c.pendingComputeUsedBuffers.push_back({id});
+    return bo.gpu.get();
 }
 // Fallback 1x1 đen (compute sampler thiếu texture → bind đen, không fault).
 std::shared_ptr<metal::ITexture> BlackTex(Context& c) {
@@ -264,7 +273,10 @@ static void DispatchComputeImpl(GLuint x, GLuint y, GLuint z,
         if (unit < 32) {
             GLuint texId = c.state.BoundTexture(unit, KindTarget(kind));
             auto tit = c.textures.find(texId);
-            if (tit != c.textures.end() && tit->second.gpu) gpu = tit->second.gpu.get();
+            if (tit != c.textures.end() && tit->second.gpu) {
+                gpu = tit->second.gpu.get();
+                c.StampTextureRead(tit->second, texId); // compute đọc texture này (CB-gen)
+            }
         }
         if (!gpu && black) gpu = black.get();
         if (gpu) enc->setTexture(gpu, (uint32_t)k);
@@ -280,7 +292,10 @@ static void DispatchComputeImpl(GLuint x, GLuint y, GLuint z,
         auto bit = c.imageBindPoints.find((GLuint)isl.binding);
         if (bit != c.imageBindPoints.end() && bit->second.texture) {
             auto tit = c.textures.find(bit->second.texture);
-            if (tit != c.textures.end() && tit->second.gpu) gpu = tit->second.gpu.get();
+            if (tit != c.textures.end() && tit->second.gpu) {
+                gpu = tit->second.gpu.get();
+                c.StampTextureRead(tit->second, bit->second.texture); // image load/store chạm texture này
+            }
         }
         if (!gpu) {
             c.LogDebug(0, 0, 0, 0, "glDispatchCompute: image unbound, fallback đen");
@@ -316,6 +331,11 @@ static void DispatchComputeImpl(GLuint x, GLuint y, GLuint z,
     ++c.appleStats.computeDispatches;
     if (syncMode) {
         enc->endAndCommit(); // commit + waitUntilCompleted (sync mode)
+        // Sync CB không qua FlushPendingCompute: tự xóa dấu compute-used
+        // của dispatch này (không có pendingCompute deferred nào giữ chúng —
+        // guard !pendingCompute để không xóa oan tracked của deferred chain
+        // nếu opt bị đổi giữa chừng).
+        if (!c.pendingCompute) c.pendingComputeUsedBuffers.clear();
     } else {
         // Deferred: dồn vào pendingCompute; commit tại điểm cần thứ tự
         // (draw/clear/barrier/readback/finish/frame end — xem FlushPendingCompute).
@@ -354,6 +374,11 @@ void glDispatchComputeIndirect(GLintptr ind) {
         c.LogDebug(0, 0, 0, 0, "glDispatchComputeIndirect: indirect buffer chưa upload");
         return;
     }
+    // Indirect args cũng là dữ liệu GPU đọc lúc execute: đóng dấu như BufOf
+    // để flush staging sau này không ghi đè trước khi CB compute commit.
+    c.StampPoolBuffer(ib, bit->second);
+    if (!Context::UsedHas(c.pendingComputeUsedBuffers, ib))
+        c.pendingComputeUsedBuffers.push_back({ib});
     // P1: args buffer + mọi nguồn khác phải staged → GPU trước khi encode.
     FlushComputeResources(c, pr);
     c.FlushBufferStaging(ib);
@@ -424,7 +449,10 @@ void glDispatchComputeIndirect(GLintptr ind) {
         if (unit < 32) {
             GLuint texId = c.state.BoundTexture(unit, KindTarget(kind));
             auto tit = c.textures.find(texId);
-            if (tit != c.textures.end() && tit->second.gpu) gpuTex = tit->second.gpu.get();
+            if (tit != c.textures.end() && tit->second.gpu) {
+                gpuTex = tit->second.gpu.get();
+                c.StampTextureRead(tit->second, texId); // compute đọc texture này (CB-gen)
+            }
         }
         if (!gpuTex && black) gpuTex = black.get();
         if (gpuTex) enc->setTexture(gpuTex, (uint32_t)k);
@@ -438,7 +466,10 @@ void glDispatchComputeIndirect(GLintptr ind) {
         auto bit2 = c.imageBindPoints.find((GLuint)isl.binding);
         if (bit2 != c.imageBindPoints.end() && bit2->second.texture) {
             auto tit = c.textures.find(bit2->second.texture);
-            if (tit != c.textures.end() && tit->second.gpu) gpuTex = tit->second.gpu.get();
+            if (tit != c.textures.end() && tit->second.gpu) {
+                gpuTex = tit->second.gpu.get();
+                c.StampTextureRead(tit->second, bit2->second.texture); // image load/store chạm texture này
+            }
         }
         if (!gpuTex && black) gpuTex = black.get();
         if (gpuTex) enc->setTexture(gpuTex, (uint32_t)isl.slot);
@@ -454,8 +485,10 @@ void glDispatchComputeIndirect(GLintptr ind) {
     }
     enc->dispatchThreadgroupsIndirect(gpu, (size_t)ind, ls0, ls1, ls2);
     ++c.appleStats.computeDispatches;
-    if (syncMode) enc->endAndCommit();
-    else ++c.pendingComputeDispatches;
+    if (syncMode) {
+        enc->endAndCommit();
+        if (!c.pendingCompute) c.pendingComputeUsedBuffers.clear(); // như đường thường
+    } else ++c.pendingComputeDispatches;
 }
 void glMemoryBarrier(GLbitfield b) {
     Context& c = Context::Current();

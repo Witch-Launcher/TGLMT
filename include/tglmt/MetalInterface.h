@@ -613,6 +613,14 @@ public:
     // nào không dồn (Null) → no-op. Backend dồn PHẢI gọi trước mỗi lần tạo CB
     // mới để commit order = thứ tự gọi GL (queue Metal tuần tự theo commit).
     virtual void flushClearBatch() {}
+    // Same-CB batching: device gọi observer này MỖI lần commit command buffer
+    // batch dùng chung (render + clear encoders, Apple backend). Context dùng
+    // để đóng dấu lại pool/texture stamps bằng generation THẬT của batch CB
+    // tại thời điểm commit (thay cho đóng dấu lúc FlushPendingEncoder khi
+    // mỗi encoder còn CB riêng). Default no-op: Null backend không bao giờ
+    // commit batch → observer không bao giờ bắn, Context fallback (đóng dấu
+    // + xoá list ở full flush) chịu trách nhiệm.
+    virtual void setBatchCommitObserver(std::function<void()>) {}
     // p7: số command buffer clear-ONLY đã commit (đo tỉ lệ dồn: clears/clearCBs).
     virtual uint64_t clearBatchCommits() const { return 0; }
     virtual const std::vector<DrawTrace>& drawTrace() const = 0;

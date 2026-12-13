@@ -887,7 +887,19 @@ public:
             ended_ = true;
             enc_ = nil;
         }
+        NotifyEndOnce(); // encoder bị huỷ chưa end → device bớt đếm encoder đang mở
     }
+    // Same-CB batching: device đếm encoder đang MỞ trên batch CB để không bao
+    // giờ commit CB giữa chừng 1 encoder (commit khi encoder còn mở = Metal
+    // validation abort). Callback bắn ĐÚNG 1 lần tại lần endEncoding đầu tiên
+    // (endAndCommitNoWait / endAndCommit / huỷ object), chỉ gắn cho encoder
+    // dùng chung batch CB (ownCB=false) — xem NewRenderEncoder.
+    void setEndObserver(std::function<void()> f) { endObs_ = std::move(f); }
+    // endAndCommit (bản CHỜ GPU) trên encoder dùng chung batch: nhờ device
+    // flush batch CB (commit + observer đóng dấu) rồi chờ đúng CB đó, giữ
+    // hợp đồng "end + commit + wait" của IRenderEncoder cho người dùng trực
+    // tiếp device (test/tess/GS) thay vì lặng lẽ chỉ endEncoding.
+    void setBatchFlush(std::function<id<MTLCommandBuffer>()> f) { batchFlush_ = std::move(f); }
     void setVisibilitySlotProvider(std::function<uint64_t()> p) override {
         visSlotProvider_ = std::move(p);
     }
@@ -1068,9 +1080,11 @@ public:
         [enc_ endEncoding];
         ended_ = true;
         enc_ = nil;
-        // p7: encoder clear-ONLY dùng chung command buffer (ownCB_=false) —
-        // chỉ endEncoding, KHÔNG commit. Device commit 1 lần cho cả batch
-        // (flushClearBatch) → mỗi glClear không còn tốn 1 MTLCommandBuffer.
+        NotifyEndOnce(); // batch CB hết encoder mở này (device được phép commit lại)
+        // p7 + same-CB batching: encoder dùng chung command buffer
+        // (ownCB_=false: clear-ONLY và render thường) — chỉ endEncoding,
+        // KHÔNG commit. Device commit 1 lần cho cả batch (flushClearBatch)
+        // → mỗi glClear/glDraw không còn tốn 1 MTLCommandBuffer riêng.
         if (!ownCB_) return ok_;
         // Đếm command buffer để Context biết còn frame nào đang bay (xem
         // setCommandBufferCounters). Handler gắn cho MỌI commit: một queue Metal
@@ -1132,9 +1146,27 @@ public:
         [enc_ endEncoding];
         ended_ = true;
         enc_ = nil;
-        // p7: encoder clear-ONLY dùng chung CB (ownCB_=false) — CB chưa commit,
-        // không thể waitUntilCompleted ở đây. Device flushClearBatch sẽ commit.
-        if (!ownCB_) return ok_;
+        NotifyEndOnce(); // batch CB hết encoder mở này trước khi flush bên dưới
+        // Same-CB batching: encoder dùng chung CB (ownCB_=false) chưa tự
+        // commit được, nhưng endAndCommit theo hợp đồng IRenderEncoder là
+        // "end + commit + chờ GPU xong" (caller trực tiếp device — test,
+        // tess, GS emulation — đọc texture ngay sau đó mà không qua Context
+        // flush). Flush batch qua device (commit + observer đóng dấu) rồi
+        // chờ đúng CB đó; macOS Managed phải synchronize TRƯỚC khi commit
+        // như đường own-CB ở dưới.
+        if (!ownCB_) {
+            if (!batchFlush_) return ok_;
+#if TARGET_OS_OSX
+            if (target_) {
+                id<MTLBlitCommandEncoder> blit = [cb_ blitCommandEncoder];
+                if (blit) { [blit synchronizeResource:target_]; [blit endEncoding]; }
+            }
+#endif
+            id<MTLCommandBuffer> flushed = batchFlush_();
+            if (!flushed) return ok_; // batch đã được flush ở nơi khác / còn encoder mở khác
+            [flushed waitUntilCompleted];
+            return ok_ && [flushed status] == MTLCommandBufferStatusCompleted;
+        }
 #if TARGET_OS_OSX
         // macOS discrete GPU: bắt buộc synchronize trước khi CPU đọc Shared texture.
         // iOS/TVDR unified memory không có API này (không cần) → guard để biên dịch được cho iOS.
@@ -1170,6 +1202,15 @@ private:
     void NoteCommit() {
         if (countCommitted_) countCommitted_->fetch_add(1, std::memory_order_relaxed);
     }
+    // Bắn end-observer đúng 1 lần (xem setEndObserver): move ra trước rồi gọi
+    // để đường huỷ object / end lần 2 không trừ đếm trùng.
+    void NotifyEndOnce() {
+        if (endObs_) {
+            auto f = std::move(endObs_);
+            endObs_ = nullptr;
+            f();
+        }
+    }
     id<MTLCommandBuffer> cb_;
     id<MTLRenderCommandEncoder> enc_;
     id<MTLTexture> target_;
@@ -1179,7 +1220,9 @@ private:
     bool ended_ = false;
     int stencilFront_ = 0, stencilBack_ = 0;
     bool ok_;
-    bool ownCB_ = true; // p7: false = clear-ONLY encoder dùng chung CB batch
+    bool ownCB_ = true; // false = encoder dùng chung CB batch (clear + render)
+    std::function<void()> endObs_;                    // báo hết encoder mở (batch CB)
+    std::function<id<MTLCommandBuffer>()> batchFlush_; // endAndCommit: flush+commit batch
     bool visCounting_ = false;               // Metal Counting mode (đếm số sample)
     std::function<uint64_t()> visSlotProvider_; // cấp slot visibility cho draw
     std::function<void(void*)> commitObs_;       // báo device CB vừa commit
@@ -1328,6 +1371,20 @@ public:
         e->setCommitObserver([this](void* p) {
             RegisterCB((__bridge id<MTLCommandBuffer>)p);
         });
+        // Same-CB batching: encoder dùng chung batch CB phải được đếm là
+        // "đang mở" từ lúc tạo tới lần endEncoding đầu tiên, để
+        // FlushClearBatchCB không bao giờ commit CB giữa chừng encoder.
+        // `this` an toàn: Context giữ device lâu hơn encoder (xem ghi chú
+        // đầu hàm — cùng pattern với commit observer ở trên).
+        if (!ownCB && enc && cb) {
+            ++batchOpenEnc_;
+            e->setEndObserver([this]() {
+                if (batchOpenEnc_ > 0) --batchOpenEnc_;
+            });
+            e->setBatchFlush([this]() -> id<MTLCommandBuffer> {
+                return FlushClearBatchCB();
+            });
+        }
         return e;
     }
     // ---- Mốc thời gian GPU (GL_TIME_ELAPSED) ----
@@ -1812,27 +1869,61 @@ public:
         return false;
     }
     void clearInflight() override { gInflightCB.clear(); }
-    // p7: dồn nhiều clear-ONLY pass vào MỘT command buffer. glClear chạy
-    // ~4.8 lần/frame; trước đây mỗi lần = 1 MTLCommandBuffer + 1 render pass
-    // + 1 commit (đo 0.7ms/clear trên A11). Metal cho phép N render encoder
-    // nối tiếp trên cùng CB (endEncoding rồi renderCommandEncoderWithDescriptor
-    // lần nữa) → CPU chỉ tốn 1 alloc + 1 commit cho cả batch.
-    // THỨ TỰ VẪN ĐÚNG: mọi method khác tạo CB mới đều flushClearBatch() TRƯỚC
-    // (kể cả uploadTexBytes — nhánh shared chờ thêm CB clear hoàn tất trước
-    // khi ghi CPU, xem đó), nên commit order = thứ tự gọi GL. Invariant:
-    // clrCB_ != nil ⟺ không có encoder draw nào đang mở
-    // (makeRenderEncoderActions/Load đều flush trước).
+    // p7 + same-CB batching: MỌI render encoder (draw lẫn clear-ONLY) của một
+    // frame dồn vào MỘT command buffer (clrCB_ — giữ nguyên tên biến từ thời
+    // chỉ batch clear). Trước đây mỗi render encoder tự tạo 1 MTLCommandBuffer
+    // (~16,6 CB/frame in-world với Iris/BSL); nay cả frame ~3 CB (batch +
+    // blit/compute + present). Metal cho phép N render encoder nối tiếp trên
+    // cùng CB (endEncoding rồi renderCommandEncoderWithDescriptor lần nữa).
+    // Commit CHỈ ở các điểm flush có sẵn: mọi method tạo CB riêng (present/
+    // blit/mipgen/compute/flip/fill-region/readback-upload/barrier) đều
+    // flushClearBatch() TRƯỚC khi tạo CB của mình; render/clear encoder tạo
+    // encoder mới thì KHÔNG flush mà nối vào batch qua AcquireBatchCB().
+    // Invariant mới: clrCB_ != nil ⟺ batch chưa commit (có thể chứa nhiều
+    // encoder ĐÃ endEncoding); commit khi còn encoder MỞ bị chặn ở
+    // FlushClearBatchCB (batchOpenEnc_ > 0 → bỏ qua, caller tạo CB riêng đi
+    // trước trong queue như thời mỗi encoder 1 CB — xem ghi chú ở đó).
     void flushClearBatch() override { (void)FlushClearBatchCB(); }
-    // Bản trả handle CB clear vừa commit (nil nếu không có batch nào đang dồn)
-    // cho caller cần chờ ĐÚNG CB đó (uploadTexBytes nhánh CPU-shared). Giao
-    // diện IDevice giữ void flushClearBatch() như contract cũ.
+    void setBatchCommitObserver(std::function<void()> f) override {
+        batchCommitObserver_ = std::move(f);
+    }
+    // Lấy batch CB cho render encoder mới. Đủ 64 encoder → commit batch cũ
+    // trước rồi mở CB mới. Còn encoder batch đang MỞ (chưa endEncoding —
+    // Metal cấm 2 encoder chồng lấn trên cùng CB) → trả nil + *sharedOut=false
+    // để caller rơi về CB riêng (ownCB=true) đúng hành vi trước batching;
+    // đường GL qua Context không bao giờ rơi vào nhánh này (encoder cũ
+    // luôn được EndPendingEncoderOnly trước khi tạo encoder mới).
+    id<MTLCommandBuffer> AcquireBatchCB(bool* sharedOut) {
+        if (sharedOut) *sharedOut = false;
+        if (!queue_) return nil;
+        if (batchOpenEnc_ > 0) return nil;
+        if (clrCB_ && batchEncCount_ >= kBatchMaxEncoders) FlushClearBatchCB();
+        if (!clrCB_) clrCB_ = [queue_ commandBuffer];
+        if (!clrCB_) return nil;
+        if (sharedOut) *sharedOut = true;
+        return clrCB_;
+    }
+    // Bản trả handle CB batch vừa commit (nil nếu không có batch nào đang dồn
+    // HOẶC còn encoder mở nên chưa commit được) cho caller cần chờ ĐÚNG CB đó
+    // (uploadTexBytes nhánh CPU-shared). Giao diện IDevice giữ void
+    // flushClearBatch() như contract cũ.
     id<MTLCommandBuffer> FlushClearBatchCB() {
         if (!clrCB_) return nil;
+        // GUARD encoder đang mở: commit CB khi 1 render encoder trên đó chưa
+        // endEncoding là Metal validation abort. Trường hợp này chỉ xảy ra
+        // khi caller dùng device trực tiếp mà không end encoder trước (đường
+        // GL qua Context luôn end trước qua FlushPendingEncoder) hoặc các
+        // điểm upload/mipgen xen giữa pass. Bỏ qua commit: CB riêng của caller
+        // xếp trước batch trong queue (đúng thứ tự tương đối như trước khi
+        // batching, khi encoder render còn CB riêng chưa commit), batch sẽ
+        // commit ở flush hợp lệ kế tiếp sau khi encoder được end.
+        if (batchOpenEnc_ > 0) return nil;
         id<MTLCommandBuffer> cb = clrCB_;
         clrCB_ = nil;
         clrEncN_ = 0;
+        batchEncCount_ = 0;
         ++clrCBCommits_;
-        FinishCB(cb);
+        FinishCB(cb); // commit + counters + batchCommitObserver (đóng dấu gen thật)
         return cb;
     }
     uint64_t clearBatchCommits() const override { return clrCBCommits_; }
@@ -2116,6 +2207,17 @@ public:
         AppleTarget* at = dynamic_cast<AppleTarget*>(target);
         if (!at || !metalLayer || !queue_) return false;
         CAMetalLayer* layer = (__bridge CAMetalLayer*)metalLayer;
+        // Ám xanh menu (2026-12-13): toàn bộ đường GL→Metal là byte-preserving
+        // (present không encode/decode — log presentflipcheck 63→63). Giá trị
+        // xuất ra là sRGB (GL framebuffer mặc định); CAMetalLayer không gắn
+        // colorspace sẽ được hệ thống diễn giải trên panel wide-gamut (P3)
+        // → bão hoà, xanh dương đậm hơn desktop. Gắn sRGB tường minh cho
+        // drawable (áp dụng cả launcher ngoài repo — layer thuộc về app nhưng
+        // ta là người present). Rẻ: chỉ so con trỏ mỗi frame sau lần đầu.
+        {
+            static CGColorSpaceRef srgbSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+            if (srgbSpace && layer.colorspace != srgbSpace) layer.colorspace = srgbSpace;
+        }
         @try {
             flushClearBatch(); // p7: clear đang dồn phải commit TRƯỚC present CB
             id<CAMetalDrawable> drawable = [layer nextDrawable];
@@ -2168,15 +2270,48 @@ public:
                 if (log_) log_("presentTarget: flip pipeline unavailable → row blit");
                 return PresentRowBlit(cb, at, drawable, cw, ch);
             }
+            // Letterbox khi drawable ≠ target (VD xoay màn hình: drawable
+            // 744x1324 dọc vs target 1324x744 ngang): viewport fullscreen
+            // drawable sẽ kéo giãn toàn bộ frame (UV phủ cả drawable).
+            // Fit theo tỉ lệ target vào drawable (scale = min(dw/tw, dh/th),
+            // so sánh bằng tích chéo tránh float): viewport con vw×vh căn
+            // giữa vẫn nhận trọn UV 0..1 của flip triangle ⇒ không méo.
+            // (cw/ch = min từng trục ở trên chỉ đúng khi một trục trùng
+            // nhau; case hoán vị trục cho 744x744 — vẫn méo.)
+            const NSUInteger tw = at->width(), th = at->height();
+            NSUInteger vw = dw, vh = dh;
+            if (tw != dw || th != dh) {
+                if ((uint64_t)dw * th <= (uint64_t)dh * tw) {
+                    vw = dw;
+                    vh = (NSUInteger)((uint64_t)th * dw / tw);
+                } else {
+                    vh = dh;
+                    vw = (NSUInteger)((uint64_t)tw * dh / th);
+                }
+                if (vw == 0) vw = 1;
+                if (vh == 0) vh = 1;
+                if (vw > dw) vw = dw;
+                if (vh > dh) vh = dh;
+            }
+            const NSUInteger ox = (dw - vw) / 2, oy = (dh - vh) / 2;
+            const bool letterbox = (vw != dw || vh != dh);
             MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
             rp.colorAttachments[0].texture = drawable.texture;
-            rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            if (letterbox) {
+                // Ngoài viewport con không ai ghi: DontCare để rác không
+                // xác định. Clear đen toàn drawable trước (chỉ khi lệch
+                // size; path khớp size giữ DontCare như cũ).
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+            } else {
+                rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+            }
             rp.colorAttachments[0].storeAction = MTLStoreActionStore;
             attachVis(rp);
             id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
             if (!enc) return false;
             [enc setRenderPipelineState:flipPipe_];
-            MTLViewport vp = {0.0, 0.0, (double)dw, (double)dh, 0.0, 1.0};
+            MTLViewport vp = {(double)ox, (double)oy, (double)vw, (double)vh, 0.0, 1.0};
             [enc setViewport:vp];
             [enc setFragmentTexture:at->resolve() atIndex:0];
             if (flipSampler_) [enc setFragmentSamplerState:flipSampler_ atIndex:0];
@@ -2212,21 +2347,24 @@ public:
                 ++presentProbe_;
                 uint8_t got[4] = {0, 0, 0, 0}, want[4] = {0, 0, 0, 0}, notWant[4] = {0, 0, 0, 0};
                 // Drawable row 0 = trên; nguồn row 0 = đáy GL ⇒ điểm ở giữa
-                // drawable phải khớp pixel ở hàng ĐẢO của nguồn.
+                // viewport (letterbox: giữa vùng nội dung, không phải giữa
+                // drawable — vùng đen ngoài nội dung sẽ báo động giả) phải
+                // khớp pixel ở hàng ĐẢO của nguồn. Size khớp → trùng hệt
+                // công thức cũ (ox=oy=0, vw=dw, vh=dh).
                 NSUInteger hSrc = (NSUInteger)at->height(), wSrc = (NSUInteger)at->width();
-                NSUInteger sy = (hSrc > 1) ? (hSrc - 1 - (NSUInteger)(dh / 2)) : 0;
-                NSUInteger sx = (wSrc > 1) ? (NSUInteger)(dw / 2) : 0;
+                NSUInteger sy = (hSrc > 1) ? (hSrc - 1 - (NSUInteger)(hSrc / 2)) : 0;
+                NSUInteger sx = (wSrc > 1) ? (NSUInteger)(wSrc / 2) : 0;
                 if (sx >= wSrc) sx = wSrc - 1;
                 if (sy >= hSrc) sy = hSrc - 1;
                 @try {
                     [dtex getBytes:got bytesPerRow:4
-                         fromRegion:MTLRegionMake2D((NSUInteger)(dw / 2), (NSUInteger)(dh / 2), 1, 1)
+                         fromRegion:MTLRegionMake2D(ox + vw / 2, oy + vh / 2, 1, 1)
                       mipmapLevel:0];
                     [at->resolve() getBytes:want bytesPerRow:4
                                 fromRegion:MTLRegionMake2D(sx, sy, 1, 1) mipmapLevel:0];
                     // cùng cách nhưng KHÔNG lật → phải KHÁC (nếu bằng nhau thì
                     // flip không làm gì).
-                    NSUInteger ny = (hSrc > 1) ? (NSUInteger)(dh / 2) : 0;
+                    NSUInteger ny = (hSrc > 1) ? (NSUInteger)(hSrc / 2) : 0;
                     if (ny >= hSrc) ny = hSrc - 1;
                     [at->resolve() getBytes:notWant bytesPerRow:4
                                 fromRegion:MTLRegionMake2D(sx, ny, 1, 1) mipmapLevel:0];
@@ -3102,9 +3240,15 @@ public:
         AppleTarget* at = dynamic_cast<AppleTarget*>(target);
         ApplePipeline* ap = dynamic_cast<ApplePipeline*>(pipeline);
         if (!at || !ap || !queue_) return nullptr;
-        flushClearBatch(); // p7: clear đang dồn đi trước draw CB (thứ tự queue)
-        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-        if (!cb) return nullptr;
+        // Same-CB batching: nối vào batch CB đang dồn thay vì flush + CB riêng.
+        // Còn encoder mở trên batch (chồng lấn) → AcquireBatchCB trả nil, rơi
+        // về CB riêng ownCB=true như cũ (đường GL không gặp nhánh này).
+        bool sharedBatch = false;
+        id<MTLCommandBuffer> cb = AcquireBatchCB(&sharedBatch);
+        if (!sharedBatch) {
+            cb = [queue_ commandBuffer];
+            if (!cb) return nullptr;
+        }
         [cb setLabel:@"render"];
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         rp.colorAttachments[0].texture = at->color();
@@ -3136,7 +3280,8 @@ public:
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (!enc) return nullptr;
         [enc setRenderPipelineState:ap->get()];
-        return NewRenderEncoder(cb, enc, at->resolve());
+        if (sharedBatch) ++batchEncCount_;
+        return NewRenderEncoder(cb, enc, at->resolve(), /*ownCB=*/!sharedBatch);
     }
     static MTLLoadAction ToMTLLoad(LoadOp o) {
         switch (o) {
@@ -3152,9 +3297,13 @@ public:
         AppleTarget* at = dynamic_cast<AppleTarget*>(target);
         ApplePipeline* ap = dynamic_cast<ApplePipeline*>(pipeline);
         if (!at || !ap || !queue_) return nullptr;
-        flushClearBatch(); // p7: clear đang dồn đi trước draw CB (thứ tự queue)
-        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-        if (!cb) return nullptr;
+        // Same-CB batching: xem makeRenderEncoder (nối batch, không flush).
+        bool sharedBatch = false;
+        id<MTLCommandBuffer> cb = AcquireBatchCB(&sharedBatch);
+        if (!sharedBatch) {
+            cb = [queue_ commandBuffer];
+            if (!cb) return nullptr;
+        }
         [cb setLabel:@"render"];
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         // MRT: attach theo slot glDrawBuffers; per-slot loadAction/clearColor.
@@ -3193,16 +3342,21 @@ public:
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (!enc) return nullptr;
         [enc setRenderPipelineState:ap->get()];
-        return NewRenderEncoder(cb, enc, at->resolve());
+        if (sharedBatch) ++batchEncCount_;
+        return NewRenderEncoder(cb, enc, at->resolve(), /*ownCB=*/!sharedBatch);
     }
     std::shared_ptr<IRenderEncoder> makeRenderEncoderLoad(IRenderTarget* target,
             IRenderPipeline* pipeline) override {
         AppleTarget* at = dynamic_cast<AppleTarget*>(target);
         ApplePipeline* ap = dynamic_cast<ApplePipeline*>(pipeline);
         if (!at || !ap || !queue_) return nullptr;
-        flushClearBatch(); // p7: clear đang dồn đi trước draw CB (thứ tự queue)
-        id<MTLCommandBuffer> cb = [queue_ commandBuffer];
-        if (!cb) return nullptr;
+        // Same-CB batching: xem makeRenderEncoder (nối batch, không flush).
+        bool sharedBatch = false;
+        id<MTLCommandBuffer> cb = AcquireBatchCB(&sharedBatch);
+        if (!sharedBatch) {
+            cb = [queue_ commandBuffer];
+            if (!cb) return nullptr;
+        }
         [cb setLabel:@"render"];
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         uint32_t nCols = at->colorCount();
@@ -3236,7 +3390,8 @@ public:
         id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
         if (!enc) return nullptr;
         [enc setRenderPipelineState:ap->get()];
-        return NewRenderEncoder(cb, enc, at->resolve());
+        if (sharedBatch) ++batchEncCount_;
+        return NewRenderEncoder(cb, enc, at->resolve(), /*ownCB=*/!sharedBatch);
     }
     // glClear immediate: clear-ONLY pass (không pipeline, không draw). Tôn trọng
     // FBO đang bind; scissor truyền vào để test xác nhận loadAction có clip theo
@@ -3254,18 +3409,32 @@ public:
         bool doDepth = (depthLoad == LoadOp::Clear) && at->depth();
         bool doStencil = (stencilLoad == LoadOp::Clear) && at->stencil();
         if (!doColor && !doDepth && !doStencil) return nullptr;
-        // p7: clear-ONLY pass nối tiếp vào CB đang dồn. Metal cho nhiều render
-        // encoder trên 1 CB (endEncoding rồi renderCommandEncoderWithDescriptor
-        // lần nữa). Đủ batch → commit rồi mở CB mới. ownCB=false → encoder chỉ
-        // endEncoding, KHÔNG commit (commit do flushClearBatch).
-        if (!clrCB_ || clrEncN_ >= kClearBatchMax) {
-            if (clrCB_) flushClearBatch();
-            clrCB_ = [queue_ commandBuffer];
-            if (!clrCB_) return nullptr;
-            clrEncN_ = 0;
+        // p7 + same-CB batching: clear-ONLY pass nối tiếp vào batch CB đang
+        // dồn (chung với render encoder). Metal cho nhiều render encoder
+        // trên 1 CB (endEncoding rồi renderCommandEncoderWithDescriptor lần
+        // nữa). Đủ batch clear (16) hoặc đủ batch tổng (64) → commit rồi mở
+        // CB mới. ownCB=false → encoder chỉ endEncoding, KHÔNG commit (commit
+        // do flushClearBatch). Còn encoder batch đang MỞ → CB riêng ownCB=true
+        // (Metal cấm encoder chồng lấn trên cùng CB; đường GL luôn end
+        // encoder trước khi clear qua EndPendingEncoderOnly).
+        const bool useBatch = (batchOpenEnc_ == 0);
+        id<MTLCommandBuffer> cb = nil;
+        if (useBatch) {
+            if (!clrCB_ || clrEncN_ >= kClearBatchMax ||
+                batchEncCount_ >= kBatchMaxEncoders) {
+                if (clrCB_) flushClearBatch();
+                clrCB_ = [queue_ commandBuffer];
+                if (!clrCB_) return nullptr;
+                clrEncN_ = 0;
+                batchEncCount_ = 0; // flush đã reset khi có CB cũ; giữ đúng khi mở mới
+            }
+            cb = clrCB_;
+            ++clrEncN_;
+            ++batchEncCount_;
+        } else {
+            cb = [queue_ commandBuffer];
+            if (!cb) return nullptr;
         }
-        id<MTLCommandBuffer> cb = clrCB_;
-        ++clrEncN_;
         MTLRenderPassDescriptor* rp = [MTLRenderPassDescriptor renderPassDescriptor];
         // MRT: clear mọi slot có texture (glClear trên FBO ghi đúng các draw
         // buffer đang bật — slots không attach nằm ngoài pass, giữ nguyên).
@@ -3306,7 +3475,7 @@ public:
                                 (NSUInteger)scissor->w, (NSUInteger)scissor->h};
             [enc setScissorRect:s];
         }
-        return NewRenderEncoder(cb, enc, at->resolve(), /*ownCB=*/false);
+        return NewRenderEncoder(cb, enc, at->resolve(), /*ownCB=*/!useBatch);
     }
     // Fallback chụy: blit từng hàng (đồi để lẟt dắng độ để, đảm hình nhắng).
     bool flipCopy(ITexture* src, ITexture* dst) override {
@@ -3443,7 +3612,11 @@ public:
         if (cbCommitted_) cbCommitted_->fetch_add(1, std::memory_order_relaxed);
         RegisterCB(cb); // mốc thời gian GPU cho GL_TIME_ELAPSED
     }
-    // p7: 1 commit cho cả batch clear (handler + đếm + inflight tracking).
+    // p7 + same-CB batching: 1 commit cho cả batch (handler + đếm + inflight
+    // tracking + observer đóng dấu gen thật cho Context). NoteCommit tăng
+    // cbCommitted TRƯỚC observer nên gen Context đọc được là đúng generation
+    // của CB batch này; observer chỉ thao tác map nội bộ của Context (không
+    // gọi lại device) nên an toàn khi bắn trước [cb commit].
     void FinishCB(id<MTLCommandBuffer> cb) {
         if (!cb) return;
         if (cbCompleted_) {
@@ -3453,6 +3626,7 @@ public:
             }];
         }
         NoteCommit(cb);
+        if (batchCommitObserver_) batchCommitObserver_();
         [cb commit];
         NoteInflightCB(cb);
     }
@@ -3603,11 +3777,18 @@ private:
     uint64_t gpuCbBase_ = 1;                       // index của gpuCbs_[0]
     std::map<uint32_t, uint64_t> timerStart_;      // mốc A của query TIME_ELAPSED
     std::map<uint32_t, uint64_t> timerEnd_;        // mốc B của query TIME_ELAPSED
-    // p7: batch clear-ONLY. clrCB_ != nil ⟹ chưa commit; mọi method tạo CB khác
-    // phải flushClearBatch() trước. kClearBatchMax chặn batch dài bất thường.
+    // p7 + same-CB batching: batch CB dùng chung cho clear-ONLY và render
+    // encoder. clrCB_ != nil ⟹ chưa commit; mọi method tạo CB riêng phải
+    // flushClearBatch() trước (bị chặn êm khi còn encoder mở — xem
+    // FlushClearBatchCB). kClearBatchMax chặn riêng chuỗi clear liên tiếp;
+    // kBatchMaxEncoders chặn tổng encoder/batch ở 64.
     static constexpr int kClearBatchMax = 16;
+    static constexpr int kBatchMaxEncoders = 64;
     id<MTLCommandBuffer> clrCB_ = nil;
     int clrEncN_ = 0;
+    int batchEncCount_ = 0;  // tổng encoder (clear + render) trong batch hiện tại
+    int batchOpenEnc_ = 0;   // encoder trên batch CB chưa endEncoding (đếm qua end-observer)
+    std::function<void()> batchCommitObserver_; // Context: đóng dấu stamps khi batch commit
     uint64_t clrCBCommits_ = 0; // p7: đếm CB clear đã commit (log tỉ lệ dồn)
     std::vector<DrawTrace> trace_;
     std::map<std::string, id<MTLRenderPipelineState>> pcache_;

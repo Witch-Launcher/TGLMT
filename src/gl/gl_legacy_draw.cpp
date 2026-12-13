@@ -698,6 +698,7 @@ void InstallUniforms(ProgramObject& pr, const std::vector<USlot>& vs,
                       const std::vector<USlot>& fs) {
     pr.uniformLayout.clear();
     pr.uniforms.clear();
+    ++pr.uniformGen; // install lại từ đầu mỗi draw — hủy staging cache cũ
     const size_t vsBytes = vs.size() * 16;
     const size_t base = (vsBytes + 15) & ~(size_t)15;
     pr.vsUBSize = base;
@@ -864,6 +865,7 @@ bool LegacyEnsureProgram(Context& c) {
     pr->fragmentMSL = fsMsl;
     pr->uniformLayout.clear();
     pr->uniforms.clear();
+    ++pr->uniformGen;
     pr->vsUBSize = 0;
     pr->fsUBSize = 0;
     pr->fsSamplers.clear();

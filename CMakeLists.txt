@@ -155,7 +155,7 @@ if(TGLMT_GLSLANG_SPIRV_CROSS)
 endif()
 
 if(APPLE AND TGLMT_APPLE_METAL)
-  target_link_libraries(tglmt PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+  target_link_libraries(tglmt PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore" "-framework CoreGraphics")
 endif()
 
 # STATIC lib TỰ CHỨA (APPLE + glslang): archive tĩnh mặc định chỉ chứa object
@@ -191,7 +191,7 @@ if(TGLMT_BUILD_SHARED)
     BUILD_WITH_INSTALL_RPATH TRUE
   )
   if(APPLE AND TGLMT_APPLE_METAL)
-    target_link_libraries(tglmt_shared PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+    target_link_libraries(tglmt_shared PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore" "-framework CoreGraphics")
   endif()
 endif()
 
@@ -218,7 +218,7 @@ if(TGLMT_BUILD_TESTS)
     add_executable(${NAME} ${T})
     target_link_libraries(${NAME} PRIVATE tglmt_objs)
     if(APPLE AND TGLMT_APPLE_METAL)
-      target_link_libraries(${NAME} PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+      target_link_libraries(${NAME} PRIVATE "-framework Metal" "-framework Foundation" "-framework QuartzCore" "-framework CoreGraphics")
     endif()
     target_precompile_headers(${NAME} REUSE_FROM tglmt_test_pch)
     target_include_directories(${NAME} PRIVATE ${CMAKE_SOURCE_DIR}/tests)

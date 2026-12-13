@@ -63,6 +63,47 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
 
 ## D-015 — Audit fixes (2026-12-10) — backlog còn lại
 
+- [~] **Nước đen/chớp + menu ám màu — fix lỗ hổng + diag chốt trên A11**
+  (session 2026-12-13 (9)): cơ chế nước đen = translucent FS xuất RGB≈0
+  (fog UBO nghi phạm số 1); menu 1.21 present/colorspace đã bị loại trừ bằng
+  số đo (GUI Δ=0), cubemap upload loại trừ bằng test exact mới
+  (`test_cube_orientation_apple` pass NULL+TexSub PASS Mac). Đã sửa: rotation
+  window sau endEncoding (`gl_buffer.cpp:191`), UBO memo bỏ nhánh tin-gen
+  (`gl_apple_draw.cpp` ≤4096 memcmp), thêm diag `ubodump`. Còn nợ: nhãn
+  `A11_DEVICE` (cần log máy thật đọc ubodump); 1.19.4 đỏ toàn menu — locus
+  đường `#version 150` handmade runtime-binding, cơ chế con `NOT_VERIFIED`,
+  cần dump MSL prog102/105 từ thiết bị.
+- [x] **Shader BSL mới + present aspect + compute stamps + tối ưu đợt 2/3**
+  (session 2026-12-13 (8), làm bằng subagent theo đợt disrupt file):
+  adapter rename `bias/level/gradient*` (kèm sửa get_name mangle `bias(f1;`)
+  + rename local shadow uniform ở tầng IR + fix bool-array; test
+  `test_spirv_bias_shadow` PASS. Present letterbox aspect-fit (log xác nhận
+  drawable dọc/target ngang). Compute stamps + `pendingComputeUsedBuffers`
+  + guard 3 điểm ghi thẳng; test `test_compute_stamp_apple` PASS. Pipeline
+  gen combine + ext writers bump + expanded `baseOff` key. Perf: clamp env
+  fif tối thiểu 16 (launcher ép 4), cùng-CB batching encoders (observer
+  restamp tại batch-commit), index/UBO ring memo theo frameSeq, diag probe
+  split. `ctest` 231 (144P+87S+0F); Metal suites PASS. Chưa commit; nợ nhãn
+  `A11_DEVICE` — cần log máy thật để chốt (`cbC`/f, `thrMs`, hết nhấp nháy?).
+- [ ] **Tối ưu đợt 2 phần còn lại:** sampler param-gen fast-path + resolved
+  arrays theo program; UBO `StageBlockSlot` bake binding ở link; per-resource
+  staging flush thay `FlushAll*` (rủi ro correctness đã ghi trong code);
+  gộp present double-copy. Đo lại bằng counters A11 đợt này trước khi làm.
+- [x] **Flicker đợt 2 + menu ám xanh + tối ưu đợt 1** (session 2026-12-13 (7)):
+  restamp pool/texture bằng gen CB thật tại `FlushPendingEncoder` (+
+  `NoteBufferUsed` cho SSBO/atomic, xoay slot khi encoder đang mở dùng
+  buffer); texture guard theo CB-gen + chờ có mục tiêu (thay waitGen mù);
+  gắn sRGB colorspace cho drawable ở bridge present (menu hết ám xanh);
+  throttle ngân sách 4→32 CB + pool 4→8; uniform gen-skip; index prescan
+  bỏ qua khi cache-hit; pipeline-key hash + swap-to-front; diag oracle
+  gate. Test `test_pool_stamp_texture_guard_apple` (+ca A2) PASS;
+  `test_perf_draw_apple` 37,5→23–27µs/draw (Mac); `ctest` 229 (143P+86S).
+  Phần sửa phiên 7 **chưa commit** (theo yêu cầu: chỉ commit khi user nói).
+  Còn nợ nhãn `A11_DEVICE` — cần log máy thật mới (`thrMs`, hết chớp?).
+- [ ] **Tối ưu đợt 2 (xếp theo subagent phiên 7, chờ counters A11):**
+  xoay encoder cùng-CB thay commit-per-encoder + deferred clear per-FBO;
+  sampler param-gen fast-path; UBO cache theo (contentGen,mapGen);
+  gộp present double-copy. Thêm counters lý do flush encoder trước khi làm.
 - [x] **Docs glslang/SPIRV-Cross + tích hợp chuẩn + flicker còn lại** (session
   2026-12-12 (5)): `docs/GLSLANG_SPIRV_INTEGRATION.md` đối chiếu docs chính
   thức; sửa `setEnvInput` dialect=100, `texture_1D_as_2D=true`,

@@ -5,6 +5,108 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 
 ---
 
+## Session 2026-12-13 (phiên 9) — Nước chớp/đen + menu ám màu: điều tra subagent, 2 fix lỗ hổng cụ thể, diag ubodump để chốt trên A11
+
+### Bối cảnh: log+ảnh mới (build wave 3, `144.5daab11+dirty`)
+- Ảnh 3709↔3710 cùng góc nhìn: vùng nước elip giữa hồ lúc xanh lúc đen tuyền mép mềm; 3717: elip đen phủ mặt hồ, kelp xuyên qua vẫn xanh; 3708: menu panorama tối xanh đậm nhưng nút/logo GUI xám đúng; 3718 (MC 1.19.4, CÙNG dylib — sửa lại tiền đề "bản cũ"): toàn menu đỏ nặng kể cả chữ trắng.
+- Counters 1.21.11 frame=1800: `thrMs=0` (clamp fif hoạt động, có WARN log), `cbC` 4,4/f (batching hiệu quả), `encNew` 5,9/f, `texWait=0 bufWait=0 tempAlloc=0`, 0 lỗi shader.
+
+### Điều tra (2 subagent read-only + tôi đọc code đối chiếu)
+- **Nước đen = FS của lớp translucent xuất RGB≈0, alpha giữ nguyên** (kelp bị phủ tối xuyên qua; histogram diag oracle `(82,84,87,132)` ↔ sáng). Elip = đường đồng mức khoảng cách của fog → nghi phạm Fog/Globals UBO. Mọi writer plain-uniform đều bump `uniformGen` (audit toàn repo); `uni4f=0` trong log ⇒ MC 1.21 không set ColorModulator/FogColor dạng plain — giá trị nằm trong UBO.
+- **Menu 1.21: present/colorspace bị LOẠI TRỪ bằng số đo** — GUI xám đo Δ=0 trên ảnh; drawable `RGBA8Unorm`, present là flip-copy byte-exact, không gamma ở tầng MSL. Locus còn lại: draw panorama (prog273 cubemap) hoặc asset thật tối; prog273 chỉ có DynamicTransforms+Projection.
+- **1.19.4 đỏ: cùng dylib**, transform đo được R′≈hằng số theo surface (~221–242, kể cả texel trắng), G/B nguyên ±2. Loại trừ swap R↔B (trắng vẫn trắng), P3, sRGB-encode, blend thường. Locus duy nhất còn lại: đường `#version 150` handmade converter ở tầng runtime binding (MSL sinh ra sạch khi convert offline). Cơ chế con: `NOT_VERIFIED`.
+- **Cubemap upload**: code đúng mặt-by-mặt; **test mới PASS exact trên Mac** (pass 2 NULL+TexSub trong `test_cube_orientation_apple`, 60/60) ⇒ loại trừ offline.
+
+### Fix phiên này
+1. **Lỗ hổng rotation sau endEncoding** (`src/gl/gl_buffer.cpp:191`): điều kiện xoay slot yêu cầu `pendingEncoder` đang mở — sau `EndPendingEncoderOnly`/`glClear`, encoder đã end nằm trong batch CB chưa commit, `GpuBusy()` mù → flush ghi tại chỗ đè `bo.gpu` mà batch còn đọc. Bỏ `pendingEncoder &&` (dùng `UsedHas(pendingUsedBuffers)` thuần — list chỉ xoá ở `RestampPendingAtBatchCommit`, `src/core/Context.cpp:350`).
+2. **UBO memo bỏ nhánh tin-gen** (`src/gl/gl_apple_draw.cpp:914,952,3710`): trước đây `padded>256` (bind whole-buffer) hit mà không memcmp. Nay hit bắt buộc memcmp với bản sao đã lưu ở mọi cỡ ≤4096; >4096 luôn miss → upload lại.
+3. **Diag `ubodump`** (trong `uploadBlock`, chỉ khi `DiagOn()`): in `frame/prog/block/buf/off/len/pad/src0` cho Fog (budget 2500), Globals (2500), DynamicTransforms (600), Projection (600). Log máy thật kế tiếp sẽ chốt: frame đen có dòng `src0=(0,...)` hay không; panorama prog273 có matrix sane không.
+- Texture guard được kiểm tra lại: `WaitTextureInflightRead` (`src/gl/gl_texture.cpp:149`) đã `FlushPendingEncoder()` trước khi chờ — không có lỗ hổng tương tự phía texture.
+
+### Kiểm chứng
+- Mac Metal (`OTHER_GPU`): cube_orientation (gồm pass NULL+TexSub exact mới), device_suite, pool_stamp/texture_guard, compute_stamp, tess_vs_capture, present_flip PASS; perf_draw 20,7µs.
+- `ctest` build-work: **231** — **144 passed + 87 skipped + 0 failed** (`REFERENCE_ONLY`).
+- iOS: `build-iphoneos/libtglmt.dylib` 9,2MB arm64 minos 16.0, 0 symbol glslang/spirv_cross. **Chưa nhãn `A11_DEVICE`**; chưa commit.
+- Đĩa còn ~491MiB trống — không tạo build dir mới lớn.
+
+### Bước tiếp (cần user)
+- Cài dylib mới; nhìn mặt hồ dưới nước ~30s + mở menu (1.21.11; nếu tiện cả 1.19.4), gửi `latestlog.txt` mới. Đọc `ubodump#`: đen mà src0 vẫn đúng → genHit/thứ tự batch; src0=0 → đường upload UBO. 1.19.4 đỏ còn nguyên → cần bật dump MSL prog102/105 trên thiết bị (đợt sau).
+
+---
+
+## Session 2026-12-13 (phiên 8) — Điều tra bằng subagent + sửa 2 lỗi shader BSL mới, present aspect, compute stamps; tối ưu đợt 2+3 (index/UBO memo, diag split, cùng-CB batching, clamp fif)
+
+### Bối cảnh: log 04:16 (build phiên 7) vẫn lag + nhấp nháy + thêm 2 lỗi shader
+- Ảnh: cây bị kéo vệt ngang, FPS 12–16, CPU 86–99%, GPU 36–40%. Counters: `thrMs=13424` (4,5ms/f, đã giảm từ 8,9), `encNew` 12,2/f, `texWait=0`, `strExp=14`.
+- Quy trình user yêu cầu: subagent điều tra → tôi phân tích → subagent sửa theo write-scope rời nhau; tôi verify + build trung tâm (D-010).
+
+### Shader TERRAIN_SOLID (2 lỗi mới trên máy, fix ở adapter `src/gl/glsl_to_msl_spirv.cpp`)
+1. `reference to 'bias' is ambiguous`: hàm GLSL `bias()`/`level()`… trùng struct intrinsic Metal; SPIRV-Cross chỉ tự đổi tên **biến**, không đổi tên hàm. Đã thêm `bias, level, gradient2d/3d/cube, min/max_lod_clamp, lod_clamp, max_anisotropy` (+tier-2 thread/device/select…) vào tập rename IR sẵn có, kèm cache base→fresh cho overloads. Phát hiện thêm trong lúc verify: `get_name(fid)` trả tên đã mangle `bias(f1;` nên phải tách phần trước `(` mới trúng (đường rename hàm trước đây thực chất chưa từng chạy).
+2. `int tglmt_u.blockEntityId = in.mat;`: fusion rewrite trúng **biến local shadow** uniform cùng tên. Fix ở tầng IR: sweep 2 đổi tên biến Function-storage trùng plain-uniform (hoặc `tglmt_u`) trước compile — thân entry chỉ còn tên đã đổi, rewrite text bỏ qua đúng. Tham số hàm phụ không đổi tên (aliasing).
+3. Kèm fix kề: bool-array active mất chiều mảng khi ép `typeText="int"`.
+- Test mới `tests/unit/test_spirv_bias_shadow.cpp` (5 ca: bias overloads, level, shadow trước/sau khai báo, negative-control tham số helper, local `tglmt_u`) PASS kèm cổng `xcrun metal`. Nhãn `REFERENCE_ONLY` (+Metal compiler macOS).
+
+### Nhấp nháy/vệt còn lại — kết luận điều tra + fix đợt 1/2
+- **Present aspect (xác nhận bằng log)**: drawable dọc 744×1324 vs target ngang 1324×744 từ present ~989 — flip cũ kéo giãn toàn khung (vệt cây trong ảnh tĩnh). Fix: letterbox đúng aspect-fit (viewport `vw×vh` căn giữa + clear đen chỉ khi lệch size) ở bridge `presentTarget`; đường bằng-size giữ nguyên. (Launcher không gọi `TGLMT_ResizeWindow` khi xoay máy — ghi nhận, letterbox là lưới đỡ.)
+- **Compute deferred không đóng dấu** (log có Voxy): `gl_compute.cpp` bind không stamp, `pendingCompute` vô hình với in-flight test của `FlushBufferStaging`. Fix: `Context::StampPoolBuffer` + `pendingComputeUsedBuffers`, restamp tại `FlushPendingCompute`, flush snapshot-trước-rotate trong `FlushBufferStaging`, `StampTextureRead` cho sampler/image/indirect-args; thêm guard cho 3 điểm ghi thẳng còn sót trong `gl_texture.cpp` (3D level, ClearTex level-0, TexImage redefine). Test mới `tests/integration/test_compute_stamp_apple.cpp` (deferred dispatch → SubData cùng buffer → phải xoay slot, kết quả tính từ dữ liệu gốc) PASS (`OTHER_GPU`).
+- **Pipeline-object FS stale + ext writers**: `BuildPipelineProgram` copy FS uniforms không bump gen → combine `out.uniformGen = vs.gen*PHI ^ fs.gen`; thêm bump ở `Put/PutP` (uniform64) và `PutU64` (bindless). Expanded-stride cache thêm `expandedBase` vào key.
+- `texWait=0` được xác định là **hành vi đúng** (GPU đuổi kịp CPU ở 12–16fps; guard không cần bắn) — không phải nguyên nhân nhấp nháy còn lại.
+- Menu "màn hình xanh": fix phiên 7 (gắn sRGB cho drawable) giữ nguyên; lưu ý launcher tự đặt `fif=4` (xem dưới) — cần user nhìn lại menu với dylib này, nếu vẫn ám thì chụp lại để đối chiếu tiếp (nghi vấn còn lại: launcher tự set colorspace khác sau khi ta gắn — bridge gắn mỗi present nên sẽ thắng).
+
+### Hiệu năng đợt 2+3 (theo xếp hạng subagent từ counters mới)
+- **R1 (quan trọng nhất trên máy thật)**: launcher đang ép `TGLMT_FRAMES_IN_FLIGHT=4` + `TGLMT_BUF_POOL=4` đè lên mặc định mới — repo-side: `LoadOptions` kẹp env fif tối thiểu **16** (1..15→16 kèm WARN một lần) để config sai không kéo throttle về chế độ cũ. Test `test_runtime_options` cập nhật.
+- **R2 cùng-CB batching**: mọi render-encoder + clear-pass dùng chung một `MTLCommandBuffer` (cap 64 encoder/commits bằng cơ chế flush sẵn có ở mọi điểm tạo CB khác). `FlushPendingEncoder` tách thành `EndPendingEncoderOnly()` (chỉ endEncoding, dùng ở target-switch/hazard/clear-entry/tess-entry) + observer `setBatchCommitObserver` restamp tại thời điểm commit batch thật; fallback giữ nguyên cho Null backend. Guard chồng-lấp: batch chưa commit mà có encoder đang mở thì CB xen vào đi trước theo đúng thứ tự cũ. Kỳ vọng CB/frame từ ~19–25 xuống ~3.
+- **R3/R6 memo**: index ring-upload và UBO upload có memo trong-frame theo `(frameSeq, contentGen, …)` (UBO ≤256B thêm memcmp; mapped bỏ qua) — cắt ringAlloc thừa (trước ~436/f steady) gồm cả upload trùng VS+FS.
+- **R5 diag split**: probe nặng (atlas/deep/chain/blur/iconatlas/shadow-fingerprint/noteDrawContext) chỉ chạy khi `TGLMT_DIAG_PROBE=1` hoặc `TGLMT_FORCE_DIAG`; `progEncoded` chỉ đếm khi DiagOn. Log `ir` thêm `hzSplit`.
+- Đo Mac (`OTHER_GPU`): `test_perf_draw_apple` dao động 22–35µs/draw qua các lần chạy (baseline gốc 37,5µs; micro-benchmark này không phản ánh đầy đủ win của batching/throttle vốn nằm ở số CB/f và thời gian chờ). **Chưa đo A11** — số liệu chốt cần log máy thật (`thrMs`, `cbC`/frame, `encNew`/frame).
+
+### Kiểm chứng
+- `ctest` build-work: **231** — **144 passed + 87 skipped + 0 failed** (`REFERENCE_ONLY`).
+- Metal macOS (`OTHER_GPU`): device_suite 78, pool_stamp/texture_guard, compute_stamp, tess vs_capture/draw/clip_distance, present_flip, stride4, copy_tex_image, mc_corpus, compute_spirv_raw, perf_draw — PASS.
+- Build iOS Release (thư mục tạm) → `build-iphoneos/libtglmt.dylib` 9,2MB arm64 minos 16.0, 0 symbol glslang/spirv_cross. **Chưa có nhãn `A11_DEVICE`** — cần user chạy lại và gửi log mới (đặc biệt: BSL qua `TERRAIN_SOLID`, `cbC`/frame và `thrMs` sau batching, còn nhấp nháy không, menu còn xanh không).
+- Phần sửa phiên 8 **chưa commit** (chỉ commit khi user yêu cầu).
+
+---
+
+## Session 2026-12-13 (phiên 7) — Commit toàn bộ (5daab11); flicker nước/cỏ/entity + menu ám xanh; gói tối ưu hiệu năng đợt 1 (throttle theo CB, uniform gen-skip, index prescan, pipeline hash)
+
+### Commit đầu phiên (user yêu cầu tường minh)
+- `5daab11` "GL->Metal: SPIR-V adapter hardening, flicker fixes, raw-tess alignment, docs/tests" — toàn bộ cây dirty tích luỹ đến hết phiên 6 (182 file). Phần sửa của phiên 7 **chưa commit** (user: chỉ commit khi được yêu cầu).
+
+### Log/ảnh mới (latestlog 11206 dòng, build phiên 6 trên A11 — shaderpack đã bật được: 0 lỗi pipeline/link, `progs=78`)
+- Ảnh: mực bị kéo vệt ngang (vertex/index bị ghi đè giữa chừng), mặt nước có ô tối mất mặt, menu panorama xanh đậm bão hoà.
+- Counters 3000 frame: `thrMs=26703` (≈8,9ms/f chờ throttle), `cbC=53148` (17,7 CB/f), `encNew=31242` (10,4/f), `bufRot=11263`, `bufWait=157`, `texWait=9`, `ringWrap=187` (≈0 tràn).
+
+### Flicker — nguyên nhân gốc còn lại + fix (2 subagent đào, file:line trong báo cáo phiên)
+1. **Gen đóng dấu lúc bind lệch khi có commit xen giữa.** Stamp dự đoán `cbCommitted+1` chỉ đúng khi CB của encoder là commit kế tiếp; clear-batch/blit/compute/present commit xen vào làm slot pool bị tái dùng sớm (entity méo/vệt, mực kéo dài). Fix: `StampBufferPoolGen` ghi `(bufId, slot)` vào `pendingPoolStamps` (`include/tglmt/Context.h`, `src/gl/gl_apple_draw.cpp`) và `FlushPendingEncoder` (`src/core/Context.cpp`) đóng lại `usedGen` bằng gen CB **thật** ngay sau commit. Kèm: `NoteBufferUsed` cho đường SSBO/atomic (trước thiếu → stage-flush không biết phải commit encoder đang mở).
+2. **Ghi tại chỗ dưới encoder đang mở.** `GpuBusy()` chỉ thấy CB đã commit; flush khi encoder đang mở mà buffer đã bind trong đó vẫn ghi tại chỗ nếu GPU "rảnh" theo counter. Fix: điều kiện xoay slot ở `src/gl/gl_buffer.cpp` thêm `pendingEncoder && UsedHas(pendingUsedBuffers, buf)`.
+3. **Guard texture mù do waitGen.** Semantics cũ `lastReadGen == waitGen` bị các `CommitAndWait` không liên quan đánh lừa thành "đã xong" (atlas động bị xé lúc sample → cutout discarded/translucent tàng hình từng lúc, solid không alpha-test nên trông ổn — khớp triệu chứng "khối dưới không bị, cỏ/nước chớp"). Fix: texture đóng dấu CB-gen thật (`StampTextureRead` ở mọi điểm sample + restamp tại commit như buffer), `WaitTextureInflightRead` (`src/gl/gl_texture.cpp`) chỉ chờ khi `lastReadGen > cbCompleted`, chờ bằng `waitOldestInflight` từng CB có mục tiêu, hết handle mới drain.
+- Test: `test_pool_stamp_texture_guard_apple` mở rộng thêm ca A2 (commit compute xen giữa bind và encoder-commit → `usedGen` phải bằng gen thật; trước fix lệch 1) và ca B chạy với `cbCompleted` ép 0 (xác định, không phụ thuộc tốc độ GPU). PASS (`OTHER_GPU`).
+- **Chưa xác minh trên A11** cho flicker (cần log vanilla dưới nước mới: `texWait` tăng nhẹ là đúng kỳ vọng guard bắn thật, kèm hết chớp).
+
+### Menu ám xanh — nguyên nhân + fix
+- Bằng chứng loại trừ: chuỗi màu byte-preserving (present không encode/decode; log `presentflipcheck 63→63`), panorama upload RGBA8 thường (`ifmt=0x8058`, không sRGB), không có Fog/time UBO nào tác động màu. Còn lại: drawable không gắn colorspace → panel P3 diễn giải bão hoà (xanh đậm nhất ở vùng nước lớn).
+- Fix: bridge gắn `kCGColorSpaceSRGB` cho CAMetalLayer tại `presentTarget` (`src/metal/AppleMetalBridge.mm`) — áp dụng cả launcher ngoài repo; shell aquarium gắn tương tự (`apps/aquarium/ios_shell.mm`). CMake thêm `-framework CoreGraphics` (3 điểm link). Chưa verify trực quan trên A11 (cần user nhìn lại menu).
+
+### Tối ưu hiệu năng đợt 1 (subagent xếp hạng theo số đo counters)
+1. **Throttle theo CB thật**: ngân sách 4 CB < 0,25 frame ở 17,7 CB/f → chờ 8,9ms/f. Đổi mặc định 4 → **32 CB** (`kMaxFramesInFlight`), env clamp [1..8] → [1..256], pool slots mặc định 4 → 8 (`include/tglmt/Context.h`, `src/core/Context.cpp` LoadOptions). Kỳ vọng lấy lại phần lớn 4–7ms/f (GPU đang dùng 50–78%).
+2. **Uniform gen-skip**: `ProgramObject::uniformGen` tăng ở mọi điểm ghi bytes (SetU + UniformSlotOk thành công + subroutine writer + legacy install + relink clear); draw khớp gen → bỏ dựng staging + memcmp (`src/gl/gl_apple_draw.cpp`, `src/gl/gl_uniform.cpp`, `src/gl/gl_program.cpp`, `src/gl/gl_legacy_draw.cpp`).
+3. **Index prescan**: cache-hit (không widen) kiểm tra trước prescan bằng `maxNv` đã lưu trong `IdxRewriteEnt` — chỉ đối chiếu lại `capVerts` theo VAO hiện tại; miss mới prescan như cũ.
+4. **Pipeline key**: thêm FNV `hash()` lọc trước `operator==`, hit đổi move-to-front (shift cả mảng key ~1KB) thành swap O(1).
+5. **Diag oracle**: `glReadPixels` trong block log SwapBuffers (drain toàn GPU mỗi 60 frame tới frame 1800) chỉ chạy khi DiagOn hoặc 12 frame đầu (`src/gl/glfw_shim.cpp`).
+- Đo trên Mac (`OTHER_GPU`): `test_perf_draw_apple` draw 37,5µs → **23–27µs/draw** qua các lần chạy lặp lại (dao động ±2µs). Chưa đo A11.
+- Chưa làm đợt này (đã xếp hạng, rủi ro/trần đo): xoay encoder cùng-CB + deferred clear per-FBO (mục #2 của subagent, refactor trung bình-cao), sampler param-gen fast-path, UBO cache theo contentGen, gộp present double-copy. Làm khi có counters A11 đợt này (`thrMs` mới, `stallMs`, lý do flush encoder) để quyết thứ tự.
+
+### Kiểm chứng
+- `ctest` build-work: **229** — **143 passed + 86 skipped + 0 failed** (sau khi cập nhật `test_runtime_options` theo mặc định pool mới + case ngân sách 64/300). Nhãn `REFERENCE_ONLY`.
+- Metal (`OTHER_GPU`): pool_stamp/texture_guard (gồm A2 mới), device_suite, stride4, tess vs_capture/raw_input/draw, copy_tex_image, mc_texupload, mc_corpus, perf_draw — PASS.
+
+### Build iOS
+- Build lại Release trong thư mục tạm, artifact chép về `build-iphoneos/libtglmt.dylib` (9,1MB arm64, minos 16.0, 0 symbol glslang/spirv_cross) + `libtglmt.a`. **Chưa có nhãn `A11_DEVICE`** cho mọi fix phiên này — cần user chạy lại (kỳ vọng: `thrMs` giảm mạnh từ 8,9ms/f, hết chớp cỏ/nước dưới biển ở vanilla, menu bớt ám xanh).
+- Đĩa `/Volumes/project` còn ~625MiB trống.
+
+---
+
 ## Session 2026-12-13 (phiên 6) — Fix nốt 2 regression tess raw + patch factor (a) + build libtglmt iOS arm64 cho máy thật
 
 ### Regression 1: `test_tess_vs_capture_apple` rơi legacy (đã fix)

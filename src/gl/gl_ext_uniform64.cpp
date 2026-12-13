@@ -24,12 +24,14 @@ static void Put(GLint loc, const void* v, size_t n) {
     ProgramObject* p = CurProg();
     if (!p) return;
     p->uniforms[loc].bytes.assign((const uint8_t*)v, (const uint8_t*)v + n);
+    ++p->uniformGen; // staging cache (AppleDrawGL) phải dựng lại — như SetU
 }
 static void PutP(GLuint prog, GLint loc, const void* v, size_t n) {
     if (!v) return;
     ProgramObject* p = Prog(prog);
     if (!p) return;
     p->uniforms[loc].bytes.assign((const uint8_t*)v, (const uint8_t*)v + n);
+    ++p->uniformGen; // staging cache (AppleDrawGL) phải dựng lại — như SetU
 }
 static void Get64(GLuint prog, GLint loc, GLsizei bufSize, GLint64* out) {
     Context& c = Context::Current();

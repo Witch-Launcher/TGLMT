@@ -68,6 +68,7 @@ static ProgramObject* Prog(GLuint p) {
 static void PutU64(ProgramObject* p, GLint loc, const GLuint64* v, GLsizei n) {
     if(!p||!v||n<0)return;
     p->uniforms[loc].bytes.assign((const uint8_t*)v,(const uint8_t*)v+(size_t)n*8);
+    ++p->uniformGen; // staging cache (AppleDrawGL) phải dựng lại — như SetU
 }
 } // namespace
 

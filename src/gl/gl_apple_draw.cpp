@@ -17,6 +17,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cstdint>
+#include <cstdlib>
 #include <functional>
 #include <map>
 #include <unordered_map>
@@ -119,6 +120,21 @@ static std::shared_ptr<metal::IBuffer> TempUpload(Context& c, const void* data, 
 static uint64_t DeviceKey(Context& c) {
     uint64_t s = c.device ? c.device->deviceSerial() : 0;
     return s ? s : (uint64_t)(uintptr_t)c.device.get();
+}
+// R5: gate cho probe NẶNG (readback GPU / quét mỗi draw). TGLMT_DIAG=1 (launcher
+// bật trên máy) KHÔNG đủ — probe chỉ chạy khi TGLMT_DIAG_PROBE=1 hoặc build
+// TGLMT_FORCE_DIAG (cùng điều kiện cứng như Context::DiagOn). Đọc env 1 lần.
+static bool DiagProbeEnabled(Context& c) {
+    (void)c;
+#if defined(TGLMT_FORCE_DIAG)
+    return true;
+#else
+    static const bool on = [] {
+        const char* e = std::getenv("TGLMT_DIAG_PROBE");
+        return e && std::strcmp(e, "1") == 0;
+    }();
+    return on;
+#endif
 }
 static std::shared_ptr<metal::ITexture> FallbackBlackTex(Context& c) {
     static thread_local std::map<uint64_t, std::shared_ptr<metal::ITexture>> cache;
@@ -239,12 +255,22 @@ static std::shared_ptr<metal::IBuffer> FallbackZeroBuf(Context& c, size_t needBy
 // nên slot có thể bị ghi đè trong khi CB đọc nó vẫn đang bay → texture/
 // hình chớp. MỌI điểm bind bo.gpu vào encoder đang mở đều phải đóng dấu:
 // vertex, index fast-path, SSBO, atomic (trước đây chỉ vertex có).
-static void StampBufferPoolGen(Context& c, BufferObject& bo) {
+// Gen dự đoán này chỉ đúng khi CB của encoder là commit KẾ TIẾP: commit
+// xen giữa (clear-batch/blit/compute/present) làm lệch → slot bị tái dùng
+// sớm. Vì vậy đồng thời ghi (bufId, slot) vào pendingPoolStamps để
+// FlushPendingEncoder đóng lại bằng gen thật ngay sau commit.
+static void StampBufferPoolGen(Context& c, GLuint bufId, BufferObject& bo) {
     if (!bo.gpu) return;
     const uint64_t nextGen =
         c.cbCommitted ? c.cbCommitted->load(std::memory_order_relaxed) + 1 : 1;
-    for (auto& sl : bo.pool)
-        if (sl.buf == bo.gpu) sl.usedGen = nextGen;
+    for (auto& sl : bo.pool) {
+        if (sl.buf == bo.gpu) {
+            sl.usedGen = nextGen;
+            if (c.pendingEncoder && bufId)
+                c.pendingPoolStamps.push_back({bufId, bo.gpu});
+            break;
+        }
+    }
 }
 // Zero buffer 4MB cho attribute "fill": Metal BẮT vertex descriptor chứa mọi
 // attribute mà vertex shader đọc (probe: "Vertex attribute ent(2) is missing from
@@ -681,7 +707,7 @@ static bool AppleClearNowCore(GLbitfield m, GLuint fbo, GLint slotOnly,
     // Thứ tự Metal: upload staged phải nằm TRƯỚC clear (queue order = commit order).
     c.FlushAllBufferStaging();
     c.FlushAllTextureStaging();
-    if (c.pendingEncoder) c.FlushPendingEncoder(); // draw trước end trước clear
+    if (c.pendingEncoder) c.EndPendingEncoderOnly(); // draw trước end trước clear (batch CB nối tiếp, clear encoder vào cùng batch)
     // P1: compute đang dồn phải commit trước CB clear (queue in-order) — clear
     // kế tiếp compute thấy kết quả, và compute thấy ghi trước đó.
     c.FlushPendingCompute(false);
@@ -762,6 +788,7 @@ struct IdxRewriteEnt {
     GLint bv = 0;
     size_t elem = 0;
     uint64_t gen = 0;
+    int64_t maxNv = 0; // max(index+baseVertex) lúc store — cache-hit khỏi prescan
     std::vector<uint8_t> bytes;
 };
 static std::unordered_map<uint64_t, IdxRewriteEnt> gIdxRewrite;
@@ -787,7 +814,8 @@ static IdxRewriteEnt* IdxRewriteLookup(GLuint ebo, size_t off, GLsizei count, GL
     return &e;
 }
 static void IdxRewriteStore(GLuint ebo, size_t off, GLsizei count, GLint bv,
-                            size_t elem, uint64_t gen, const std::vector<uint8_t>& b) {
+                            size_t elem, uint64_t gen, const std::vector<uint8_t>& b,
+                            int64_t maxNv) {
     if (gIdxRewriteBytes + b.size() > kIdxRewriteMaxBytes) {
         gIdxRewrite.clear();
         gIdxRewriteBytes = 0;
@@ -803,9 +831,127 @@ static void IdxRewriteStore(GLuint ebo, size_t off, GLsizei count, GLint bv,
     }
     IdxRewriteEnt e;
     e.ebo = ebo; e.off = off; e.count = count; e.bv = bv;
-    e.elem = elem; e.gen = gen; e.bytes = b;
+    e.elem = elem; e.gen = gen; e.maxNv = maxNv; e.bytes = b;
     gIdxRewriteBytes += b.size();
     gIdxRewrite.emplace(k, std::move(e));
+}
+
+// R3/R6: memo ring-upload TRONG FRAME (idx-phase ~0.77-1.0ms/f + UBO VS/FS trùng
+// mỗi draw). Epoch = Context::frameSeq (tăng mỗi NextFrame): ring slot cursor
+// chỉ reset trong NextFrame khi GPU đã xong dùng slot (Context.cpp NextFrame),
+// nên cùng frameSeq thì region ring đã cấp KHÔNG bao giờ bị cấp lại cho dữ liệu
+// khác (cursor đơn điệu trong frame; tràn -> fallback newBuffer) — tái dùng
+// (buf,off) cho nội dung trùng khoá là an toàn kể cả qua hazard-split đổi
+// encoder trong cùng frame. Đây là marker mạnh hơn con trỏ pendingEncoder
+// (địa chỉ encoder có thể được allocator tái dùng sau flush -> false-hit).
+// Khoá kèm ctx + DeviceKey + contentGen; hit còn kiểm buffer vẫn là ring slot
+// của Context hiện tại (chặn entry thread_local sót qua Context/device khác).
+// Chỉ memo đường RING: fallback newBuffer bỏ qua (hiếm; giữ shared_ptr ở memo
+// sẽ giữ buffer tạm sống quá vòng đời pendingKeep của nó).
+// Hit/miss đếm bằng counter thread_local tại file này — AppleStats chưa có field
+// (đề xuất khi được sửa Context.h: idxRingMemoHit/Miss, uboRingMemoHit/Miss);
+// ringAllocs giảm tự nhiên khi hit (không gọi RingAlloc) là tín hiệu sẵn có.
+struct IdxRingMemoEnt {
+    const Context* ctx = nullptr;
+    uint64_t frame = 0, devKey = 0, gen = 0, age = 0;
+    GLuint ebo = 0;
+    size_t off = 0, finalElem = 0, ringOff = 0;
+    GLsizei count = 0;
+    GLint bv = 0;
+    metal::IBuffer* raw = nullptr;
+    std::shared_ptr<metal::IBuffer> keep; // ring slot shared_ptr
+};
+static thread_local IdxRingMemoEnt gIdxRingMemo[8] = {};
+static thread_local uint64_t gIdxRingMemoTick = 0;
+static thread_local uint64_t gIdxRingMemoHit = 0, gIdxRingMemoMiss = 0;
+static bool RingSlotStillOurs(Context& c, metal::IBuffer* raw) {
+    if (!raw) return false;
+    for (size_t i = 0; i < Context::kRingFrames; ++i)
+        if (c.ringBuf[i] && c.ringBuf[i].get() == raw) return true;
+    return false;
+}
+static IdxRingMemoEnt* IdxRingMemoLookup(Context& c, GLuint ebo, size_t off,
+                                         GLsizei count, GLint bv, size_t finalElem,
+                                         uint64_t gen) {
+    const uint64_t dk = DeviceKey(c);
+    for (auto& e : gIdxRingMemo) {
+        if (e.ctx == &c && e.frame == c.frameSeq && e.devKey == dk &&
+            e.ebo == ebo && e.off == off && e.count == count && e.bv == bv &&
+            e.finalElem == finalElem && e.gen == gen && e.raw && e.keep &&
+            e.keep.get() == e.raw && RingSlotStillOurs(c, e.raw)) {
+            e.age = ++gIdxRingMemoTick;
+            ++gIdxRingMemoHit;
+            return &e;
+        }
+    }
+    ++gIdxRingMemoMiss;
+    return nullptr;
+}
+static void IdxRingMemoStore(Context& c, GLuint ebo, size_t off, GLsizei count,
+                             GLint bv, size_t finalElem, uint64_t gen,
+                             metal::IBuffer* raw, size_t ringOff,
+                             const std::shared_ptr<metal::IBuffer>& keep) {
+    if (!raw || !keep || keep.get() != raw) return;
+    IdxRingMemoEnt* victim = &gIdxRingMemo[0];
+    for (auto& e : gIdxRingMemo) {
+        if (e.ctx == &c && e.ebo == ebo && e.off == off && e.count == count &&
+            e.bv == bv && e.finalElem == finalElem && e.gen == gen) { victim = &e; break; }
+        if (e.age < victim->age) victim = &e;
+    }
+    victim->ctx = &c; victim->frame = c.frameSeq; victim->devKey = DeviceKey(c);
+    victim->gen = gen; victim->ebo = ebo; victim->off = off;
+    victim->finalElem = finalElem; victim->ringOff = ringOff;
+    victim->count = count; victim->bv = bv; victim->raw = raw; victim->keep = keep;
+    victim->age = ++gIdxRingMemoTick;
+}
+struct UboRingMemoEnt {
+    const Context* ctx = nullptr;
+    uint64_t frame = 0, devKey = 0, gen = 0, age = 0;
+    GLuint buf = 0;
+    size_t off = 0, len = 0, padded = 0, ringOff = 0;
+    metal::IBuffer* raw = nullptr;
+    std::shared_ptr<metal::IBuffer> keep;
+    std::vector<uint8_t> small; // bản sao nguồn khi len<=4096: memcmp chặn gen sót
+};
+static thread_local UboRingMemoEnt gUboRingMemo[16] = {};
+static thread_local uint64_t gUboRingMemoTick = 0;
+static thread_local uint64_t gUboRingMemoHit = 0, gUboRingMemoMiss = 0;
+static UboRingMemoEnt* UboRingMemoLookup(Context& c, GLuint buf, size_t off,
+                                         size_t len, size_t padded, uint64_t gen) {
+    const uint64_t dk = DeviceKey(c);
+    for (auto& e : gUboRingMemo) {
+        if (e.ctx == &c && e.frame == c.frameSeq && e.devKey == dk &&
+            e.buf == buf && e.off == off && e.len == len && e.padded == padded &&
+            e.gen == gen && e.raw && e.keep && e.keep.get() == e.raw &&
+            RingSlotStillOurs(c, e.raw)) {
+            e.age = ++gUboRingMemoTick;
+            ++gUboRingMemoHit;
+            return &e;
+        }
+    }
+    ++gUboRingMemoMiss;
+    return nullptr;
+}
+static void UboRingMemoStore(Context& c, GLuint buf, size_t off, size_t len,
+                             size_t padded, uint64_t gen, metal::IBuffer* raw,
+                             size_t ringOff,
+                             const std::shared_ptr<metal::IBuffer>& keep,
+                             const uint8_t* src, size_t srcLen) {
+    if (!raw || !keep || keep.get() != raw) return;
+    UboRingMemoEnt* victim = &gUboRingMemo[0];
+    for (auto& e : gUboRingMemo) {
+        if (e.ctx == &c && e.buf == buf && e.off == off && e.len == len &&
+            e.padded == padded && e.gen == gen) { victim = &e; break; }
+        if (e.age < victim->age) victim = &e;
+    }
+    victim->ctx = &c; victim->frame = c.frameSeq; victim->devKey = DeviceKey(c);
+    victim->gen = gen; victim->buf = buf; victim->off = off;
+    victim->len = len; victim->padded = padded; victim->ringOff = ringOff;
+    victim->raw = raw; victim->keep = keep;
+    victim->small.clear();
+    if (src && srcLen == len && len <= 4096)
+        victim->small.assign(src, src + srcLen);
+    victim->age = ++gUboRingMemoTick;
 }
 
 // Thực thi 1 draw GL trên Apple backend. Trả true nếu đã encode thật
@@ -861,6 +1007,10 @@ static bool BuildPipelineProgram(Context& c, GLuint pipId, ProgramObject& out,
         }
         out.uniformLayout.push_back(e);
     }
+    // out = vs (ở trên) nên uniformGen đang là của VS — FS-only change sẽ
+    // không phá staging cache theo drawProg (genHit ở AppleDrawGL bỏ dựng
+    // lại staging). Gộp gen của cả hai stage.
+    out.uniformGen = vs.uniformGen * 0x9E3779B97F4A7C15ull ^ fs.uniformGen;
     out.fragOutputs = fs.fragOutputs;
     out.fsSamplers = fs.fsSamplers;
     out.fsBlocks = fs.fsBlocks;
@@ -1012,7 +1162,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
                 gpu = txp->gpu.get();
                 // Đánh dấu texture đang được GPU đọc (guard in-flight write ở
                 // gl_texture: upload replaceRegion phải chờ khi gen này còn).
-                tit->second.lastReadGen = c.waitGen;
+                c.StampTextureRead(tit->second, texId);
                 c.NoteTextureUsed(texId);
             }
         }
@@ -1065,7 +1215,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
         if (bit != c.imageBindPoints.end() && bit->second.texture) {
             auto tit = c.textures.find(bit->second.texture);
             if (tit != c.textures.end() && tit->second.gpu) {
-                tit->second.lastReadGen = c.waitGen; // image load đọc texture này
+                c.StampTextureRead(tit->second, bit->second.texture); // image load đọc texture này
                 c.NoteTextureUsed(bit->second.texture);
                 return tit->second.gpu.get();
             }
@@ -1094,6 +1244,8 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
         if (bt == c.buffers.end() || !bt->second.gpu) return r;
         r.buf = bt->second.gpu.get();
         r.off = (size_t)it->second.offset + (size_t)as.offset;
+        StampBufferPoolGen(c, it->second.buffer, bt->second);
+        c.NoteBufferUsed(it->second.buffer);
         c.NoteComputeWriter(it->second.buffer);
         return r;
     };
@@ -1325,7 +1477,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
                        {0.0f, 0.0f, 0.0f, 1.0f}};
             if (a.binding < 16 && !bindBuf[a.binding]) {
                 bindBuf[a.binding] = bit->second.gpu.get();
-                StampBufferPoolGen(c, bit->second); // tess vertex bind từ pool slot
+                StampBufferPoolGen(c, a.buffer, bit->second); // tess vertex bind từ pool slot
                 bindOff[a.binding] = base;
             }
         }
@@ -1375,7 +1527,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
                 auto bit = c.buffers.find(eboId);
                 if (bit == c.buffers.end() || !bit->second.gpu) return false;
                 indexBuf = bit->second.gpu.get();
-                StampBufferPoolGen(c, bit->second); // tess index bind từ pool slot
+                StampBufferPoolGen(c, eboId, bit->second); // tess index bind từ pool slot
                 indexOff = indexByteOff;
             } else {
                 if (!indexData) return false;
@@ -1685,7 +1837,7 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
                    {0.0f, 0.0f, 0.0f, 1.0f}};
         if (a.binding < 16 && !bindBuf[a.binding]) {
             bindBuf[a.binding] = bit->second.gpu.get();
-            StampBufferPoolGen(c, bit->second); // tess vertex bind từ pool slot
+            StampBufferPoolGen(c, a.buffer, bit->second); // tess vertex bind từ pool slot
             bindOff[a.binding] = base;
         }
     }
@@ -1728,7 +1880,7 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
             auto bit = c.buffers.find(eboId);
             if (bit == c.buffers.end() || !bit->second.gpu) return false;
             indexBuf = bit->second.gpu.get();
-            StampBufferPoolGen(c, bit->second); // tess index bind từ pool slot
+            StampBufferPoolGen(c, eboId, bit->second); // tess index bind từ pool slot
             indexOff = indexByteOff;
         } else {
             if (!indexData) return false;
@@ -1762,7 +1914,7 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
                 gpu = txp->gpu.get();
                 // Đánh dấu texture đang được GPU đọc (guard in-flight write ở
                 // gl_texture: upload replaceRegion phải chờ khi gen này còn).
-                tit->second.lastReadGen = c.waitGen;
+                c.StampTextureRead(tit->second, texId);
                 c.NoteTextureUsed(texId);
             }
         }
@@ -1793,7 +1945,7 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
         if (bit != c.imageBindPoints.end() && bit->second.texture) {
             auto tit = c.textures.find(bit->second.texture);
             if (tit != c.textures.end() && tit->second.gpu) {
-                tit->second.lastReadGen = c.waitGen; // image load đọc texture này
+                c.StampTextureRead(tit->second, bit->second.texture); // image load đọc texture này
                 c.NoteTextureUsed(bit->second.texture);
                 return tit->second.gpu.get();
             }
@@ -1814,6 +1966,8 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
         if (bt == c.buffers.end() || !bt->second.gpu) return r;
         r.buf = bt->second.gpu.get();
         r.off = (size_t)it->second.offset + (size_t)as.offset;
+        StampBufferPoolGen(c, it->second.buffer, bt->second);
+        c.NoteBufferUsed(it->second.buffer);
         c.NoteComputeWriter(it->second.buffer);
         return r;
     };
@@ -2161,7 +2315,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             }
         }
         if (!tessTarget) { c.appleStats.noTarget++; return false; }
-        c.FlushPendingEncoder();
+        c.EndPendingEncoderOnly(); // batch nối tiếp: tess encoder (và prepass compute của nó) vào cùng batch
         bool ok = AppleDrawTess(c, pr, tessTarget.get(), mode, count, indexed,
                                indexType, indexData, indexByteOff, eboId, baseVertex,
                                first, inst, baseInstance);
@@ -2487,7 +2641,8 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         if (!nVerts) continue;
         const bool cacheHit = bo.expandedSrc == bo.gpu.get() &&
                               bo.expandedGen == bo.contentGen &&
-                              bo.expandedStride == stride;
+                              bo.expandedStride == stride &&
+                              bo.expandedBase == baseOff;
         if (cacheHit && bo.expandedGpu) {
             expandedBufs[bi] = bo.expandedGpu;
         } else if (!cacheHit) {
@@ -2507,6 +2662,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             bo.expandedSrc = bo.gpu.get();
             bo.expandedGen = bo.contentGen;
             bo.expandedStride = stride;
+            bo.expandedBase = baseOff;
             expandedBufs[bi] = dst;
         }
         if (expandedBufs[bi]) {
@@ -2645,7 +2801,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             }
         }
         if (hz) {
-            c.FlushPendingEncoder();
+            c.EndPendingEncoderOnly(); // split pass cùng batch CB: pass trước đã Store, pass mới Load thấy dữ liệu cũ
             ++c.appleStats.hazardSplits;
         }
     }
@@ -2760,9 +2916,10 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         for (uint32_t k = 0; k < casN; ++k) want.attribs[k] = cas[k];
         int hit = -1;
         bool negHit = false; // entry hợp lệ nhưng pipe==nullptr = lần tạo trước đã fail
+        const uint64_t wantHash = want.hash();
         for (size_t k = 0; k < Context::kPipeCacheN; ++k) {
             auto& e = c.pipeCache[k];
-            if (e.valid && want == e.key) {
+            if (e.valid && e.hash == wantHash && want == e.key) {
                 if (e.pipe) hit = (int)k;
                 else negHit = true;
                 break;
@@ -2776,11 +2933,8 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             c.appleStats.pipelineLookupSkipped++;
         } else if (hit >= 0) {
             pipe = c.pipeCache[hit].pipe;
-            if (hit > 0) { // move-to-front
-                Context::PipeCacheEnt e = std::move(c.pipeCache[hit]);
-                for (int k = hit; k > 0; --k) c.pipeCache[k] = std::move(c.pipeCache[k - 1]);
-                c.pipeCache[0] = std::move(e);
-            }
+            if (hit > 0) // swap-to-front: giữ entry nóng ở đầu với O(1) lần copy
+                std::swap(c.pipeCache[0], c.pipeCache[hit]); // (khỏi shift cả mảng key ~1KB)
             c.appleStats.pipelineLookupSkipped++;
         } else {
             c.appleStats.pipelineLookups++;
@@ -2798,6 +2952,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 for (size_t k = Context::kPipeCacheN - 1; k > 0; --k)
                     c.pipeCache[k] = std::move(c.pipeCache[k - 1]);
                 c.pipeCache[0].key = std::move(want);
+                c.pipeCache[0].hash = c.pipeCache[0].key.hash();
                 c.pipeCache[0].pipe = pipe;
                 c.pipeCache[0].valid = true;
             }
@@ -2823,7 +2978,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             target = c.pendingTarget; // dùng target đang mở (tránh wrap mới mỗi draw)
             c.appleStats.encoderReused++;
         } else {
-            if (c.pendingEncoder) c.FlushPendingEncoder();
+            if (c.pendingEncoder) c.EndPendingEncoderOnly(); // đổi pass/target: encoder mới nối cùng batch CB
             // P1: CB render mới phải commit SAU compute CB đang dồn (draw này +
             // draw sau đọc kết quả compute qua hazard tracking của queue).
             c.FlushPendingCompute(false);
@@ -3236,7 +3391,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             enc->setVertexBuffer(expandedBufs[bi].get(), 0, (uint32_t)bi);
         } else {
             enc->setVertexBuffer(bit->second.gpu.get(), bindMap[bi].off, (uint32_t)bi);
-            StampBufferPoolGen(c, bit->second);
+            StampBufferPoolGen(c, bindMap[bi].id, bit->second);
         }
         c.NoteBufferUsed(bindMap[bi].id);
     }
@@ -3246,6 +3401,19 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     size_t vsUoff = 0, fsUoff = 0;
     {
         Context::DiagPhase _dp(c.appleStats, &Context::AppleStats::nsUniform, dgPhase);
+        // Gen-cache: không setter nào chạy từ lần staging trước (cùng frame,
+        // cache bị invalidate ở NextFrame) → tái dùng buffer+offset cũ, bỏ
+        // hẳn zero-fill + dựng staging + memcmp. (uniformReused vẫn đếm.)
+        {
+            auto& uc0 = c.uniformCache;
+            if (uc0.valid && uc0.prog == prog && uc0.stagedGen == pr.uniformGen &&
+                uc0.vsBuf && uc0.fsBuf) {
+                enc->setVertexBuffer(uc0.vsBuf.get(), uc0.vsOff, 16);
+                enc->setFragmentBuffer(uc0.fsBuf.get(), uc0.fsOff, 16);
+                ++c.appleStats.uniformReused;
+                goto uniformBound;
+            }
+        }
         // Metal argument buffer size phải phủ hết aligned size của MSL struct
         // (vec3 cuối struct chiếm 16B dù GL uniform chỉ 12B).
         size_t vsSize = std::max<size_t>(16, (pr.vsUBSize + 15u) & ~size_t(15));
@@ -3374,6 +3542,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             }
             uc.prog = prog;
             uc.valid = (vsUbuf && fsUbuf);
+            uc.stagedGen = pr.uniformGen; // draw sau khớp gen → nhánh genHit ở trên
             // Ring buffers sống theo Context; fallback newBuffer giữ qua pendingKeep
             // (RingUpload đã push pendingKeep cho fallback).
         }
@@ -3381,6 +3550,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         enc->setVertexBuffer(vsUbuf.get(), vsUoff, 16);
         enc->setFragmentBuffer(fsUbuf.get(), fsUoff, 16);
     }
+uniformBound:;
     // UBO read-only (vanilla 1.17+/Sodium): bind PER-STAGE theo thứ tự khai báo
     // của stage đó (khớp [[buffer(17+bi)]] trong MSL: bi = index trong stage).
     // Block → (tên → bindingPoint từ glUniformBlockBinding) → GL buffer
@@ -3528,6 +3698,49 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 if (!bp || off >= bLen) return r;
                 srcPtr = bp + off;
             }
+            // Diag: dump 4 float đầu của nguồn UBO theo tên block (budget riêng
+            // từng tên). Frame nước đen ↔ frame xanh: dòng nào src0 thành 0 là
+            // thủ phạm (Fog/Globals bị upload sai), mọi dòng giống hệt nhau thì
+            // lỗi nằm sau upload (plain-uniform genHit / thứ tự encoder).
+            if (c.DiagOn()) {
+                static int budgetFog = 2500, budgetGlobals = 2500, budgetDyn = 600, budgetProj = 600;
+                int* budget = nullptr;
+                if (nm == "Fog") budget = &budgetFog;
+                else if (nm == "Globals") budget = &budgetGlobals;
+                else if (nm == "DynamicTransforms") budget = &budgetDyn;
+                else if (nm == "Projection") budget = &budgetProj;
+                if (budget && *budget > 0) {
+                    --*budget;
+                    float f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+                    if (len >= 16) {
+                        memcpy(&f0, srcPtr, 4); memcpy(&f1, srcPtr + 4, 4);
+                        memcpy(&f2, srcPtr + 8, 4); memcpy(&f3, srcPtr + 12, 4);
+                    }
+                    fprintf(stderr,
+                            "[TGLMT] ubodump# frame=%llu prog@%u %s buf=%u off=%zu len=%zu pad=%zu src0=(%.4g,%.4g,%.4g,%.4g)\n",
+                            (unsigned long long)c.frameSeq, prog, nm.c_str(),
+                            bit->second.buffer, off, len, padded, f0, f1, f2, f3);
+                    fflush(stderr);
+                }
+            }
+            // R6: cache ring-upload trong frame, CHỈ buffer không mapped (mapped
+            // giữ nguyên đường đọc gpu->contents ở trên — client ghi thẳng, gen
+            // không đổi). Hit bắt buộc memcmp nguồn khớp bản sao đã lưu (mọi cỡ
+            // <=4096; >4096 không lưu small nên luôn miss → upload lại) — không
+            // còn nhánh "tin contentGen" cho block lớn/bind whole-buffer.
+            // VS+FS trùng block cùng draw là hit chính ở đây.
+            if (!t->second.mapped) {
+                if (auto* h = UboRingMemoLookup(c, bit->second.buffer, off, len,
+                                                 padded, t->second.contentGen)) {
+                    if (h->small.size() == len &&
+                        memcmp(h->small.data(), srcPtr, len) == 0) {
+                        r.buf = h->raw; r.off = h->ringOff; r.keep = h->keep;
+                        return r;
+                    }
+                    // Nguồn lệch dù gen khớp -> rơi xuống upload như cũ (Store
+                    // ở dưới ghi đè entry cùng khoá).
+                }
+            }
             const void* upPtr = srcPtr;
             thread_local std::vector<uint8_t> padBuf; // scratch tái dùng (như vsb/fsb): tránh alloc mỗi UBO lẻ-pad
             size_t upLen = len;
@@ -3541,13 +3754,20 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             std::shared_ptr<metal::IBuffer> keep;
             size_t roff = RingUpload(c, upPtr, upLen, raw, keep);
             if (!raw) return r;
+            const bool ringSourced = !keep; // ring-hit: RingUpload reset keepOut
             if (!keep) {
                 for (size_t i = 0; i < Context::kRingFrames; ++i)
                     if (c.ringBuf[i] && c.ringBuf[i].get() == raw) { keep = c.ringBuf[i]; break; }
             }
+            // R6: chỉ memo đường ring + buffer không mapped (xem lookup ở trên).
+            // upLen == padded luôn đúng (padded==len -> upLen=len; ngược lại
+            // upLen=padded) nên khoá padded là độ dài đã upload thật.
+            if (ringSourced && keep && !t->second.mapped)
+                UboRingMemoStore(c, bit->second.buffer, off, len, padded,
+                                 t->second.contentGen, raw, roff, keep, srcPtr, len);
             // Giữ sống qua encode: ring slot sống theo Context, fallback đã
             // được RingUpload push vào pendingKeep (giữ tới khi commit).
-            (void)keep;
+            r.keep = keep;
             r.buf = raw; r.off = roff;
             return r;
         };
@@ -3598,7 +3818,8 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                     if (bt != c.buffers.end() && bt->second.gpu) {
                         b = bt->second.gpu.get();
                         off = (size_t)it->second.offset;
-                        StampBufferPoolGen(c, bt->second); // SSBO bind từ pool slot
+                        StampBufferPoolGen(c, it->second.buffer, bt->second); // SSBO bind từ pool slot
+                        c.NoteBufferUsed(it->second.buffer);
                         c.NoteComputeWriter(it->second.buffer); // shader có thể ghi
                     }
                 }
@@ -3788,7 +4009,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 kindOk(name, tit->second.target)) {
                 txp = &tit->second;
                 gpu = txp->gpu.get();
-                tit->second.lastReadGen = c.waitGen; // đang sample texture này
+                c.StampTextureRead(tit->second, texId); // đang sample texture này (CB-gen)
                 hazardCheck(texId);
                 c.NoteTextureUsed(texId);
             } else if (tit != c.textures.end()) {
@@ -3846,7 +4067,10 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             // Fingerprint đọc shadow pixels (glTexSubImage ghi vào đây ngay) →
             // bắt cả bind-sai (unit trỏ texture khác) lẫn upload ghi đè nội
             // dung; lệch → shadowmis# + dump texring 96 call bind gần nhất.
-            if (pr.shadowLike && c.DiagOn() && tit != c.textures.end()) {
+            // R5: probe-only — diag thường (TGLMT_DIAG=1) không quét fingerprint
+            // mỗi draw nữa; chỉ TGLMT_DIAG_PROBE=1 / TGLMT_FORCE_DIAG mới chạy.
+            if (pr.shadowLike && c.DiagOn() && DiagProbeEnabled(c) &&
+                tit != c.textures.end()) {
                 struct Arm { GLuint id = 0; uint64_t fp = 0; };
                 static std::map<GLuint, Arm> armed; // prog → (texId, fp) đã xác nhận
                 static int nSig = 0, nMis = 0;
@@ -3907,7 +4131,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 kindOk(name, tit->second.target)) {
                 txp = &tit->second;
                 gpu = txp->gpu.get();
-                tit->second.lastReadGen = c.waitGen; // đang sample texture này
+                c.StampTextureRead(tit->second, texId); // đang sample texture này (CB-gen)
                 hazardCheck(texId);
                 c.NoteTextureUsed(texId);
                 // Soi texture GUI: chỉ khi TGLMT_DIAG=1, và KHÔNG readback GPU
@@ -4020,7 +4244,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             auto tit = c.textures.find(bit->second.texture);
             if (tit != c.textures.end() && tit->second.gpu) {
                 gpu = tit->second.gpu.get();
-                tit->second.lastReadGen = c.waitGen; // image load/store chạm texture này
+                c.StampTextureRead(tit->second, bit->second.texture); // image load/store chạm texture này
                 c.NoteTextureUsed(bit->second.texture);
             }
         }
@@ -4034,7 +4258,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             auto tit = c.textures.find(bit->second.texture);
             if (tit != c.textures.end() && tit->second.gpu) {
                 gpu = tit->second.gpu.get();
-                tit->second.lastReadGen = c.waitGen; // image load/store chạm texture này
+                c.StampTextureRead(tit->second, bit->second.texture); // image load/store chạm texture này
                 c.NoteTextureUsed(bit->second.texture);
             }
         }
@@ -4051,7 +4275,8 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             auto bit = c.buffers.find(it->second.buffer);
             if (bit != c.buffers.end() && bit->second.gpu) {
                 b = bit->second.gpu.get();
-                StampBufferPoolGen(c, bit->second); // atomic bind từ pool slot
+                StampBufferPoolGen(c, it->second.buffer, bit->second); // atomic bind từ pool slot
+                c.NoteBufferUsed(it->second.buffer);
             }
         }
         if (!b) {
@@ -4073,7 +4298,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             if (!texId) continue;
             auto tit = c.textures.find(texId);
             if (tit == c.textures.end() || !tit->second.gpu) continue;
-            tit->second.lastReadGen = c.waitGen; // đang sample texture này
+            c.StampTextureRead(tit->second, texId); // đang sample texture này (CB-gen)
             c.NoteTextureUsed(texId);
             std::shared_ptr<metal::ITexture> swzKeep; // EXT_texture_swizzle
             auto* s = SwzOrBase(tit->second, swzKeep);
@@ -4112,19 +4337,39 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             if (bit != c.buffers.end() && bit->second.gpu && srcBytes &&
                 indexByteOff + (size_t)count * elem <= bit->second.gpu->length()) {
                 ibOwned = bit->second.gpu; // fast path: dùng thẳng EBO GPU
-                StampBufferPoolGen(c, bit->second); // index bind cũng đọc từ pool slot
+                StampBufferPoolGen(c, eboId, bit->second); // index bind cũng đọc từ pool slot
                 ibRaw = ibOwned.get();
                 ioff = indexByteOff;
             } else if (srcBytes) {
-                size_t roff = RingUpload(c, srcBytes, (size_t)count * elem, ibRaw, ibKeep);
-                if (ibKeep) { /*fallback đã push pendingKeep*/ }
-                else if (ibRaw) {
-                    for (size_t i = 0; i < Context::kRingFrames; ++i)
-                        if (c.ringBuf[i] && c.ringBuf[i].get() == ibRaw) { ibOwned = c.ringBuf[i]; break; }
-                } else {
-                    ibOwned = ibKeep;
+                // R3: cùng memo ring-upload như nhánh baseVertex!=0, CHỈ khi có
+                // EBO (contentGen hợp lệ để invalidate). Client-pointer
+                // (eboId==0) KHÔNG memo: không có gen — cùng lý do IdxRewrite
+                // bỏ qua client pointer (app có thể sửa mảng client giữa 2 draw
+                // cùng frame mà không dấu hiệu nào để phát hiện).
+                const uint64_t gen0 = (eboId && bit != c.buffers.end())
+                                          ? bit->second.contentGen : 0;
+                bool memoHit = false;
+                if (eboId && bit != c.buffers.end()) {
+                    if (auto* h = IdxRingMemoLookup(c, eboId, indexByteOff, count, 0,
+                                                    elem, gen0)) {
+                        ibRaw = h->raw; ibOwned = h->keep; ioff = h->ringOff;
+                        memoHit = true;
+                    }
                 }
-                ioff = roff;
+                if (!memoHit) {
+                    size_t roff = RingUpload(c, srcBytes, (size_t)count * elem, ibRaw, ibKeep);
+                    if (ibKeep) { /*fallback đã push pendingKeep*/ }
+                    else if (ibRaw) {
+                        for (size_t i = 0; i < Context::kRingFrames; ++i)
+                            if (c.ringBuf[i] && c.ringBuf[i].get() == ibRaw) { ibOwned = c.ringBuf[i]; break; }
+                    } else {
+                        ibOwned = ibKeep;
+                    }
+                    ioff = roff;
+                    if (eboId && ibRaw && !ibKeep && ibOwned)
+                        IdxRingMemoStore(c, eboId, indexByteOff, count, 0, elem, gen0,
+                                         ibRaw, roff, ibOwned);
+                }
                 if (!ibGet()) { c.appleStats.miscFail++; return false; }
             } else {
                 // Không EBO/không client index hợp lệ (app thiếu index buffer).
@@ -4165,9 +4410,23 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             }
             size_t typeMax = (elem == 2) ? 0xFFFFu : 0xFFFFFFFFu;
             size_t finalElem = elem;
-            {
-                // Pre-scan rẻ: quyết định widen/tràn trước khi lookup cache.
-                int64_t maxNv = 0;
+            int64_t maxNv = 0;
+            // Cache-hit (không widen) TRƯỚC prescan: gen khóa nội dung nên
+            // kiểm chứng âm/widen lúc store vẫn đúng; chỉ capVerts (phụ
+            // thuộc VAO hiện tại) phải đối chiếu lại bằng maxNv đã lưu.
+            // Trước đây prescan quét toàn bộ index MỖI draw kể cả khi hit.
+            IdxRewriteEnt* hit = eboId ? IdxRewriteLookup(eboId, indexByteOff, count,
+                                                          baseVertex, elem, gen)
+                                       : nullptr;
+            if (hit) {
+                if (capVerts != SIZE_MAX && (uint64_t)hit->maxNv >= (uint64_t)capVerts) {
+                    c.errors.Record(0x0502); // vượt VBO thật → Metal fault nếu encode
+                    c.appleStats.miscFail++;
+                    return false;
+                }
+                rw = hit->bytes.data();
+            } else {
+                // Pre-scan: quyết định widen/tràn (chỉ khi miss/sẽ widen).
                 for (GLsizei k = 0; k < count; ++k) {
                     int64_t v = (elem == 2) ? (int64_t)(srcBytes[2 * k] | (srcBytes[2 * k + 1] << 8))
                                             : (int64_t)(srcBytes[4 * k] | (srcBytes[4 * k + 1] << 8) |
@@ -4186,11 +4445,13 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                     return false;
                 }
                 if ((uint64_t)maxNv > (uint64_t)typeMax) finalElem = 4; // widen U32
+                hit = eboId ? IdxRewriteLookup(eboId, indexByteOff, count,
+                                               baseVertex, finalElem, gen)
+                            : nullptr;
             }
-            IdxRewriteEnt* hit = eboId ? IdxRewriteLookup(eboId, indexByteOff, count,
-                                                          baseVertex, finalElem, gen)
-                                       : nullptr;
-            if (hit) {
+            if (hit && rw) {
+                // Nhánh hit-trước-prescan đã gán rw ở trên.
+            } else if (hit) {
                 rw = hit->bytes.data();
             } else {
                 scratch.resize((size_t)count * finalElem);
@@ -4210,20 +4471,37 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                     }
                 }
                 if (eboId) IdxRewriteStore(eboId, indexByteOff, count, baseVertex,
-                                           finalElem, gen, scratch);
+                                           finalElem, gen, scratch, maxNv);
                 rw = scratch.data();
             }
             if (finalElem == 4 && elem == 2) ity = metal::IndexType::UInt32; // widen
-            metal::IBuffer* raw = nullptr;
-            size_t roff = RingUpload(c, rw, (size_t)count * finalElem, raw, ibKeep);
-            if (raw && !ibKeep) {
-                for (size_t i = 0; i < Context::kRingFrames; ++i)
-                    if (c.ringBuf[i] && c.ringBuf[i].get() == raw) { ibOwned = c.ringBuf[i]; break; }
-            } else if (ibKeep) {
-                ibOwned.reset();
+            // R3: memo ring-upload trong frame, chỉ đường EBO (gen hợp lệ;
+            // client-pointer không memo — xem nhánh baseVertex==0). Điểm này
+            // nằm SAU mọi validation capVerts/âm/widen ở trên nên hit không bỏ
+            // qua kiểm tra nào; miss đi RingUpload như cũ rồi mới store.
+            bool memoHit = false;
+            if (eboId) {
+                if (auto* h = IdxRingMemoLookup(c, eboId, indexByteOff, count,
+                                                baseVertex, finalElem, gen)) {
+                    ibRaw = h->raw; ibOwned = h->keep; ioff = h->ringOff;
+                    memoHit = true;
+                }
             }
-            ibRaw = raw;
-            ioff = roff;
+            if (!memoHit) {
+                metal::IBuffer* raw = nullptr;
+                size_t roff = RingUpload(c, rw, (size_t)count * finalElem, raw, ibKeep);
+                if (raw && !ibKeep) {
+                    for (size_t i = 0; i < Context::kRingFrames; ++i)
+                        if (c.ringBuf[i] && c.ringBuf[i].get() == raw) { ibOwned = c.ringBuf[i]; break; }
+                } else if (ibKeep) {
+                    ibOwned.reset();
+                }
+                ibRaw = raw;
+                ioff = roff;
+                if (eboId && raw && !ibKeep && ibOwned)
+                    IdxRingMemoStore(c, eboId, indexByteOff, count, baseVertex,
+                                     finalElem, gen, raw, roff, ibOwned);
+            }
             if (!ibGet() && !ibKeep) { c.appleStats.miscFail++; return false; }
         }
         if (!ibGet() && !ibKeep) { c.appleStats.miscFail++; return false; }
@@ -4303,14 +4581,18 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     // (ReadPixels/Blit/present/EndFrame/target đổi/glClear). Trước đây mỗi draw =
     // 1 commandBuffer + commit (1 GL → 3 Metal). Giờ N draw cùng pass = 1 encoder.
     // Ngữ cảnh cho FIRST-fault handler bất đồng bộ (A11 ban sau fault hàng loạt).
-    if (c.DiagOn()) {
+    // R5: gate sau probe (không phải DiagOn) — diag thường tắt để khỏi
+    // snprintf+mutex mỗi draw. Đánh đổi: fault ctx trống khi probe tắt.
+    if (DiagProbeEnabled(c)) {
         char b[160];
         snprintf(b, sizeof(b), "prog@%u vao@%u mode=0x%x count=%d idx=%d fbo=%u",
                  prog, vao, mode, count, (int)indexed, c.state.BoundDrawFBO());
         c.device->noteDrawContext(b);
     }
     c.appleStats.drawsEncoded++;
-    c.appleStats.progEncoded[prog]++;
+    // R5: std::map insert/lookup mỗi draw chỉ phục vụ progDraw# (glfw_shim, chỉ
+    // đọc khi DiagOn) -> giữ sau DiagOn (diag rẻ), không sau probe.
+    if (c.DiagOn()) c.appleStats.progEncoded[prog]++;
     // fboDraw#: ĐẾM draw THẬT mỗi FBO (không qua quota dedup 8/prog) — trả lời
     // "bake atlas có chạy hàng trăm draw không hay chỉ 8 draw". Kèm size encoder
     // đang mở: lệch vs FBO = vẽ vào sai target (nguyên nhân atlas rỗng).
@@ -4340,7 +4622,9 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         // Atlasprobe: lần đầu terrain draw (program có ChunkSection) — đọc GPU
         // atlas unit0 (1 lần, ~2MB). Shadow rỗng (shnz=0) KHÔNG chứng minh GPU
         // rỗng; nếu GPU nz=0 → atlas đen = nguyên nhân world đen trực tiếp.
-        {
+        // R5: probe-only (mặc định tắt dù TGLMT_DIAG=1) — toàn bộ readback ở đây
+        // và các khối probe phía dưới chỉ chạy khi DiagProbeEnabled.
+        if (DiagProbeEnabled(c)) {
             static bool atlasProbed = false;
             if (!atlasProbed) {
                 for (auto& ub : pr.uniformBlocks) {
@@ -4417,7 +4701,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         // "block sai texture + sai ánh sáng" (terrain) và GUI sprite (nếu có):
         // sampler map (name→unit→tex + wrap/filter + shadowAvg), readback
         // lightmap 16x16, hexdump UBO đã bind, VAO attrib + data thô vertex.
-        {
+        if (DiagProbeEnabled(c)) {
             static std::set<GLuint> deepProbed;
             if (deepProbed.insert(prog).second) {
                 auto hexdump = [&](const uint8_t* p, size_t n) {
@@ -4618,7 +4902,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         // Blurread: input chuỗi blur (InSampler) = nội dung TRƯỚC blur. Flush
         // encoder + commit để scene draws đã render xong rồi mới getBytes.
         // Throttle 5s (chuỗi blur 6 pass cùng frame, không cần probe mỗi pass).
-        {
+        if (DiagProbeEnabled(c)) {
             auto iu = pr.samplerUnits.find("InSampler");
             if (iu != pr.samplerUnits.end()) {
                 static uint64_t lastMs = 0;
@@ -4671,7 +4955,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         // TỪNG texture (mỗi tex ≥4s, tổng cap 6 — bản scis7 cap-3 global bị
         // tex cũ ăn hết nên atlas mới không bao giờ được đọc). Kèm band profile
         // 16 hàng ngang: content nằm top/bottom → lộ bake bị lật hoặc trống.
-        {
+        if (DiagProbeEnabled(c)) {
             static int nIcon = 0;
             static std::map<GLuint, uint64_t> lastIco;
             GLuint icoTex = 0;
@@ -4754,7 +5038,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         // sau reload có thể chưa có terrain → tránh kết luận "đen" oan).
         // Mục đích: xác định chính xác pass đầu tiên trong chuỗi deferred/
         // composite ghi ra đen, thay vì đoán từ ảnh chụp.
-        {
+        if (DiagProbeEnabled(c)) {
             static std::map<GLuint, int> chainCount;
             int dc = ++chainCount[prog];
             static std::set<std::pair<GLuint, GLuint>> chainSeen;
@@ -5372,7 +5656,7 @@ bool AppleDrawGeometryExpanded(Context& c, GLuint program, const GsProgramInfo& 
             if (tit != c.textures.end() && tit->second.gpu) {
                 txp = &tit->second;
                 gpu = tit->second.gpu.get();
-                tit->second.lastReadGen = c.waitGen; // đang sample texture này
+                c.StampTextureRead(tit->second, texId); // đang sample texture này (CB-gen)
                 c.NoteTextureUsed(texId);
             }
         }

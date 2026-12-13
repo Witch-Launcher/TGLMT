@@ -64,6 +64,7 @@ struct BufferObject {
     const metal::IBuffer* expandedSrc = nullptr;
     uint64_t expandedGen = 0;
     uint32_t expandedStride = 0;
+    size_t expandedBase = 0; // binding offset lúc giãn (nội dung baked từ src+base)
 };
 
 // ---- Truy xuất buffer (P1: bỏ nhân bản CPU) ----
@@ -167,9 +168,11 @@ struct TextureObject {
     std::shared_ptr<metal::IRenderTarget> msaaTarget;
     // glTexStorage*Multisample immutable: TexImage/Storage lặp → INVALID_OPERATION.
     bool immutableFormat = false;
-    // Như BufferObject::lastReadGen — encoder đã commit nhưng GPU chưa execute
-    // (lastReadGen == Context::waitGen) → ghi replaceRegion sẽ đổi nội dung
-    // mà draw cũ đang sample (in-flight write).
+    // CB generation của CB gần nhất ĐỌC texture này (đóng dấu dự đoán lúc
+    // bind, đóng lại đúng gen thật ở FlushPendingEncoder). Ghi replaceRegion
+    // phải chờ khi lastReadGen > cbCompleted (GPU chưa execute xong CB đọc).
+    // (Semantics cũ dùng waitGen chỉ tăng ở CommitAndWait — bị các drain
+    // không liên quan đánh lừa thành "đã xong" → xé texture đang bay.)
     uint64_t lastReadGen = 0;
     // glTexBuffer: cache (buffer, contentGen) đã upload. Trước đây MC gọi
     // glTexBuffer MỖI FRAME → alloc tmp 2.8MB + newTextureWithBytes lại mỗi frame
@@ -259,6 +262,9 @@ struct ProgramObject {
         } spec;
     };
     std::unordered_map<GLint, UniformSlot> uniforms; // loc -> slot
+    // Tăng MỖI lần bytes uniform đổi (SetU/UniformSlotOk-thành-công/legacy
+    // install/relink clear): draw bỏ qua dựng staging khi gen không đổi.
+    uint64_t uniformGen = 1;
     // (Spec của uniform đã gộp vào UniformSlot trong `uniforms` — tra uniform
     // theo location chỉ cần MỘT phép tra hash, thay vì hai.)
     bool separable = false;
@@ -1084,6 +1090,9 @@ public:
         size_t vsOff = 0, fsOff = 0;
         GLuint prog = 0;
         bool valid = false;
+        // Gen uniform của program lúc staging (xem ProgramObject::uniformGen):
+        // khớp gen hiện tại → bỏ hẳn dựng staging + memcmp ở draw sau.
+        uint64_t stagedGen = 0;
     };
     UniformCache uniformCache;
     // IR pipeline-key cache (Deferred State Translation đầy đủ):
@@ -1162,6 +1171,42 @@ public:
             }
             return true;
         }
+        // FNV-1a trên ĐÚNG các field operator== so sánh (key bằng nhau ⇒
+        // hash bằng nhau): cache lọc entry bằng hash trước khi == toàn bộ.
+        uint64_t hash() const {
+            uint64_t h = 0xCBF29CE484222325ull;
+            auto mix = [&h](uint64_t v) {
+                h ^= v + 0x9E3779B97F4A7C15ull + (h << 6) + (h >> 2);
+            };
+            mix(vsLib); mix(fsLib); mix(programGen);
+            mix((uint64_t)(uint32_t)fmt); mix(stride);
+            mix(depth ? 1 : 0); mix(samples); mix(stencil ? 1 : 0);
+            mix(colorCount); mix(alphaToCoverage ? 1 : 0);
+            if (stencil && stencilDesc.enabled) {
+                auto face = [&mix](const metal::StencilFaceDesc& f) {
+                    mix(f.func); mix((uint64_t)(uint32_t)f.ref);
+                    mix(f.readMask); mix(f.writeMask);
+                    mix(f.sfail); mix(f.dpfail); mix(f.dppass);
+                };
+                face(stencilDesc.front); face(stencilDesc.back);
+            }
+            for (uint32_t i = 0; i < colorCount && i < 8; ++i) {
+                mix((uint64_t)(uint32_t)colorFmts[i]);
+                const auto& b = blends[i];
+                mix(b.enabled ? 1 : 0); mix(b.writeMask);
+                if (b.enabled) {
+                    mix(b.srcRGB); mix(b.dstRGB); mix(b.srcAlpha); mix(b.dstAlpha);
+                    mix(b.rgbOp); mix(b.alphaOp);
+                }
+            }
+            mix(nAttribs);
+            for (uint32_t i = 0; i < nAttribs; ++i) {
+                const auto& a = attribs[i];
+                mix(a.loc); mix(a.size); mix(a.type); mix(a.normalized ? 1 : 0);
+                mix(a.offset); mix(a.bufferIndex); mix(a.stride); mix(a.divisor);
+            }
+            return h ? h : 1;
+        }
     };
     PipelineKey pendingPipeKey;
     bool pendingPipeValid = false;
@@ -1174,6 +1219,7 @@ public:
     static constexpr size_t kPipeCacheN = 32;
     struct PipeCacheEnt {
         PipelineKey key;
+        uint64_t hash = 0; // key.hash() lúc insert — lọc nhanh trước ==
         std::shared_ptr<metal::IRenderPipeline> pipe;
         bool valid = false;
     };
@@ -1215,7 +1261,21 @@ public:
     // Encoder Metal giữ con trỏ MTLBuffer; nếu shared_ptr chết trước commit,
     // ARC release có thể thu hồi trước khi GPU chạy → phải giữ ở đây.
     std::vector<std::shared_ptr<metal::IBuffer>> pendingKeep;
-    void FlushPendingEncoder(); // end+commitNoWait, xóa shadow (giữ pipeline cache)
+    void FlushPendingEncoder(); // end encoder + flush batch CB (observer đóng dấu stamps)
+    // Same-CB batching: chỉ endEncoding encoder đang mở (FlushPendingCompute
+    // trước như cũ) + reset shadow/keep của encoder đó, NHƯNG giữ nguyên
+    // pendingPoolStamps/pendingTextureStamps/pendingUsed* — chúng được đóng
+    // dấu bằng gen THẬT tại thời điểm batch CB commit (xem
+    // RestampPendingAtBatchCommit qua device observer), không phải bây giờ
+    // (batch chưa commit nên gen dự đoán cbCommitted+1 có thể lệch).
+    void EndPendingEncoderOnly();
+    // Device observer khi batch CB commit: đóng dấu lại slot pool/texture
+    // bằng gen hiện tại của cbCommitted (đã gồm batch CB) rồi xoá cả 4 list
+    // stamps/used của render. pendingComputeUsedBuffers KHÔNG xoá ở đây —
+    // nó thuộc vòng đời FlushPendingCompute (compute CB riêng, không qua
+    // batch). Chỉ gọi từ observer + fallback trong FlushPendingEncoder khi
+    // observer không bắn (Null backend / batch rỗng).
+    void RestampPendingAtBatchCommit();
     void InvalidatePendingOnTargetChange(); // helper khi FBO đổi (flush nếu target khác)
     // ---- Deferred full (Phase 1-3): diag gate + conditional flush + ring ----
     // DiagOn: chỉ bật diagnostic nặng (fprintf/readback/scan). Đọc opt.diag —
@@ -1245,9 +1305,22 @@ public:
     // buffer của 1 pass) nên unordered_map chỉ thêm malloc/free mỗi draw.
     struct UsedRec { uint32_t id = 0; };
     std::vector<UsedRec> pendingUsedBuffers;
+    std::vector<UsedRec> pendingComputeUsedBuffers;
     std::vector<UsedRec> pendingUsedTextures;
     void NoteBufferUsed(GLuint buf);
+    void StampPoolBuffer(GLuint bufId, BufferObject& bo);
     void NoteTextureUsed(GLuint tex);
+    // Đóng dấu "texture này sắp được CB chứa draw hiện tại đọc": ghi gen dự
+    // đoán (cbCommitted+1) ngay, và ghi vào pendingTextureStamps để
+    // FlushPendingEncoder đóng lại bằng gen CB THẬT sau commit (gen dự đoán
+    // lệch khi có CB khác commit xen giữa bind và commit của encoder).
+    void StampTextureRead(TextureObject& tx, GLuint texId);
+    std::vector<GLuint> pendingTextureStamps;
+    // Slot pool (buffer id + con trỏ slot) mà encoder đang mở đã bind vào:
+    // FlushPendingEncoder đóng lại usedGen bằng gen CB thật (xem
+    // StampBufferPoolGen ở gl_apple_draw.cpp — gen dự đoán lúc bind lệch
+    // khi có commit xen giữa bind và encoder commit → slot bị tái dùng sớm).
+    std::vector<std::pair<GLuint, std::shared_ptr<metal::IBuffer>>> pendingPoolStamps;
     static bool UsedHas(const std::vector<UsedRec>& v, GLuint id) {
         for (const auto& r : v) if (r.id == id) return true;
         return false;
@@ -1324,22 +1397,26 @@ public:
                cbCommitted->load(std::memory_order_relaxed) >
                    cbCompleted->load(std::memory_order_relaxed);
     }
-    // Số frame trong flight tối đa trước khi buộc chờ (bảo vệ target/buffer pool).
-    // p6: MỖI frame commit ~3 CB (batch + blit NoWait + present) nên ngân sách 2
-    // làm gap luôn ≥2 → ThrottleGpu chờ mỗi frame (p5: thr=9592/9600, stall
-    // 23.1ms/frame = 45% dt). Đặt 4 = chừa chỗ cho 3 CB + 1 frame GPU đang chạy.
-    static constexpr uint32_t kMaxFramesInFlight = 4;
+    // Ngân sách CB đang bay (cbCommitted - cbCompleted) trước khi buộc chờ.
+    // p6 đặt 4 khi mỗi frame commit ~3 CB. Đo trên máy thật (log 2026-12-13):
+    // 17,7 CB/frame (10,4 encoder + 4,3 clear-batch + present + blit/compute)
+    // nên ngân sách 4 < 0,25 frame → ThrottleGpu chờ ~8,9ms/frame dù GPU chỉ
+    // dùng 50-78%. Đặt 32 ≈ dưới 2 frame CB: đủ sâu để GPU không đói, vẫn
+    // chặn lặp vô hạn khi GPU tụt hậu bất thường (guard 8 vòng ở ThrottleGpu).
+    static constexpr uint32_t kMaxFramesInFlight = 32;
     // Cấu hình runtime: launcher setenv TRƯỚC khi Context sinh ra (tab Đồ hoạ →
     // mục TGLMT). Compile-time chỉ là mặc định → không phải build lại dylib để
-    // đổi. Mọi key đọc 1 lần trong LoadOptions(), tôn trọng khoảng [1..8].
-    //   TGLMT_FRAMES_IN_FLIGHT 1..8  (mặc định kMaxFramesInFlight)
-    //   TGLMT_BUF_POOL         1..8  (mặc định 3 — slot buffer xoay khi GPU bận)
+    // đổi. Mọi key đọc 1 lần trong LoadOptions().
+    //   TGLMT_FRAMES_IN_FLIGHT 1..256 (mặc định kMaxFramesInFlight, đơn vị CB;
+    //                                giá trị 1..15 bị kẹp lên 16 khi áp dụng)
+    //   TGLMT_BUF_POOL         1..8  (mặc định 8 — slot buffer xoay khi GPU bận)
     //   TGLMT_POOL_MB          0..1024 (mặc định 192 — trần TỔNG slot pool).
     //   TGLMT_DIAG             1     (xem DiagOn)
     struct Options {
         uint32_t framesInFlight = kMaxFramesInFlight;
-        // p6: slot pool nên ≥ framesInFlight (4) để xoay không rơi vào nhánh chờ.
-        size_t bufPoolSlots = 4;
+        // Slot pool/buffer: đủ cho số frame GPU đang bay đọc buffer dùng lại
+        // mỗi frame (entity/dynamic VBO). Trần RAM do poolBudgetMB chặn.
+        size_t bufPoolSlots = 8;
         // Trần pool (MB). Slot pool từng đo tới 320MB sau spike load chunk →
         // góp phần chạm jetsam (limit 2148MB). Vượt trần → KHÔNG alloc slot mới,
         // rớt vào nhánh chờ (CommitAndWait) thay vì giữ thêm RAM. 0 = không giới hạn.

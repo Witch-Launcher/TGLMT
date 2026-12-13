@@ -156,7 +156,10 @@ bool GLFWShim::SwapBuffers(TGLMT_Window* w, void* metalLayer) {
             // PHẢI bind READ=0 trước: game để READ trỏ FBO scratch sau blit
             // (oracle cũ đọc nhầm buffer rỗng). Xong trả lại READ cũ.
             unsigned center[4] = {0, 0, 0, 0};
-            {
+            // Oracle ReadPixels = drain toàn GPU mỗi lần chạy (mỗi 60 frame
+            // tới frame 1800): chỉ làm khi diag bật hoặc 12 frame đầu (sanity
+            // khởi động). Trước đây nó chạy vô điều kiện trong block log này.
+            if (st.renderer->context().DiagOn() || first12) {
                 unsigned char one[4] = {0, 0, 0, 0};
                 if (tw > 0 && th > 0) {
                     GLuint savedRead = st.renderer->context().state.BoundReadFBO();
@@ -216,7 +219,7 @@ bool GLFWShim::SwapBuffers(TGLMT_Window* w, void* metalLayer) {
                     "bufRot=%llu bufCpyMB=%llu bufWait=%llu uboMap=%llu texWasRT=%llu texWait=%llu "
                     "ringAlloc=%llu ringWrap=%llu tempAlloc=%llu thr=%llu "
                     "cbC=%llu cbD=%llu clrFail=%llu pres=%llu clr=%llu clrCB=%llu "
-                    "pipeMs=%llu uniMs=%llu uboMs=%llu sampMs=%llu idxMs=%llu thrMs=%llu strExp=%llu\n",
+                    "pipeMs=%llu uniMs=%llu uboMs=%llu sampMs=%llu idxMs=%llu thrMs=%llu strExp=%llu hzSplit=%llu\n",
                     (unsigned long long)nSwap, (unsigned long long)a.encodersCreated,
                     (unsigned long long)a.encoderReused, (unsigned long long)a.pipelineReused,
                     (unsigned long long)a.pipelineLookups,
@@ -242,7 +245,8 @@ bool GLFWShim::SwapBuffers(TGLMT_Window* w, void* metalLayer) {
                     (unsigned long long)(a.nsSamp / 1000000ull),
                     (unsigned long long)(a.nsIdx / 1000000ull),
                     (unsigned long long)(a.nsThrottle / 1000000ull),
-                    (unsigned long long)a.strideExpanded);
+                    (unsigned long long)a.strideExpanded,
+                    (unsigned long long)a.hazardSplits);
             // P0 memory accounting: shadow CPU (cắt được ở P1) vs GPU resource.
             // Quét toàn bộ textures/buffers — chỉ chạy 1 lần / 600 frame.
             cx.RefreshMemStats();

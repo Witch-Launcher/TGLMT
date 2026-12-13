@@ -174,25 +174,65 @@ int main() {
         }
     }
 
-    for (auto& dc : cases) {
-        glUniform3f(locDir, dc.x, dc.y, dc.z);
-        glClearColor(0, 0, 0, 1);
-        glClear(0x00004000);
-        glDrawArrays(0x0004 /*TRIANGLES*/, 0, 6);
-        unsigned char px[4] = {0,0,0,0};
-        glReadPixels(8, 8, 1, 1, 0x1908, 0x1401, px);
-        Resolved got = Decode(px[0], px[1], px[2]);
-        int ef, ec, er;
-        GlExpected(dc.x, dc.y, dc.z, &ef, &ec, &er);
-        bool isAxis = (dc.tag[0] != 'd');
-        bool faceOk = got.face == ef;
-        bool cellOk = faceOk && (isAxis || (got.col == ec && got.row == er));
-        printf("dir(%+.1f,%+.1f,%+.1f) %-4s expect f%d c%d r%d | got f%d c%d r%d pixel(%u,%u,%u) %s\n",
-               dc.x, dc.y, dc.z, dc.tag, ef, ec, er, got.face, got.col, got.row,
-               px[0], px[1], px[2], cellOk ? "OK" : "MISMATCH");
-        TGLMT_CHECK(faceOk, "cube: chọn đúng mặt theo hướng trục");
-        if (!isAxis) TGLMT_CHECK(got.col == ec && got.row == er, "cube: đúng (cột,hàng) trong mặt theo Table 8.19");
+    auto runPass = [&](GLuint cubeTex, const char* tag, bool exact) {
+        glBindTexture(0x8513, cubeTex);
+        for (auto& dc : cases) {
+            glUniform3f(locDir, dc.x, dc.y, dc.z);
+            glClearColor(0, 0, 0, 1);
+            glClear(0x00004000);
+            glDrawArrays(0x0004 /*TRIANGLES*/, 0, 6);
+            unsigned char px[4] = {0,0,0,0};
+            glReadPixels(8, 8, 1, 1, 0x1908, 0x1401, px);
+            Resolved got = Decode(px[0], px[1], px[2]);
+            int ef, ec, er;
+            GlExpected(dc.x, dc.y, dc.z, &ef, &ec, &er);
+            bool isAxis = (dc.tag[0] != 'd');
+            bool faceOk = got.face == ef;
+            bool cellOk = faceOk && (isAxis || (got.col == ec && got.row == er));
+            printf("[%s] dir(%+.1f,%+.1f,%+.1f) %-4s expect f%d c%d r%d | got f%d c%d r%d pixel(%u,%u,%u) %s\n",
+                   tag, dc.x, dc.y, dc.z, dc.tag, ef, ec, er, got.face, got.col, got.row,
+                   px[0], px[1], px[2], cellOk ? "OK" : "MISMATCH");
+            TGLMT_CHECK(faceOk, "cube: chọn đúng mặt theo hướng trục");
+            if (!isAxis) TGLMT_CHECK(got.col == ec && got.row == er, "cube: đúng (cột,hàng) trong mặt theo Table 8.19");
+            if (exact) {
+                // NEAREST + uv của hướng chéo nằm gọn trong 1 texel → byte phải khớp
+                // tuyệt đối (không dung sai nearest-decode như pass 1).
+                TGLMT_CHECK(px[2] == (unsigned char)(ef * 43), "cube-exact: kênh mặt khớp tuyệt đối");
+                if (!isAxis)
+                    TGLMT_CHECK(px[0] == (unsigned char)(ec * 85) && px[1] == (unsigned char)(er * 85),
+                                "cube-exact: texel (cột,hàng) khớp tuyệt đối");
+            }
+        }
+    };
+    runPass(cube, "teximage", false);
+
+    // Pass 2: chuỗi đúng như Minecraft 1.21 — TexImage NULL x6 mặt rồi
+    // TexSubImage2D từng mặt (đường này chưa test nào phủ trước đây).
+    GLuint cube2 = 0;
+    glGenTextures(1, &cube2);
+    glBindTexture(0x8513, cube2);
+    glTexParameteri(0x8513, 0x2801, 0x2600);
+    glTexParameteri(0x8513, 0x2800, 0x2600);
+    glTexParameteri(0x8513, 0x2802, 0x2901);
+    glTexParameteri(0x8513, 0x2803, 0x2901);
+    glTexParameteri(0x8513, 0x2804, 0x2901);
+    for (int f = 0; f < 6; ++f)
+        glTexImage2D(0x8515 + (GLenum)f, 0, 0x8058, 4, 4, 0, 0x1908, 0x1401, nullptr);
+    TGLMT_CHECK(glGetError() == 0, "cube2: TexImage NULL x6 không lỗi");
+    for (int f = 0; f < 6; ++f) {
+        std::vector<unsigned char> data(4 * 4 * 4);
+        for (int row = 0; row < 4; ++row)
+            for (int col = 0; col < 4; ++col) {
+                unsigned char* p = &data[(row * 4 + col) * 4];
+                p[0] = (unsigned char)(col * 85);
+                p[1] = (unsigned char)(row * 85);
+                p[2] = (unsigned char)(f * 43);
+                p[3] = 255;
+            }
+        glTexSubImage2D(0x8515 + (GLenum)f, 0, 0, 0, 4, 4, 0x1908, 0x1401, data.data());
     }
+    TGLMT_CHECK(glGetError() == 0, "cube2: TexSubImage2D x6 mặt không lỗi");
+    runPass(cube2, "null+texsub", true);
 
     Context::MakeCurrent(nullptr);
     return TGLMT_RESULT;

@@ -1463,9 +1463,11 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         msl.set_common_options(co);
     }
     // Đổi tên identifier trùng keyword Metal/C++ ở tầng SPIR-V (chỉ local
-    // Function-storage + tham số/hàm phụ; KHÔNG đụng global/interface vì
-    // reflection phải giữ tên GLSL gốc). SPIRV-Cross giữ nguyên tên local
-    // từ OpName và danh sách cấm của nó thiếu các C++ keyword → biến GLSL
+    // Function-storage + hàm phụ; tên tham số chỉ thu vào allNames để
+    // freshName tránh trùng, không đổi tên tham số — xem sweep 2 ở dưới;
+    // KHÔNG đụng global/interface vì reflection phải giữ tên GLSL gốc).
+    // SPIRV-Cross giữ nguyên tên local từ OpName và danh sách cấm của nó
+    // thiếu các C++ keyword → biến GLSL
     // tên `new`/`delete`/... phát thẳng vào MSL làm Metal compile fail
     // (ca BSL deferred: "bool new = ..."). Đổi trước mọi compile trong
     // vòng passAttempt (compiler dựng lại ở pass 2).
@@ -1482,21 +1484,55 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
             "float2", "float3", "float4", "int2", "int3", "int4",
             "uint2", "uint3", "uint4", "half2", "half3", "half4",
             "bool2", "bool3", "bool4",
+            // metal::bias/level/gradient* là intrinsic struct của Metal mà
+            // SPIRV-Cross phát trần (vd `bias(expr)` ở lời gọi sample).
+            // SPIRV-Cross tự bảo vệ BIẾN tên bias/level/gradient* nhưng
+            // KHÔNG bảo vệ hàm cùng tên → hàm GLSL `float bias()` phát
+            // thành `float bias(` và Metal báo "reference to 'bias' is
+            // ambiguous" (log thiết bị BSL TERRAIN_SOLID). Thêm vào đây
+            // để đổi tên cả biến Function lẫn hàm.
+            "bias", "level", "gradient2d", "gradient3d", "gradientcube",
+            "min_lod_clamp", "lod_clamp", "max_anisotropy",
+            // Tier-2: tên address-space/builtin của Metal.
+            "thread", "threadgroup", "device", "constant", "compute", "select",
         };
         auto isKeyword = [&](const std::string& n) { return kMetalKeywords.count(n) != 0; };
         std::set<std::string> allNames;
-        std::vector<uint32_t> renameIds;
+        // Sweep 1: thu mọi tên + tên plain uniform (scalar/vector/matrix/
+        // array-of-scalar ở storage Uniform/UniformConstant, không phải
+        // block/opaque). Predicate khớp vòng synth uniform inactive ở dưới
+        // (basetype là Struct/Image/Sampler/... bị loại): chỉ plain uniform
+        // mới bị gom vào TGLMTUniforms và rewrite text thành
+        // tglmt_u.<name> ở thân entry, nên chỉ chúng mới cần chống shadow.
+        std::set<std::string> plainUniformNames;
         msl.get_ir().for_each_typed_id<SPIRVariable>(
             [&](uint32_t id, const SPIRVariable& var) {
                 std::string nm = msl.get_name(id);
                 if (!nm.empty()) allNames.insert(nm);
-                if (var.storage == spv::StorageClassFunction && isKeyword(nm))
-                    renameIds.push_back(id);
+                if ((var.storage == spv::StorageClassUniform ||
+                     var.storage == spv::StorageClassUniformConstant) &&
+                    !nm.empty() && nm.compare(0, 3, "gl_") != 0) {
+                    const SPIRType& t = msl.get_type_from_variable(id);
+                    if (t.basetype != SPIRType::Struct &&
+                        t.basetype != SPIRType::Image &&
+                        t.basetype != SPIRType::Sampler &&
+                        t.basetype != SPIRType::SampledImage &&
+                        t.basetype != SPIRType::AccelerationStructure &&
+                        t.basetype != SPIRType::AtomicCounter)
+                        plainUniformNames.insert(nm);
+                }
             });
         std::vector<uint32_t> renameFuncs;
         msl.get_ir().for_each_typed_id<SPIRFunction>(
             [&](uint32_t fid, const SPIRFunction& fn) {
-                std::string nm = msl.get_name(fid);
+                // get_name(hàm) trả tên đã mangle kiểu "bias(f1;" (kèm chữ ký
+                // overload) — tên trần là phần trước '('; so khớp keyword và
+                // freshName đều phải dùng tên trần, nếu không rename không
+                // bao giờ trúng (và freshName("bias") thấy "bias" chưa có
+                // trong allNames nên trả nguyên "bias").
+                std::string nmFull = msl.get_name(fid);
+                std::string nm = nmFull.substr(0, nmFull.find('('));
+                if (!nmFull.empty()) allNames.insert(nmFull);
                 if (!nm.empty()) allNames.insert(nm);
                 if (isKeyword(nm)) renameFuncs.push_back(fid);
                 for (auto& a : fn.arguments) {
@@ -1504,16 +1540,53 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
                     if (!an.empty()) allNames.insert(an);
                 }
             });
+        // Sweep 2 (shadow): đổi tên biến Function-storage trùng plain
+        // uniform hoặc trùng tên tham số fusion `tglmt_u`. Adapter rewrite
+        // text ở thân entry bằng ReplaceIdent mù theo tên: local
+        // `int blockEntityId = ...` shadow uniform cùng tên bị viết lại
+        // thành `int tglmt_u.blockEntityId = ...` (log BSL TERRAIN_SOLID).
+        // Đổi tên local ở tầng IR trước compile thì thân entry chỉ còn
+        // `blockEntityId0` (ReplaceIdent bỏ qua vì `0` là ký tự định danh)
+        // và use thật của uniform trước điểm shadow vẫn là tên trần để
+        // rewrite thành `tglmt_u.blockEntityId`. KHÔNG đổi tên tham số hàm
+        // (đã thu vào allNames ở trên): tham số shadow uniform trong hàm
+        // phụ chỉ sống trong thân hàm đó, thân entry mới cần rewrite, đổi
+        // tên tham số có rủi ro alias với cách SPIRV-Cross phát lời gọi.
+        // KHÔNG đụng biến interface/global vì reflection giữ tên GLSL gốc.
+        std::vector<uint32_t> renameIds;
+        msl.get_ir().for_each_typed_id<SPIRVariable>(
+            [&](uint32_t id, const SPIRVariable& var) {
+                if (var.storage != spv::StorageClassFunction) return;
+                std::string nm = msl.get_name(id);
+                if (isKeyword(nm) || nm == "tglmt_u" || plainUniformNames.count(nm))
+                    renameIds.push_back(id);
+            });
         auto freshName = [&](const std::string& base) {
             std::string cand = base;
             while (allNames.count(cand)) cand += "0";
             allNames.insert(cand);
             return cand;
         };
-        for (uint32_t id : renameIds)
-            msl.set_name(id, freshName(msl.get_name(id)));
-        for (uint32_t fid : renameFuncs)
-            msl.set_name(fid, freshName(msl.get_name(fid)));
+        // Cache base->freshName theo từng loại (biến/hàm tách riêng để biến
+        // và hàm cùng tên không share một tên): mọi overload của một hàm
+        // (`bias()` + `bias(float)`) và mọi local cùng tên ở scope khác
+        // nhau phải share MỘT tên mới, nếu không overload thứ hai thành
+        // `bias00` và lời gọi/khai báo lệch nhóm overload.
+        std::map<std::string, std::string> varNameCache;
+        std::map<std::string, std::string> funcNameCache;
+        for (uint32_t id : renameIds) {
+            std::string base = msl.get_name(id);
+            auto it = varNameCache.find(base);
+            if (it == varNameCache.end()) it = varNameCache.emplace(base, freshName(base)).first;
+            msl.set_name(id, it->second);
+        }
+        for (uint32_t fid : renameFuncs) {
+            std::string nmFull = msl.get_name(fid);
+            std::string base = nmFull.substr(0, nmFull.find('('));
+            auto it = funcNameCache.find(base);
+            if (it == funcNameCache.end()) it = funcNameCache.emplace(base, freshName(base)).first;
+            msl.set_name(fid, it->second);
+        }
     }
     // glSpecializeShader: áp specialization constants qua SPIRV-Cross
     // (get_constant theo SpecId/constant_id — spirv_cross.hpp) trước compile.
@@ -2027,7 +2100,12 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
             if (error) *error = "SPIR-V adapter: uniform " + p.name + " kiểu struct/array-struct";
             return false;
         }
-        if (varType->basetype == SPIRType::Boolean && varType->vecsize == 1) m.isBool = true;
+        // isBool chỉ cho bool SCALAR không mảng: mảng bool đi đường riêng
+        // ở khối overwrite bên dưới (và không nhận rewrite `(tglmt_u.x != 0)`
+        // ở thân entry, thứ sẽ biến `x[i]` thành `(tglmt_u.x != 0)[i]`).
+        if (varType->basetype == SPIRType::Boolean && varType->vecsize == 1 &&
+            varType->array.empty())
+            m.isBool = true;
         // D-013b: struct bool không còn từ chối — SPIRV-Cross phát thành bool
         // (MSL bool 1B; GL API chỉ upload bool GL_TRUE=1 qua glUniform*i).
         // Backend upload int 1/0 (4B); layout theo kích thước đã phát, an toàn
@@ -2049,6 +2127,14 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         if (m.isBool) {
             m.typeText = "int";
             m.size = 4;
+            m.align = 4;
+        } else if (varType->basetype == SPIRType::Boolean && varType->vecsize == 1 &&
+                   m.arraySize > 0) {
+            // Mảng bool: overwrite scalar ở trên làm mất chiều mảng
+            // (`uniform bool x[N]` thành `int x`). Mirror đường inactive
+            // bên dưới: phần tử int (upload 4B qua glUniform*i) bọc
+            // spvUnsafeArray<int, N>; size giữ sa.size (LayoutOf: 4*N).
+            m.typeText = "spvUnsafeArray<int, " + std::to_string(m.arraySize) + ">";
             m.align = 4;
         }
         members.push_back(std::move(m));

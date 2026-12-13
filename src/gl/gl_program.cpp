@@ -1068,6 +1068,7 @@ void glLinkProgram(GLuint p) {
     // upload nhầm giá trị cho loc trùng số nhưng khác nghĩa. `uniformLoc`
     // (name → loc) VẪN giữ: app cache loc trước link là hành vi được hỗ trợ.
     pr.uniforms.clear();
+    ++pr.uniformGen; // relink xoá bytes — hủy staging cache (gen cũ không còn khớp)
     pr.attribLoc.clear(); pr.appleVS.reset(); pr.appleFS.reset();
     pr.activeAttribs.clear();
     pr.appleCS.reset(); pr.appleCSPipeline.reset(); pr.computeMSL.clear();

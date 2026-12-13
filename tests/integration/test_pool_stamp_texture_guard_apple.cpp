@@ -15,6 +15,11 @@
 //     → replaceRegion đổi nội dung texture mà CB đã commit còn đang
 //     sample → chớp. Test: sample texture (đặt lastReadGen), commit
 //     encoder, TexSubImage level 1 — texWaitStall phải tăng.
+//     (2026-12-13: guard chuyển sang so CB-gen thật lastReadGen>cbCompleted
+//     + chờ có mục tiêu; test ép cbCompleted=0 để mô phỏng đang bay.)
+//  A2. Gen dự đoán lúc bind lệch khi có commit xen giữa bind và encoder
+//     commit → slot bị tái dùng sớm. Test: bind, commit compute CB xen,
+//     flush encoder — usedGen phải bằng gen thật của encoder CB.
 // Thiếu MTL device → SKIP (77).
 #include "tglmt/gl46.h"
 #include "tglmt/Context.h"
@@ -163,6 +168,33 @@ int main() {
     ctx.cbCompleted->store(ctx.cbCommitted->load(std::memory_order_relaxed)); // khôi phục
     ctx.FlushPendingEncoder();
 
+    // ---- A2: commit xen giữa bind và encoder-commit phải được đóng lại
+    // bằng gen THẬT ở FlushPendingEncoder (gen dự đoán lúc bind lệch 1) ----
+    {
+        glDrawElements(0x0004, 6, 0x1403, (const void*)0); // bind: stamp dự đoán
+        auto ce = ctx.device->makeComputeEncoder();        // commit xen (CB khác)
+        TGLMT_CHECK(ce != nullptr, "tạo được compute encoder xen");
+        if (ce) ce->endAndCommit();
+        ctx.FlushPendingEncoder(); // encoder commit SAU compute CB
+        auto bit = ctx.buffers.find(ebo);
+        uint64_t slotGen = 0;
+        bool found = false;
+        if (bit != ctx.buffers.end()) {
+            for (auto& sl : bit->second.pool) {
+                if (sl.buf && sl.buf == bit->second.gpu) {
+                    slotGen = sl.usedGen;
+                    found = true;
+                }
+            }
+        }
+        const uint64_t actual = ctx.cbCommitted->load(std::memory_order_relaxed);
+        char msg[192];
+        snprintf(msg, sizeof(msg),
+                 "slot EBO đóng lại bằng gen CB thật sau commit xen (slot=%llu thật=%llu found=%d)",
+                 (unsigned long long)slotGen, (unsigned long long)actual, (int)found);
+        TGLMT_CHECK(found && slotGen == actual, msg);
+    }
+
     // ---- B: TexSubImage level>0 lên texture đang bay phải qua guard ----
     // Texture 64x64 RGBA8 + level 1 (GPU mip chain).
     GLuint tex = 0;
@@ -176,8 +208,11 @@ int main() {
     glTexParameteri(0x0DE1, 0x2800, 0x2601);
 
     glUseProgram(progSamp);
-    glDrawElements(0x0004, 6, 0x1403, (const void*)0); // sample: lastReadGen = waitGen
-    ctx.FlushPendingEncoder();                        // CB đã commit, GPU chưa được chờ
+    glDrawElements(0x0004, 6, 0x1403, (const void*)0); // sample: đóng dấu CB-gen đọc
+    ctx.FlushPendingEncoder();                        // CB đã commit (restamp gen thật)
+    // Ép trạng thái "CB đọc chưa execute xong" xác định (GPU Mac nhanh có
+    // thể đã chạy xong CB thật): guard so lastReadGen > cbCompleted.
+    ctx.cbCompleted->store(0);
 
     const uint64_t stallBefore = ctx.appleStats.texWaitStall;
     std::vector<uint8_t> patch(32 * 32 * 4, 55);

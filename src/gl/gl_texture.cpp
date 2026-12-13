@@ -133,15 +133,28 @@ static void UploadTexRect(Context& c, TextureObject& tx, GLuint texId, uint32_t 
 }
 
 namespace tglmt {
-// In-flight guard: texture này vừa được sample bởi encoder ĐÃ commit mà GPU
-// chưa execute (lastReadGen == waitGen) → replaceRegion lúc này đổi nội dung
-// draw cũ đang đọc → vỡ texture/đốm/chớp. Đợi GPU trước (hiếm).
+// In-flight guard theo CB generation THẬT: texture được sample bởi CB gen
+// lastReadGen (đóng dấu lúc bind + đóng lại ở FlushPendingEncoder). Chỉ khi
+// gen đó CHƯA complete (lastReadGen > cbCompleted) mới là đang bay — semantics
+// waitGen cũ sai vì CommitAndWait không liên quan vẫn tăng waitGen làm guard
+// mù (atlas động bị xé giữa lúc sample → cutout/translucent chớp, solid
+// không có discard/blend nên trông "ổn"). Chờ bằng waitOldestInflight từng CB
+// tới khi gen cần thiết xong; hết handle mới rơi về drain toàn bộ.
 void Context::WaitTextureInflightRead(TextureObject& tx) {
-    if (device && tx.lastReadGen == waitGen) {
-        FlushPendingEncoder();
-        CommitAndWait();
-        ++appleStats.texWaitStall;
+    if (!device || device->isNull()) return;
+    auto doneGen = [&]() -> uint64_t {
+        return cbCompleted ? cbCompleted->load(std::memory_order_relaxed) : 0;
+    };
+    if (tx.lastReadGen <= doneGen()) return;
+    FlushPendingEncoder();
+    int guard = 0;
+    while (tx.lastReadGen > doneGen() && guard++ < 256) {
+        if (!device->waitOldestInflight()) {
+            CommitAndWait();
+            break;
+        }
     }
+    ++appleStats.texWaitStall;
 }
 
 // Flush 1 texture: gộp regions cùng format thành bbox duy nhất. Nguồn: shadow
@@ -951,6 +964,10 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, G
     // Trước khi cấp GPU texture lớn (Voxy world re-create): nếu RAM trống thấp,
     // trả shadow/pool TGLMT giữ thêm thay vì để Jetsam giết app.
     c.MaybeTrimForAllocation(n);
+    // Định nghĩa lại storage level 0: texture đời cũ (tx.lastReadGen) có thể
+    // đang được CB đã commit sample. Chờ guard trước khi thay storage + ghi
+    // thẳng các updateTexture* ở dưới (không qua FlushTextureStaging).
+    c.WaitTextureInflightRead(tx);
     tx.gpu = c.device->newTexture(w, h, ToMetalFormat(internalformat));
     c.pendingTexRegions.erase(tp->id); // realloc GPU mới đã có full data → staging cũ vô nghĩa
     // Upload base level lên GPU (bug cũ: tạo texture rỗng → sampling đen).
@@ -1507,6 +1524,7 @@ static void TexSubImage3DCore(Context& c, TextureObject& t, GLint level,
                 }
         }
         if (gpuHas) {
+            c.WaitTextureInflightRead(t); // ghi tức thì 3D level>0: cùng guard như staged
             for (GLsizei z = 0; z < d; ++z)
                 c.device->updateTexture3DLevel(
                     t.gpu.get(), (uint32_t)level, (uint32_t)(zoff + z),
@@ -1533,6 +1551,7 @@ static void TexSubImage3DCore(Context& c, TextureObject& t, GLint level,
                   (type == 0x1406 && (format == 0x1903 || format == 0x1908));
     if (t.gpu && gpuFmt) {
         // Upload thẳng per-slice (immediate — 3D là init-time, không hot path).
+        c.WaitTextureInflightRead(t); // ghi tức thì 3D level 0: cùng guard như staged
         for (GLsizei z = 0; z < d; ++z)
             c.device->updateTexture3D(t.gpu.get(), (uint32_t)(zoff + z),
                     (uint32_t)xoff, (uint32_t)yoff, (uint32_t)w, (uint32_t)h,
@@ -3042,6 +3061,9 @@ static void ClearTexLevel(Context& c, TextureObject& t, GLint level, GLint xoff,
             memcpy(tight.data() + (size_t)r * w * srcBpp,
                    dstPix->data() + ((size_t)(yoff + r) * lw + (size_t)xoff) * srcBpp,
                    (size_t)w * srcBpp);
+        // SyncRegionToGPU ghi thẳng GPU (updateTexture*) → cùng in-flight
+        // guard như các đường tức thì khác, trước khi đụng texture.
+        c.WaitTextureInflightRead(t);
         SyncRegionToGPU(c, t, xoff, yoff, w, h, tight.data(), (size_t)w * srcBpp, format, type);
     } else {
         ++c.appleStats.mipStaged;

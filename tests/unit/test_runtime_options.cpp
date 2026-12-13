@@ -15,7 +15,7 @@ static void Check(bool cond, const char* msg) {
 }
 
 static const uint32_t kDefFIF = tglmt::Context::kMaxFramesInFlight;
-static const size_t kDefPool = 4;
+static const size_t kDefPool = 8; // mặc định mới (2026-12-13): xoay pool sâu hơn cho ngân sách CB lớn
 static const size_t kDefBgtMB = 192;
 
 int main() {
@@ -35,13 +35,14 @@ int main() {
 #endif
     }
     // --- 2. set hợp lệ → áp dụng, DiagOn phản ánh opt ---
+    // framesInFlight 1..15 bị kẹp lên 16 khi áp dụng (ngân sách CB tối thiểu).
     setenv("TGLMT_FRAMES_IN_FLIGHT", "5", 1);
     setenv("TGLMT_BUF_POOL", "6", 1);
     setenv("TGLMT_POOL_MB", "256", 1);
     setenv("TGLMT_DIAG", "1", 1);
     {
         tglmt::Context ctx("null");
-        Check(ctx.opt.framesInFlight == 5, "env framesInFlight=5");
+        Check(ctx.opt.framesInFlight == 16, "env framesInFlight=5 -> clamp 16");
         Check(ctx.opt.bufPoolSlots == 6, "env bufPoolSlots=6");
         Check(ctx.opt.poolBudgetMB == 256, "env poolBudgetMB=256");
 #if !defined(TGLMT_FORCE_DIAG)
@@ -49,7 +50,16 @@ int main() {
         Check(ctx.DiagOn() == true, "DiagOn on khi env=1");
 #endif
     }
-    // --- 3. ngoài [1..8] → bỏ, giữ mặc định (chặn throttle treo / pool vô hạn) ---
+    // Ngân sách CB nay theo đơn vị CB (mặc định 32): giá trị lớn hợp lệ được áp.
+    setenv("TGLMT_FRAMES_IN_FLIGHT", "64", 1);
+    Check(tglmt::Context::LoadOptions().framesInFlight == 64, "env framesInFlight=64 (CB budget)");
+    setenv("TGLMT_FRAMES_IN_FLIGHT", "15", 1);
+    Check(tglmt::Context::LoadOptions().framesInFlight == 16, "env framesInFlight=15 -> clamp 16");
+    setenv("TGLMT_FRAMES_IN_FLIGHT", "16", 1);
+    Check(tglmt::Context::LoadOptions().framesInFlight == 16, "env framesInFlight=16 ap nguyen");
+    setenv("TGLMT_FRAMES_IN_FLIGHT", "300", 1);
+    Check(tglmt::Context::LoadOptions().framesInFlight == kDefFIF, "framesInFlight=300>256 bị bỏ");
+    // --- 3. ngoài khoảng hợp lệ → bỏ, giữ mặc định (chặn throttle treo / pool vô hạn) ---
     setenv("TGLMT_FRAMES_IN_FLIGHT", "0", 1);
     setenv("TGLMT_BUF_POOL", "99", 1);
     setenv("TGLMT_DIAG", "0", 1);

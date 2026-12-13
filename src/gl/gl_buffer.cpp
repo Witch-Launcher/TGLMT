@@ -141,6 +141,15 @@ void Context::FlushBufferStaging(GLuint buf) {
     if (bit == buffers.end()) { pendingBufRanges.erase(it); return; }
     BufferObject& bo = bit->second;
     auto& vec = it->second;
+    // Compute đang dồn (pendingCompute chưa commit) đã bind buffer này lúc
+    // dispatch-encode: commit nó TRƯỚC khi ghi/xoay (đóng dấu lại gen thật
+    // + xóa pendingComputeUsedBuffers trong FlushPendingCompute), không để
+    // dữ liệu mới đè lên thứ các dispatch chưa commit sắp đọc (Voxy smear).
+    // Snapshot trước flush: sau commit, GpuBusy() thường đã true (CB compute
+    // vừa commit chưa execute xong) nhưng không đảm bảo theo thời gian thực
+    // — giữ cờ này làm điều kiện xoay xác định ở dưới.
+    const bool computeUsed = UsedHas(pendingComputeUsedBuffers, buf);
+    if (computeUsed && pendingCompute) FlushPendingCompute(false);
     std::sort(vec.begin(), vec.end(),
               [](const BufRange& a, const BufRange& b) { return a.off < b.off; });
     // Gộp chồng lấn/kề (gap <= 256B: copy thêm vài trăm byte rẻ hơn 1 didModify).
@@ -170,7 +179,19 @@ void Context::FlushBufferStaging(GLuint buf) {
         // đợi dùng nó (usedGen <= cbCompleted).
         // Buffer đang mapped (MC persistent-map UBO): con trỏ game trỏ thẳng
         // vào gpu cũ → KHÔNG được đổi identity.
-        const bool inFlight = device && !bo.mapped && GpuBusy();
+        // GpuBusy() chỉ thấy CB ĐÃ commit; draw đã encode trong encoder ĐANG
+        // MỞ nhưng chưa commit vẫn đang đọc bo.gpu → ghi tại chỗ lúc đó phá
+        // chúng (entity méo/vệt). Buffer đã bind trong batch chưa commit
+        // (UsedHas — pendingUsedBuffers chỉ xoá ở RestampPendingAtBatchCommit)
+        // cũng phải xoay slot như đang bay, KỂ CẢ khi encoder hiện tại đã
+        // endEncoding (sau EndPendingEncoderOnly/glClear: encoder đã end nằm
+        // trong batch CB chưa commit, vẫn đọc bo.gpu khi batch chạy).
+        // Compute pending cũng vậy (computeUsed snapshot ở đầu hàm —
+        // pendingCompute đã được commit ở trên nhưng slot cũ vẫn là thứ CB
+        // compute đó đọc cho tới khi execute xong, không được ghi đè tại chỗ).
+        const bool inFlight = device && !bo.mapped &&
+                              (GpuBusy() || computeUsed ||
+                               UsedHas(pendingUsedBuffers, buf));
         std::shared_ptr<metal::IBuffer> target = bo.gpu;
         bool rotated = false;
         const size_t need = BufferLen(bo) ? BufferLen(bo) : (size_t)1;

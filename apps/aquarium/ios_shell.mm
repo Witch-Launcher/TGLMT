@@ -86,6 +86,9 @@ static void LogF(const char* fmt, ...) {
         LogF("[init] device: %s", self->device ? [[self->device name] UTF8String] : "(nil)");
         self->mLayer.device = self->device;
         self->mLayer.pixelFormat = MTLPixelFormatRGBA8Unorm;
+        // Giá trị xuất ra là sRGB; không gắn colorspace thì panel P3 diễn
+        // giải thừa bão hoà (ám xanh — cùng fix bridge presentTarget).
+        self->mLayer.colorspace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
         self->mLayer.framebufferOnly = NO; // presentTarget blit vào drawable (TBDR cần NO)
         // iOS có thể ép drawable về format khác (vd BGRA sRGB) — đọc lại format THẬT
         // rồi tạo target khớp, tránh present bị từ chối mỗi frame (màn hình đen).

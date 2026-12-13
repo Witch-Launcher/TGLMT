@@ -57,6 +57,10 @@ public:
         cbCommitted_ = committed;
         cbCompleted_ = completed;
     }
+    // Null không có command buffer thật để batch/commit → observer không bao
+    // giờ bắn (giữ nguyên pattern flushClearBatch mặc định của base). Context
+    // tự đóng dấu + xoá list ở full flush nên đường này không cần lưu trữ.
+    void setBatchCommitObserver(std::function<void()>) override {}
     std::shared_ptr<IBuffer> newBuffer(size_t n,StorageMode) override {
         return std::make_shared<NullBuffer>(n);
     }
