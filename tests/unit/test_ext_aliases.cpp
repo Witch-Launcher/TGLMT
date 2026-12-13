@@ -20,6 +20,10 @@ static int gFails = 0;
 static void Check(bool cond, const char* msg) {
     if (!cond) { printf("test_ext_aliases FAIL: %s\n", msg); ++gFails; }
 }
+// Queue lỗi là FIFO: drain trước cụm kiểm tra, rồi assert không lỗi sau cụm.
+// (Trước đây các alias dưới đây chỉ "gọi không crash" — alias no-op vẫn PASS.)
+static void DrainErrors() { while (glGetError() != GL_NO_ERROR) {} }
+static void CheckNoError(const char* msg) { Check(glGetError() == GL_NO_ERROR, msg); }
 
 // extern "C" alias prototypes (đã sinh trong gl_ext_aliases_gen.cpp).
 extern "C" {
@@ -111,45 +115,56 @@ int main() {
         Check(found, want);
     }
 
-    // --- 2. Alias functions gọi được + không crash (Null backend).
-    // Lưu ý: glGet(GL_ARRAY_BUFFER_BINDING) chưa wire trong core glGet → không
-    // assert shadow ở đây (đó là lỗ core riêng, không phải lỗi alias). Test verify
-    // alias resolve + call không crash = đúng nghĩa "extension function works".
+    // --- 2. Alias functions: resolve + gọi KHÔNG sinh lỗi GL (Null backend).
+    // Mỗi cụm: drain lỗi cũ (FIFO) → gọi alias → assert glGetError()==0.
+    // (Trước đây chỉ "không crash" — alias no-op cũng PASS.)
+    DrainErrors();
     GLuint buf = 0;
     glGenBuffers(1, &buf);
     glBindBufferARB(0x8892 /*ARRAY_BUFFER*/, buf);
     glBindBufferARB(0x8892, 0);
+    CheckNoError("glBindBufferARB không lỗi");
 
     // glGenBuffersARB ≡ glGenBuffers
     GLuint buf2 = 0;
     glGenBuffersARB(1, &buf2);
     Check(buf2 != 0, "glGenBuffersARB tạo buffer");
+    CheckNoError("glGenBuffersARB không lỗi");
 
     // glVertexAttribDivisorARB ≡ glVertexAttribDivisor
     GLuint vao = 0;
     glGenVertexArrays(1, &vao);
     glBindVertexArray(vao);
+    DrainErrors();
     glVertexAttribDivisorARB(0, 3);
-    // không crash là pass (state được record trong Context attrib array)
+    CheckNoError("glVertexAttribDivisorARB không lỗi");
 
     // glBeginQueryARB/glEndQueryARB ≡ glBeginQuery/glEndQuery
     GLuint q = 0;
     glGenQueries(1, &q);
+    DrainErrors();
     glBeginQueryARB(0x8E28 /*GL_TIMESTAMP*/, q);
     glEndQueryARB(0x8E28);
-    // không crash là pass
+    CheckNoError("glBeginQueryARB/glEndQueryARB không lỗi");
 
     // glSampleCoverageARB ≡ glSampleCoverage
+    DrainErrors();
     glSampleCoverageARB(0.5f, 0);
+    CheckNoError("glSampleCoverageARB không lỗi");
 
-    // glDrawBuffersARB ≡ glDrawBuffers
-    GLenum buf0 = 0x8CE0 /*COLOR_ATTACHMENT0*/;
+    // glDrawBuffersARB ≡ glDrawBuffers (default FBO: chỉ FRONT/BACK/NONE...
+    // hợp lệ; COLOR_ATTACHMENT0 trên FBO 0 là INVALID_OPERATION đúng spec)
+    GLenum buf0 = 0x0405 /*GL_BACK*/;
+    DrainErrors();
     glDrawBuffersARB(1, &buf0);
+    CheckNoError("glDrawBuffersARB không lỗi");
 
-    // --- Batch-2 alias functions: resolve + call không crash.
-    glBlendFuncSeparateEXT(0x0202 /*SRC_ALPHA*/, 0x0303 /*ONE_MINUS_SRC_ALPHA*/,
-                           1, 1);
+    // --- Batch-2 alias functions: resolve + gọi không lỗi.
+    DrainErrors();
+    glBlendFuncSeparateEXT(0x0302 /*GL_SRC_ALPHA (bản cũ ghi 0x0202=GL_EQUAL, sai)*/,
+                           0x0303 /*GL_ONE_MINUS_SRC_ALPHA*/, 1 /*GL_ONE*/, 1);
     glBlendEquationSeparateEXT(0x8006 /*FUNC_ADD*/, 0x8006);
+    CheckNoError("glBlendFuncSeparateEXT/glBlendEquationSeparateEXT không lỗi");
 
     GLuint vao2 = 0;
     glGenVertexArraysAPPLE(1, &vao2);
@@ -157,13 +172,15 @@ int main() {
     glBindVertexArrayAPPLE(vao2);
     glBindVertexArrayAPPLE(0);
 
+    DrainErrors();
     glDrawElementsInstancedEXT(0x0004 /*TRIANGLES*/, 0, 0x1405 /*UNSIGNED_INT*/,
                                nullptr, 2);
+    CheckNoError("glDrawElementsInstancedEXT không lỗi");
 
     GLuint mbuf = 0;
     glGenBuffers(1, &mbuf);
     glBindBuffer(0x8892 /*ARRAY_BUFFER*/, mbuf);
-    glBufferData(0x8892, 1024, nullptr, 0x88E4 /*DYNAMIC_DRAW*/);
+    glBufferData(0x8892, 1024, nullptr, 0x88E4 /*GL_STATIC_DRAW*/);
     void* mapped = glMapBufferRangeEXT(0x8892, 0, 1024,
                                        0x0002 /*GL_MAP_WRITE_BIT*/);
     Check(mapped != nullptr, "glMapBufferRangeEXT map được");
@@ -176,9 +193,14 @@ int main() {
     glRenderbufferStorageMultisampleANGLE(0x8D41, 4, 0x8058 /*RGBA8*/, 8, 8);
     glBlitFramebufferANGLE(0, 0, 0, 0, 0, 0, 0, 0, 0x4000 /*COLOR_BUFFER_BIT*/,
                            0x2600 /*NEAREST*/);
+    DrainErrors();
+    glBindVertexArray(vao); // divisor cần VAO bound (đang bind VAO 0 sau cụm APPLE)
     glVertexAttribDivisorANGLE(0, 2);
+    CheckNoError("glVertexAttribDivisorANGLE không lỗi");
     glDrawArraysInstancedANGLE(0x0004 /*TRIANGLES*/, 0, 0, 2);
+    CheckNoError("glDrawArraysInstancedANGLE không lỗi");
     glDrawElementsInstancedANGLE(0x0004, 0, 0x1405 /*UNSIGNED_INT*/, nullptr, 2);
+    CheckNoError("glDrawElementsInstancedANGLE không lỗi");
 
     glBindVertexArray(0);
     glBindRenderbuffer(0x8D41, 0);

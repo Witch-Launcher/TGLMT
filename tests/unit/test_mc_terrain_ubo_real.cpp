@@ -79,7 +79,7 @@ int main() {
     fs::path root = TGLMT_CORPUS_DIR;
     if (!fs::exists(root)) {
         printf("test_mc_terrain_ubo_real SKIP (thieu corpus)\n");
-        return 0;
+        return 77;
     }
 
     std::string vs = Inline(Read(root / "core" / "terrain.vsh"), root / "include");

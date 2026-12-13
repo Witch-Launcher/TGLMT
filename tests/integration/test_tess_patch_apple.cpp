@@ -27,10 +27,10 @@ int main() {
     auto dev = CreateDevice("apple");
     if (!dev || dev->isNull()) {
         printf("test_tess_patch_apple SKIP: no MTL device / null backend\n");
-        return 0;
+        return 77;
     }
     std::string msl = FindMSL();
-    if (msl.empty()) { printf("test_tess_patch_apple SKIP: tess_triangle.metal not found\n"); return 0; }
+    if (msl.empty()) { printf("test_tess_patch_apple SKIP: tess_triangle.metal not found\n"); return 77; }
     std::string err;
     auto lib = dev->compileLibrary(msl, err);
     if (!lib) { printf("test_tess_patch_apple FAIL: MSL compile: %s\n", err.c_str()); return 1; }

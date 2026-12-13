@@ -17,7 +17,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (!ctx.device || ctx.device->isNull()) {
         printf("test_texture_storage_3d_mip_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
     GLuint arr = 0, fbo = 0;
     glGenTextures(1, &arr);

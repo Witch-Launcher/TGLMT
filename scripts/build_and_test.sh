@@ -5,7 +5,9 @@ GEN=1
 if [ "$1" = "--no-gen" ]; then GEN=0; fi
 if [ $GEN -eq 1 ]; then
   python3 tools/gen_gl_headers.py
-  python3 tools/gen_version_inventory.py
+  # gen_version_inventory chỉ ghi file khi có --out (JSON) / --docs-from + --gl-doc/--glsl-doc (2 docs) — gọi trần là NO-OP.
+  python3 tools/gen_version_inventory.py --out data/version_inventory.json
+  python3 tools/gen_version_inventory.py --docs-from data/version_inventory.json --gl-doc docs/OPENGL_VERSION_MATRIX.md --glsl-doc docs/GLSL_VERSION_MATRIX.md
   python3 tools/gen_version_gate.py
   python3 tools/gen_c_exports.py
   python3 tools/gen_stubs.py

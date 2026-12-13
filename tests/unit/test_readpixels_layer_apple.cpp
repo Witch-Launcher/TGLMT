@@ -32,7 +32,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (!ctx.device || ctx.device->isNull()) {
         printf("test_readpixels_layer_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
 
     GLuint arr = 0, fbo = 0;

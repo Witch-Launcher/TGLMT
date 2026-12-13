@@ -67,26 +67,32 @@ bool Near(float a, float b, float eps = 1e-6f) { return std::fabs(a - b) <= eps;
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// 1. mask = 0 ⇒ GL_INVALID_OPERATION.
+// 1. mask = 0 ⇒ đẩy entry rỗng, không lỗi (spec glPushAttrib).
 // ---------------------------------------------------------------------------
-static void TestZeroMaskIsError() {
+static void TestZeroMaskPushesEmpty() {
     TGLMTContext* ctx = CompatCtx();
     TGLMT_CHECK(ctx != nullptr, "tạo được context Compatibility");
     if (!ctx) return;
     tglmtMakeCurrent(ctx);
     DrainErrors();
 
+    // Spec glPushAttrib: các bit không ứng với group nào bị bỏ qua; mask=0
+    // chỉ đẩy một entry rỗng, không sinh lỗi (lỗi duy nhất là tràn/underflow).
     glPushAttrib(0);
-    TGLMT_CHECK(glGetError() == GL_INVALID_OPERATION,
-                "glPushAttrib(0) ⇒ GL_INVALID_OPERATION");
-    TGLMT_CHECK(tglmt::gl::LegacyAttribStackDepth() == 0,
-                "glPushAttrib(0) KHÔNG push gì vào stack");
+    TGLMT_CHECK(glGetError() == GL_NO_ERROR,
+                "glPushAttrib(0) không sinh lỗi [spec glPushAttrib]");
+    TGLMT_CHECK(tglmt::gl::LegacyAttribStackDepth() == 1,
+                "glPushAttrib(0) đẩy entry rỗng lên stack");
+    glPopAttrib();
+    TGLMT_CHECK(glGetError() == GL_NO_ERROR && tglmt::gl::LegacyAttribStackDepth() == 0,
+                "glPopAttrib lấy entry rỗng ra, không lỗi");
 
     glPushClientAttrib(0);
-    TGLMT_CHECK(glGetError() == GL_INVALID_OPERATION,
-                "glPushClientAttrib(0) ⇒ GL_INVALID_OPERATION");
-    TGLMT_CHECK(tglmt::gl::LegacyClientAttribStackDepth() == 0,
-                "glPushClientAttrib(0) KHÔNG push gì vào client stack");
+    TGLMT_CHECK(glGetError() == GL_NO_ERROR,
+                "glPushClientAttrib(0) không sinh lỗi [spec glPushAttrib]");
+    TGLMT_CHECK(tglmt::gl::LegacyClientAttribStackDepth() == 1,
+                "glPushClientAttrib(0) đẩy entry rỗng lên client stack");
+    glPopClientAttrib();
     tglmtDestroyContext(ctx);
 }
 
@@ -512,7 +518,7 @@ static void TestCoreProfileGate() {
 }
 
 int main() {
-    TestZeroMaskIsError();
+    TestZeroMaskPushesEmpty();
     TestCurrentBit();
     TestEnableBit();
     TestTransformBit();

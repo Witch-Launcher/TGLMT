@@ -7,14 +7,13 @@
 #
 #   make                = make ipa  (build chuẩn: toolchain Apple qua Xcode)
 #   make ipa            IPA unsigned, đã verify — file để cài
-#   make ipa-ios15      IPA minos 15.0 (máy iOS 15.x) — file riêng
 #   make verify         kiểm tra IPA vừa build
 #   make diagnose       khi máy vẫn báo 181: verify + checklist phía device
 #   make test           build + ctest trên macOS
 #   make help           đầy đủ targets
 #
 # Biến (ghi đè được):
-#   DEPLOY_TARGET=15.0        iOS deployment target (đồng bộ binary + plist)
+#   DEPLOY_TARGET=16.0        iOS deployment target tối thiểu 16.0 (AGENTS §4; đồng bộ binary + plist)
 #   BUNDLE_ID=com.x.y         đổi bundle ID (tránh trùng app đã cài)
 #   BUILD_METHOD=xcode|manual xcode = chuẩn (mặc định); manual = link tay bằng clang
 #
@@ -54,7 +53,7 @@ CXX_IOS         := xcrun --sdk iphoneos clang++
 CXXFLAGS_IOS    := -arch arm64 -miphoneos-version-min=$(DEPLOY_TARGET) -std=c++17 -O2 -fobjc-arc
 FRAMEWORKS_IOS  := -framework UIKit -framework Foundation -framework QuartzCore -framework Metal
 
-.PHONY: all ipa ipa-xcode ipa-manual ipa-ios15 app verify check verify-plist \
+.PHONY: all ipa ipa-xcode ipa-manual app verify check verify-plist \
         help check-tools icons lib-ios lib-mac app-mac test xcode-project xcode-app \
         audit truth probe diagnose clean distclean
 
@@ -66,7 +65,6 @@ help:
 	@echo "  Build (dùng hằng ngày):"
 	@echo "    make                 = make ipa (khuyên dùng)"
 	@echo "    make ipa             IPA unsigned chuẩn (toolchain Apple) + verify → file để cài TrollStore"
-	@echo "    make ipa-ios15       IPA minos 15.0 cho máy iOS 15.x (Dopamine) — file riêng"
 	@echo "    make verify          Verify lại IPA đã build (không build)"
 	@echo "    make diagnose        Verify + checklist khi máy vẫn báo lỗi 181"
 	@echo "    make test            Build + chạy unit/integration test trên macOS"
@@ -94,7 +92,7 @@ help:
 	@echo ""
 	@echo "  Ví dụ:"
 	@echo "    make ipa                                   # máy iOS >= 16.0"
-	@echo "    make ipa DEPLOY_TARGET=15.0                # máy iOS 15.x"
+	@echo "    make ipa DEPLOY_TARGET=16.0                # tường minh deployment target tối thiểu (AGENTS §4)"
 	@echo "    make ipa BUNDLE_ID=com.tglmt.aquarium2     # tránh trùng app đã cài"
 
 # ------------------------------------------------------------------ toolchain --
@@ -232,10 +230,6 @@ else ifeq ($(BUILD_METHOD),xcode)
 else
 	@echo "BUILD_METHOD không hợp lệ: '$(BUILD_METHOD)' (chọn xcode | manual)"; exit 1
 endif
-
-# Bản iOS 15.x — file riêng, không đè bản chính.
-ipa-ios15:
-	@$(MAKE) --no-print-directory ipa-xcode DEPLOY_TARGET=15.0
 
 # --------------------------------------------------------------------- verify --
 

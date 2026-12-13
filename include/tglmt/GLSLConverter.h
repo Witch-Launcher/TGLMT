@@ -25,6 +25,7 @@
 // (về `return;` trần được viết lại); không mảng/uniform-block/double/texelFetch.
 #include <cstdint>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tglmt {
@@ -211,6 +212,26 @@ struct GLSLConvertResult {
     bool rawABI = false;
     // SPIR-V gốc (giữ để re-emit MSL tại glLinkProgram với location cuối).
     std::vector<uint32_t> spirv;
+    // SPIRV-Cross internal entry params (buffer 17..30 theo mặc định của
+    // CompilerMSL::Options trong spirv_msl.hpp). Adapter whitelist các param
+    // này (giữ nguyên trong entry signature, không xếp vào plain uniform) và
+    // ghi nhận slot ở đây để draw path bind. needsSwizzle/needsViewMask/
+    // needsDynamicOffsets: draw path chưa bind được ⇒ adapter compile FAIL
+    // với err rõ ràng thay vì phát MSL sai slot.
+    bool needsDrawIndex = false;
+    int drawIndexBufferSlot = -1;
+    bool needsBufferSizes = false;
+    int bufferSizeBufferSlot = -1;
+    bool needsSwizzle = false;
+    int swizzleBufferSlot = -1;
+    bool needsViewMask = false;
+    int viewMaskBufferSlot = -1;
+    bool needsDynamicOffsets = false;
+    int dynamicOffsetsBufferSlot = -1;
+    std::vector<int> internalBufferSlots;
+    // glSpecializeShader: (constant_id, value) đã áp qua SPIRV-Cross lúc
+    // compile — giữ lại để ReemitMSLFromSpirv áp lại lúc link (re-emit).
+    std::vector<std::pair<uint32_t, uint32_t>> specializationValues;
 };
 
 // Convert 1 shader stage. stage = 0x8B31 (VERTEX), 0x8B30 (FRAGMENT),

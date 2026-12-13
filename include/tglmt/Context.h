@@ -57,6 +57,13 @@ struct BufferObject {
     std::vector<GpuSlot> pool;
     size_t poolNext = 0;
     uint64_t lastReadGen = 0; // giữ cho log/diag
+    // Cache bản giãn stride (stride GL không phải bội 4 → Metal iOS từ chối
+    // PSO; xem khối giãn trong gl_apple_draw.cpp). expandedGpu==nullptr với
+    // gen/src/stride khớp = đã thử giãn và thất bại ở gen này.
+    std::shared_ptr<metal::IBuffer> expandedGpu;
+    const metal::IBuffer* expandedSrc = nullptr;
+    uint64_t expandedGen = 0;
+    uint32_t expandedStride = 0;
 };
 
 // ---- Truy xuất buffer (P1: bỏ nhân bản CPU) ----
@@ -651,6 +658,10 @@ public:
     // Fast path cho version-gate: trả con trỏ context hiện tại (có thể null).
     // Không tạo fallback — dùng để gate nhanh trong extern "C" wrapper.
     static Context* CurrentPtr() { return tCurrent_; }
+    // Như CurrentPtr nhưng tên tường minh cho phía GateCheck: trả tCurrent_
+    // hiện tại của thread này, KHÔNG tạo fallback context. nullptr khi
+    // thread chưa MakeCurrent context nào (caller tự quyết định xử lý).
+    static Context* PeekCurrent() { return tCurrent_; }
 
     ErrorTracker errors;
     StateTracker state;
@@ -673,6 +684,16 @@ public:
     static constexpr int kGateWords = (kVersionGateTableCapacity + 63) / 64;
     uint64_t glGateMask[kGateWords] = {0};
 
+    // Đếm command buffer đã commit / đã execute xong. shared_ptr để completed
+    // handler của device (bridge giữ bản sao shared_ptr) còn ghi an toàn ngay
+    // cả khi Context đã bị phá — trước đây truyền raw pointer &counters xuống
+    // device trong khi counters khai báo SAU device (bị phá TRƯỚC device theo
+    // thứ tự ngược) ⇒ CB đang bay ghi vào atomic đã chết = UAF. Khai báo
+    // TRƯỚC device ở đây để cũng đúng thứ tự phá (device chết trước counters).
+    std::shared_ptr<std::atomic<uint64_t>> cbCommitted =
+        std::make_shared<std::atomic<uint64_t>>(0);
+    std::shared_ptr<std::atomic<uint64_t>> cbCompleted =
+        std::make_shared<std::atomic<uint64_t>>(0);
     std::shared_ptr<metal::IDevice> device;
     std::string backendName = "null";
 
@@ -758,6 +779,7 @@ public:
         uint64_t noProgram = 0;      // thiếu program/link/libs
         uint64_t noTarget = 0;       // thiếu default target / wrap fail
         uint64_t noPipeline = 0;     // pipeline nil (format attrib lạ...)
+    uint64_t strideExpanded = 0; // số draw phải giãn stride lạ (không bội 4) tại draw
         uint64_t miscFail = 0;       // còn lại (VAO, buffer, commit...)
         uint64_t glClears = 0;       // số lần glClear (đối chiếu pendingClear)
         uint64_t blits = 0;          // số lần glBlitFramebuffer (composite cuối?)
@@ -835,6 +857,7 @@ public:
         uint64_t nsClear = 0;        // trong glClear
         uint64_t nsEnd = 0;          // trong Renderer::EndFrame (flush + present)
         uint64_t nsStall = 0;        // trong Context::CommitAndWait (chờ GPU xong)
+        uint64_t nsThrottle = 0;     // trong Context::ThrottleGpu (chờ CB cũ nhất) — luôn đo
         uint64_t nPool = 0;          // số slot pool đang có buffer (mem frame=)
         uint64_t maxBuf = 0;         // buffer lớn nhất (bytes) — ai chiếm buf=420MB
         // glBlitFramebuffer = hotspot #1 (gltop#1: 6.5–26ms mỗi frame, 1 call/frame).
@@ -965,6 +988,17 @@ public:
     // MRT: texture id từng slot glDrawBuffers của pass đang mở (so reuse + hazard).
     GLuint pendingColorIds[8] = {};
     uint8_t pendingColorCount = 0;
+    // Depth identity của pass đang mở (so reuse encoder): chỉ so color ids là
+    // THIẾU — đổi depth attachment (kể cả cùng FBO đổi depthTex/level/layer
+    // qua glFramebufferTexture*) mà vẫn reuse encoder cũ = vẽ vào depth cũ /
+    // Metal validation fault. Ghi lúc tạo pass (gl_apple_draw), so trong
+    // attachmentsMatch: id + level + layer + con trỏ ITexture thật + samples.
+    // Default framebuffer: id=0, ptr=nullptr (depth nội bộ của target).
+    GLuint pendingDepthTex = 0;
+    GLint pendingDepthLevel = 0;
+    GLint pendingDepthLayer = -1;
+    const metal::ITexture* pendingDepthPtr = nullptr;
+    uint32_t pendingSamples = 1;
     // Texture đang là attachment của pass mở? (realloc storage lúc đang render → phải flush trước)
     bool IsPendingColorId(GLuint id) const {
         if (pendingColorTex == id) return true;
@@ -1070,6 +1104,10 @@ public:
         bool depth = false;
         uint32_t samples = 1;
         bool stencil = false;
+        // GL_SAMPLE_ALPHA_TO_COVERAGE (0x8010) → MTLRenderPipelineDescriptor
+        // alphaToCoverageEnabled (bridge đọc từ PipelineOpts). Pipeline PSO
+        // bake cờ này ⇒ phải nằm trong key, thiếu là tái dùng PSO sai MSAA.
+        bool alphaToCoverage = false;
         metal::StencilDesc stencilDesc;
         // MRT: format + blend + writeMask từng slot glDrawBuffers.
         uint32_t colorCount = 1;
@@ -1083,7 +1121,8 @@ public:
             if (vsLib != o.vsLib || fsLib != o.fsLib ||
                 programGen != o.programGen || fmt != o.fmt ||
                 stride != o.stride || depth != o.depth || samples != o.samples ||
-                stencil != o.stencil || colorCount != o.colorCount)
+                stencil != o.stencil || colorCount != o.colorCount ||
+                alphaToCoverage != o.alphaToCoverage)
                 return false;
             if (stencil) {
                 if (stencilDesc.enabled != o.stencilDesc.enabled) return false;
@@ -1132,7 +1171,7 @@ public:
     // MRU N-entry cho key→PSO: game ping-pong vài pipeline liên tục
     // (opaque/cutout/translucent/entity/GUI) nên cache 1 entry miss hoài →
     // bridge lookup (string+mutex) mỗi draw. Tuyến tính N nhỏ rẻ hơn nhiều.
-    static constexpr size_t kPipeCacheN = 8;
+    static constexpr size_t kPipeCacheN = 32;
     struct PipeCacheEnt {
         PipelineKey key;
         std::shared_ptr<metal::IRenderPipeline> pipe;
@@ -1167,6 +1206,11 @@ public:
     std::unordered_map<GLuint, std::vector<TexRegion>> pendingTexRegions;
     void FlushTextureStaging(GLuint tex); // flush 1 texture (gộp regions thành bbox)
     void FlushAllTextureStaging();
+    // In-flight guard dùng chung: texture vừa được sample bởi CB đã commit
+    // mà GPU chưa execute (lastReadGen == waitGen) → mọi đường GHI THẲNG lên
+    // GPU (kể cả level>0/cube tức thì, không qua staging) phải đợi trước khi
+    // replaceRegion, nếu không CB đang bay đọc nội dung mới → texture chớp.
+    void WaitTextureInflightRead(TextureObject& tx);
     // IR: giữ temp buffers (uniform/UBO/index rewrite) sống đến flush.
     // Encoder Metal giữ con trỏ MTLBuffer; nếu shared_ptr chết trước commit,
     // ARC release có thể thu hồi trước khi GPU chạy → phải giữ ở đây.
@@ -1240,21 +1284,31 @@ public:
     // lấy từ đây → 0 MTLBuffer alloc trong frame. Trả (buf, offset); nullptr
     // khi chưa init/size quá lớn (caller fallback newBuffer + đếm tempAllocs).
     static constexpr size_t kRingSize = 4 * 1024 * 1024;
-    // p6: tăng 3 → 5 (framesInFlight mặc định 4 + 1 slot đang ghi). Giữ 3 trong
-    // khi framesInFlight=4 là HAZARD: NextFrame tái dùng slot mà GPU có thể vẫn
-    // đang đọc (triple-buffer chỉ an toàn cho ≤2 frame đang bay).
-    static constexpr size_t kRingFrames = 5;
+    // p6: 5 → 16 slot. LoadOptions cho framesInFlight tới 8; cửa sổ tái dùng
+    // cùng slot ring là kRingFrames frame sau, và mốc ringUsedGen ghi lệch
+    // 1 CB (xem Context::NextFrame) — với 16 slot và tối đa 8 frame đang bay
+    // thì slot không bao giờ bị ghi đè khi GPU còn đọc (an toàn thực tế, cộng
+    // với guard ringUsedGen<=cbCompleted ở NextFrame).
+    static constexpr size_t kRingFrames = 16;
     std::shared_ptr<metal::IBuffer> ringBuf[kRingFrames];
-    size_t ringCursor[kRingFrames] = {0, 0, 0, 0, 0};
+    size_t ringCursor[kRingFrames] = {};
     // Đợi (cbCommitted) của frame gần nhất đã dùng slot ring — NextFrame chỉ
     // reset cursor khi GPU đã execute xong (không đoán theo số slot nữa).
-    uint64_t ringUsedGen[kRingFrames] = {0, 0, 0, 0, 0};
+    uint64_t ringUsedGen[kRingFrames] = {};
     uint64_t frameSeq = 0; // tăng mỗi EndFrame/NextFrame (triple-buffer rotation)
+    // Số thứ tự draw (gl_DrawID cho đường raw SPIRV-Cross needsDrawIndex):
+    // tăng MỖI lần AppleDrawGL nhận một draw (kể cả đường tess/GS trả sớm).
+    // EmitDraw không truyền ordinal qua AppleDrawGL nên bộ đếm này là nguồn.
+    uint64_t drawOrdinal = 0;
     std::pair<metal::IBuffer*, size_t> RingAlloc(size_t n, size_t align = 256);
     void NextFrame(); // xoay ring + tăng frameSeq (gọi ở BeginFrame/EndFrame)
     // commitAndWait bọc lại để đếm "thế hệ GPU đã kịp execute". Mọi site
     // device->commitAndWait() PHẢI qua đây, nếu không waitGen không tăng và
-    // FlushBufferStaging sẽ orphan thừa (đúng nhưng chậm).
+    // FlushBufferStaging sẽ orphan thừa (đúng nhưng chậm). CommitAndWait TỰ
+    // FlushPendingEncoder TRƯỚC (đóng render encoder đang mở) rồi mới
+    // commit+wait — caller không cần flush trước, và TUYỆT ĐỐI không gọi
+    // device->commitAndWait() trực tiếp khi còn encoder đang mở (barrier
+    // commit trước CB draw chưa endEncoding = thứ tự sai).
     void CommitAndWait();
     uint64_t waitGen = 1; // tăng mỗi lần GPU đã execute xong mọi command đã commit
     // ---- In-flight tracking (thay cho waitGen mỗi frame) ----
@@ -1263,11 +1317,12 @@ public:
     // số việc đã xong; chênh lệch = số frame việc đang bay.
     // In-flight write (ghi đè shared memory GPU đang đọc) chỉ xảy ra khi
     // GpuBusy(); buffer lúc đó xoay sang pool slot khác thay vì alloc mới.
-    std::atomic<uint64_t> cbCommitted{0}; // Metal command buffer đã commit
-    std::atomic<uint64_t> cbCompleted{0}; // Metal command buffer đã execute xong
+    // Counters khai báo + định nghĩa ở gần `device` đầu class (shared_ptr) —
+    // không lặp ở đây. GpuBusy phải chịu được shared_ptr chưa gắn (null).
     bool GpuBusy() const {
-        return cbCommitted.load(std::memory_order_relaxed) >
-               cbCompleted.load(std::memory_order_relaxed);
+        return cbCommitted && cbCompleted &&
+               cbCommitted->load(std::memory_order_relaxed) >
+                   cbCompleted->load(std::memory_order_relaxed);
     }
     // Số frame trong flight tối đa trước khi buộc chờ (bảo vệ target/buffer pool).
     // p6: MỖI frame commit ~3 CB (batch + blit NoWait + present) nên ngân sách 2
@@ -1348,8 +1403,11 @@ public:
     ~Context();
 private:
     static thread_local Context* tCurrent_;
-    static Context* sFallback_;
-    static std::mutex sMu_;
+    // Thread đang sở hữu context này làm current (0 = chưa ai giữ). MakeCurrent
+    // trên thread khác khi owner != 0 và != thread gọi → no-op (không đổi
+    // current của thread gọi, giữ nguyên hành vi cũ cho đường single-thread).
+    // MakeCurrent(nullptr) / destructor của chính owner thread xoá owner.
+    std::atomic<uint64_t> ownerThreadId_{0};
 };
 
 } // namespace tglmt

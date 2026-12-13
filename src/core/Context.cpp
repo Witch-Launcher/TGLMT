@@ -1,6 +1,7 @@
 #include "tglmt/Context.h"
 #include <cstdio>
 #include <cstdlib>
+#include <thread>
 #include <unordered_set>
 #if defined(__APPLE__)
 #include <mach-o/dyld.h>
@@ -8,8 +9,6 @@
 #endif
 namespace tglmt {
 thread_local Context* Context::tCurrent_ = nullptr;
-Context* Context::sFallback_ = nullptr;
-std::mutex Context::sMu_;
 
 // Log mặc định ra stderr (launcher thu vào latestlog) để diagnostic
 // tạo-device không bao giờ câm, kể cả khi app chưa gắn debug callback.
@@ -64,8 +63,12 @@ Context::Context(const std::string& backend) : backendName(backend) {
         backendName = backend + "(null-fallback)";
     }
     // Đếm command buffer để biết GPU còn frame nào đang bay (thay cho
-    // commitAndWait mỗi frame — xem Context::ThrottleGpu).
-    if (device) device->setCommandBufferCounters(&cbCommitted, &cbCompleted);
+    // commitAndWait mỗi frame — xem Context::ThrottleGpu). TRUYỀN shared_ptr:
+    // bridge (completed handler) giữ bản sao và ghi vào atomic qua shared_ptr
+    // nên atomic sống đúng bằng device — không còn UAF khi Context chết trước
+    // khi CB đang bay complete (handler cũ ghi vào raw pointer &member đã bị
+    // phá: counters khai báo sau device nên chết trước device).
+    if (device) device->setCommandBufferCounters(cbCommitted, cbCompleted);
     // Dựng gate mask mặc định (4.6 Core, khớp glMajor/glMinor/glProfile/
     // glVersionSlot mặc định). KHÔNG có bước này thì mọi Context tạo trực tiếp
     // (Renderer/GLFWShim, fallback context, tests) có glGateMask toàn 0 ⇒
@@ -80,13 +83,30 @@ Context::~Context() {
     // Deferred IR owns an open MTLRenderCommandEncoder until a flush point.
     // Tests and embeddings may destroy the Context without EndFrame; close it
     // here so Metal never sees an encoder released without endEncoding.
-    const bool hadWork = pendingEncoder != nullptr || pendingCompute != nullptr;
+    // FlushPendingEncoder tự FlushPendingCompute(false) trước.
     FlushPendingEncoder();
     FlushPendingCompute(false);
-    if (device && hadWork) {
+    if (device) {
+        // Clear dồn trong CB chưa commit (p7) phải commit TRƯỚC khi xét
+        // in-flight: chính việc flush này tạo CB mới (committed tăng).
         device->flushClearBatch();
-        device->commitAndWait();
+        // UAF KILLER: đường deferred đã flush+commit NoWait từ lâu và
+        // pendingEncoder/pendingCompute đều nullptr ⇒ xét "hadWork" cũ bỏ qua
+        // chờ — CB đang bay ghi completed vào atomic nằm trong Context này.
+        // Giờ: còn CB đang bay (committed > completed qua shared counters)
+        // thì barrier commitAndWait VÔ ĐIỀU KIỆN trước khi phá device.
+        // completed handler vẫn còn sống nhờ shared_ptr, nhưng chờ ở đây để
+        // không có CB nào của device này chạy qua lúc device bị phá.
+        if (cbCommitted && cbCompleted &&
+            cbCommitted->load(std::memory_order_relaxed) >
+                cbCompleted->load(std::memory_order_relaxed)) {
+            device->commitAndWait();
+        }
     }
+    // Nếu context này đang current trên thread phá nó: gỡ current + owner để
+    // PeekCurrent/current không treo con trỏ tới Context đã chết.
+    if (tCurrent_ == this) tCurrent_ = nullptr;
+    ownerThreadId_.store(0, std::memory_order_relaxed);
 }
 // Đọc cấu hình runtime từ env (launcher setenv trước khi tạo Context).
 // Không hợp lệ/để trống → giữ mặc định compile-time; luôn kẹp [1..8] để không
@@ -122,11 +142,45 @@ Context::Options Context::LoadOptions() {
 }
 Context& Context::Current() {
     if (tCurrent_) return *tCurrent_;
-    std::lock_guard<std::mutex> l(sMu_);
-    if (!sFallback_) sFallback_ = new Context("null");
-    return *sFallback_;
+    // Fallback THEO THREAD: trước đây là static dùng chung mọi thread +
+    // unordered_map không khoá (race khi 2 thread cùng gọi mà chưa
+    // MakeCurrent). Giờ mỗi thread giữ fallback Null riêng của mình.
+    thread_local std::unique_ptr<Context> fallback;
+    if (!fallback) fallback.reset(new Context("null"));
+    return *fallback;
 }
-void Context::MakeCurrent(Context* ctx) { tCurrent_ = ctx; }
+static uint64_t ThisThreadKey() {
+    return (uint64_t)std::hash<std::thread::id>{}(std::this_thread::get_id());
+}
+void Context::MakeCurrent(Context* ctx) {
+    const uint64_t me = ThisThreadKey();
+    if (!ctx) {
+        // Gỡ current của thread này + trả owner (chỉ khi chính thread này giữ).
+        if (tCurrent_ && tCurrent_->ownerThreadId_.load(std::memory_order_relaxed) == me)
+            tCurrent_->ownerThreadId_.store(0, std::memory_order_relaxed);
+        tCurrent_ = nullptr;
+        return;
+    }
+    uint64_t owner = ctx->ownerThreadId_.load(std::memory_order_relaxed);
+    if (owner != 0 && owner != me) {
+        // Đang current ở thread khác: không đổi current của thread gọi
+        // (tương đương "trả false" — chữ ký void). Đường single-thread/laucher
+        // hiện tại luôn cùng thread nên không chạm nhánh này.
+        return;
+    }
+    // Chuyển current trong cùng thread: trả owner của context cũ (không thì
+    // nó bị giữ vô hạn dù không còn current ở đâu).
+    if (tCurrent_ && tCurrent_ != ctx &&
+        tCurrent_->ownerThreadId_.load(std::memory_order_relaxed) == me)
+        tCurrent_->ownerThreadId_.store(0, std::memory_order_relaxed);
+    if (owner == 0 &&
+        !ctx->ownerThreadId_.compare_exchange_strong(owner, me,
+                                                     std::memory_order_relaxed)) {
+        // Thread khác vừa chiếm owner giữa chừng (race hiếm): tôn trọng owner đó.
+        return;
+    }
+    tCurrent_ = ctx;
+}
 
 // Đặt version/profile cho context.
 // Quy tắc (theo GL 4.6 Core spec App. K §K.3.3.66 + App. E + §22.2):
@@ -229,6 +283,11 @@ void Context::FlushPendingEncoder() {
         pendingDrawFBO = 0xFFFFFFFFu;
         pendingColorTex = 0xFFFFFFFFu;
         pendingColorCount = 0;
+        pendingDepthTex = 0;
+        pendingDepthLevel = 0;
+        pendingDepthLayer = -1;
+        pendingDepthPtr = nullptr;
+        pendingSamples = 1;
         pendingViewportValid = false;
         pendingCullValid = false;
         pendingDepthClampValid = false;
@@ -252,6 +311,11 @@ void Context::FlushPendingEncoder() {
     pendingDrawFBO = 0xFFFFFFFFu;
     pendingColorTex = 0xFFFFFFFFu;
     pendingColorCount = 0;
+    pendingDepthTex = 0;
+    pendingDepthLevel = 0;
+    pendingDepthLayer = -1;
+    pendingDepthPtr = nullptr;
+    pendingSamples = 1;
     pendingViewportValid = false;
     pendingCullValid = false;
     pendingDepthClampValid = false;
@@ -295,6 +359,12 @@ void Context::NoteBufferUsed(GLuint buf) {
 // ghi tại chỗ. Tăng waitGen để FlushBufferStaging phân biệt in-flight.
 void Context::CommitAndWait() {
     PhaseTimer pt(appleStats, &AppleStats::nsStall);
+    // Render encoder đang mở phải end+commit TRƯỚC barrier: trước đây chỉ
+    // flush compute rồi commitAndWait ⇒ barrier commit trước CB draw chưa
+    // endEncoding (thứ tự sai, vector/fea). FlushPendingEncoder tự flush
+    // compute NoWait trước, nên FlushPendingCompute(true) sau đó là no-op
+    // giữ nguyên hợp đồng (mọi readback CPU cần encoder đã đóng).
+    FlushPendingEncoder();
     // P1: compute đang dồn phải end+commit+wait trước (mọi readback CPU đi qua
     // đây — map buffer/GetTexImage/ReadPixels/finish cần kết quả compute).
     FlushPendingCompute(true);
@@ -303,8 +373,9 @@ void Context::CommitAndWait() {
     // GPU ghi vào buffer đã coherent với CPU.
     computeWriteBuffers.clear();
     ++waitGen;
-    cbCompleted.store(cbCommitted.load(std::memory_order_relaxed),
-                      std::memory_order_relaxed);
+    if (cbCommitted && cbCompleted)
+        cbCompleted->store(cbCommitted->load(std::memory_order_relaxed),
+                           std::memory_order_relaxed);
 }
 // Chặn CPU chỉ khi vượt ngân sách frame đang bay. Trước đây SwapBuffers gọi
 // commitAndWait() MỖI frame → CPU và Metal nối tiếp (không pipeline) và mọi
@@ -312,14 +383,16 @@ void Context::CommitAndWait() {
 // latency, thấy rõ khi lia cam nhanh. Giờ chỉ chặn khi thực sự tắc.
 void Context::ThrottleGpu() {
     if (!device || device->isNull()) return;
+    PhaseTimer pt(appleStats, &AppleStats::nsThrottle);
     // p6: chờ ĐÚNG CB CŨ NHẤT thay vì commitAndWait. commitAndWait tạo CB mới
     // rồi đợi ⇒ phải đợi cả (gap+1) frame GPU — p5 đo stall 23.1ms/frame
     // (45% dt) và thr=9592/9600 vì mỗi frame commit ~3 CB (batch+blit+present)
     // mà ngân sách chỉ 2. Đợi CB cũ nhất = đợi đúng 1 frame GPU → CPU chạy
     // song song thật. Vòng lặp + guard giữ nguyên để không bao giờ treo.
     for (int guard = 0; guard < 8; ++guard) {
-        if ((cbCommitted.load(std::memory_order_relaxed) -
-             cbCompleted.load(std::memory_order_relaxed)) < opt.framesInFlight)
+        if (!cbCommitted || !cbCompleted ||
+            (cbCommitted->load(std::memory_order_relaxed) -
+             cbCompleted->load(std::memory_order_relaxed)) < opt.framesInFlight)
             return;
         if (!device->waitOldestInflight()) {
             // Không còn handle (site hiếm không push): rơi về barrier cũ cho chắc.
@@ -625,7 +698,8 @@ std::pair<metal::IBuffer*, size_t> Context::RingAlloc(size_t n, size_t align) {
         return {nullptr, 0};
     }
     ringCursor[slot] = aligned + n;
-    ringUsedGen[slot] = cbCommitted.load(std::memory_order_relaxed);
+    ringUsedGen[slot] =
+        cbCommitted ? cbCommitted->load(std::memory_order_relaxed) : 0;
     ++appleStats.ringAllocs;
     return {ringBuf[slot].get(), aligned};
 }
@@ -639,11 +713,17 @@ void Context::NextFrame() {
     uniformCache.vsBuf.reset();
     uniformCache.fsBuf.reset();
     uint64_t slot = frameSeq % kRingFrames;
-    // p6: chỉ tái dùng slot khi GPU đã execute xong frame đã dùng nó. Trước đây
-    // cứ reset theo giả định "3 slot = 2 frame đang bay" — vô hiệu khi
-    // framesInFlight đổi được (mặc định 4). Nếu GPU còn đang đọc → GIỮ cursor
-    // → RingAlloc tràn → fallback newBuffer (đúng, chậm hơn 1 chút nhưng không vỡ).
-    if (ringUsedGen[slot] <= cbCompleted.load(std::memory_order_relaxed))
+    // p6: chỉ tái dùng slot khi GPU đã execute xong frame đã dùng nó. Mốc
+    // ringUsedGen ghi ở RingAlloc bằng cbCommitted HIỆN TẠI — tức trước khi
+    // CB chứa dữ liệu ring này được commit ⇒ mốc lệch 1 CB về phía thận trọng
+    // (gen ghi nhỏ hơn gen của CB đọc thật 1). Guard dưới đây
+    // (ringUsedGen <= cbCompleted) do đó có thể reset sớm hơn tối đa 1 CB.
+    // Với kRingFrames=16 và framesInFlight ≤ 8 (LoadOptions clamp [1..8]),
+    // cùng một slot chỉ được tái dùng sau 16 frame ⇒ CB đọc nó đã xong từ lâu
+    // (an toàn thực tế); nếu GPU còn đọc → GIỮ cursor → RingAlloc tràn →
+    // fallback newBuffer (đúng, chậm hơn 1 chút nhưng không vỡ).
+    if (ringUsedGen[slot] <=
+        (cbCompleted ? cbCompleted->load(std::memory_order_relaxed) : 0))
         ringCursor[slot] = 0;
     if (frameSeq > 0 && (frameSeq % kRingFrames) == 0) ++appleStats.ringWraps;
 }

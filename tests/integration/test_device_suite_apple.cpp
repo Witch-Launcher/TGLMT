@@ -8,7 +8,7 @@ int main() {
     tglmt::Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_device_suite_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
     std::string summary = RunDeviceTests(ctx, [](const char* line) {
         printf("%s\n", line);

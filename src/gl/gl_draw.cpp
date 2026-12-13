@@ -50,6 +50,15 @@ static metal::PrimitiveType ToPrim(GLenum m, Context& c) {
         case 0x0005: return metal::PrimitiveType::TriangleStrip;
         case 0x0006: return metal::PrimitiveType::Fan;
         case 0x000E: return metal::PrimitiveType::Patches;
+        // Adjacency: map về topology gốc cho trace encoder. LƯU Ý: grouping
+        // đỉnh kề (adjacency vertices) bị mất ở đường này — chỉ assembly
+        // đúng khi có GS đọc mode gốc (EmitDraw truyền `mode` nguyên bản
+        // xuống AppleDrawGL). Không có GS, draw adjacency vẽ theo topology
+        // gốc với mọi đỉnh (kém đúng hơn GL thật, nhưng không sinh lỗi giả).
+        case 0x000A: return metal::PrimitiveType::Line;          // LINES_ADJACENCY
+        case 0x000B: return metal::PrimitiveType::LineStrip;     // LINE_STRIP_ADJACENCY
+        case 0x000C: return metal::PrimitiveType::Triangle;      // TRIANGLES_ADJACENCY
+        case 0x000D: return metal::PrimitiveType::TriangleStrip; // TRIANGLE_STRIP_ADJACENCY
         default: c.errors.Record(0x0500); return metal::PrimitiveType::Triangle;
     }
 }
@@ -143,7 +152,7 @@ static void EmitDraw(GLenum mode, GLsizei count, GLenum type, const void* idx, G
     Context& c = Context::Current();
     // Spec GL 2.1 §2.6.3: lệnh draw KHÔNG được phép trong glBegin/glEnd.
     if (LegacyCheckBeginEndAllowed(c, "glDrawArrays")) return;
-    if (count < 0 || inst < 1) { c.errors.Record(0x0501); return; }
+    if (count < 0 || inst < 0) { c.errors.Record(0x0501); return; }
     // GL 4.6 §10.4: "An INVALID_ENUM error is generated if mode is not one of
     // the primitive types defined in section 10.1" và (DrawElements) "if type is
     // not UNSIGNED_BYTE, UNSIGNED_SHORT or UNSIGNED_INT".
@@ -165,6 +174,10 @@ static void EmitDraw(GLenum mode, GLsizei count, GLenum type, const void* idx, G
             return;
         }
     }
+    // inst == 0 hợp lệ theo spec (no-op, 0 instance) — sau khi đã validate
+    // mode/type/XFB ở trên thì early-return KHÔNG lỗi, thay vì gọi xuống
+    // đường encode với instanceCount=0 (không an toàn ở Metal).
+    if (inst == 0) return;
     if (c.conditionalRender.active) {
         auto qit = c.queries.find(c.conditionalRender.query);
         if (qit == c.queries.end() || qit->second.active) return; // deleted/invalid: skip
@@ -460,7 +473,7 @@ static bool ReadElementsCmd(const void* ind, GLuint* count, GLuint* inst, GLuint
 void glDrawArraysIndirect(GLenum m, const void* ind) {
     GLuint count = 0, inst = 1, first = 0, baseInst = 0;
     if (!ReadArraysCmd(ind, &count, &inst, &first, &baseInst)) return;
-    EmitDraw(m, (GLsizei)count, 0, nullptr, (GLsizei)(inst ? inst : 1), 0, baseInst, (GLint)first);
+    EmitDraw(m, (GLsizei)count, 0, nullptr, (GLsizei)inst, 0, baseInst, (GLint)first);
 }
 void glDrawElementsIndirect(GLenum m, GLenum t, const void* ind) {
     GLuint count = 0, inst = 1, firstIdx = 0, baseInst = 0; GLint baseVtx = 0;
@@ -477,7 +490,7 @@ void glDrawElementsIndirect(GLenum m, GLenum t, const void* ind) {
     // firstIndex là số index (element), phải nhân elemSize ra byte-offset (bug cũ truyền nguyên)
     size_t elem = IndexElemSize(t);
     EmitDraw(m, (GLsizei)count, t, (const void*)(firstIdx * elem),
-             (GLsizei)(inst ? inst : 1), baseVtx, baseInst);
+             (GLsizei)inst, baseVtx, baseInst);
 }
 void glMultiDrawArrays(GLenum m, const GLint* f, const GLsizei* c, GLsizei n) {
     if (n < 0) { Context::Current().errors.Record(0x0501); return; }
@@ -495,6 +508,7 @@ void glMultiDrawElementsBaseVertex(GLenum m, const GLsizei* c, GLenum t, const v
 void glMultiDrawArraysIndirect(GLenum m, const void* ind, GLsizei dc, GLsizei s) {
     Context& c = Context::Current();
     if (dc < 0) { c.errors.Record(0x0501); return; }
+    if (s < 0) { c.errors.Record(0x0501); return; } // stride âm (trước cast sang size_t)
     // stride 0 = tight 16 byte; stride !=0 phải >=16 (spec). Bug cũ vứt stride.
     size_t stride = (s == 0) ? 16 : (size_t)s;
     if (s != 0 && stride < 16) { c.errors.Record(0x0501); return; }
@@ -509,6 +523,7 @@ void glMultiDrawArraysIndirect(GLenum m, const void* ind, GLsizei dc, GLsizei s)
 void glMultiDrawElementsIndirect(GLenum m, GLenum t, const void* ind, GLsizei dc, GLsizei s) {
     Context& c = Context::Current();
     if (dc < 0) { c.errors.Record(0x0501); return; }
+    if (s < 0) { c.errors.Record(0x0501); return; } // stride âm (trước cast sang size_t)
     size_t stride = (s == 0) ? 20 : (size_t)s;
     if (s != 0 && stride < 20) { c.errors.Record(0x0501); return; }
     GLuint dib = c.state.BoundBuffer(0x8F3F);
@@ -523,9 +538,11 @@ void glMultiDrawArraysIndirectCount(GLenum m, const void* ind, GLintptr doff, GL
     // ARB_indirect_parameters: drawcount đọc từ PARAMETER_BUFFER tại doff
     Context& c = Context::Current();
     if (md < 0 || doff < 0) { c.errors.Record(0x0501); return; }
+    if (s < 0) { c.errors.Record(0x0501); return; } // stride âm (trước cast sang size_t)
     size_t stride = (s == 0) ? 16 : (size_t)s;
     if (s != 0 && stride < 16) { c.errors.Record(0x0501); return; }
     GLuint pb = c.state.BoundBuffer(0x80EE); // PARAMETER_BUFFER
+    if (!pb) { c.errors.Record(0x0502); return; } // thiếu parameter buffer ⇒ INVALID_OPERATION (trước đây vẽ maxdrawcount lệnh)
     GLsizei dc = md;
     if (pb) c.SyncComputeWritesTo(pb); // draw count do compute/atomic ghi
     Context::BufferView pv = c.SyncBuffer(pb);
@@ -545,9 +562,11 @@ void glMultiDrawArraysIndirectCount(GLenum m, const void* ind, GLintptr doff, GL
 void glMultiDrawElementsIndirectCount(GLenum m, GLenum t, const void* ind, GLintptr doff, GLsizei md, GLsizei s) {
     Context& c = Context::Current();
     if (md < 0 || doff < 0) { c.errors.Record(0x0501); return; }
+    if (s < 0) { c.errors.Record(0x0501); return; } // stride âm (trước cast sang size_t)
     size_t stride = (s == 0) ? 20 : (size_t)s;
     if (s != 0 && stride < 20) { c.errors.Record(0x0501); return; }
     GLuint pb = c.state.BoundBuffer(0x80EE);
+    if (!pb) { c.errors.Record(0x0502); return; } // thiếu parameter buffer ⇒ INVALID_OPERATION
     GLsizei dc = md;
     if (pb) c.SyncComputeWritesTo(pb); // Voxy prep/cmdgen ghi drawCountCallBuffer
     Context::BufferView pv = c.SyncBuffer(pb);
@@ -596,7 +615,7 @@ void glDrawTransformFeedbackStream(GLenum m, GLuint id, GLuint s) {
     glDrawTransformFeedback(m, id);
 }
 void glDrawTransformFeedbackStreamInstanced(GLenum m, GLuint id, GLuint s, GLsizei n) {
-    (void)s; (void)n; glDrawTransformFeedbackStream(m, id, s);
+    (void)s; glDrawTransformFeedbackInstanced(m, id, n); // truyền n (trước đây bỏ rơi)
 }
 void glPrimitiveRestartIndex(GLuint i) { Context::Current().state.SetShadow(0x8F9E, &i, 4); }
 void glPatchParameterfv(GLenum p, const GLfloat* v) {

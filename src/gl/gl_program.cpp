@@ -12,6 +12,7 @@
 #include <cstring>
 #include <set>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 using namespace tglmt;
 
@@ -191,6 +192,73 @@ void glDetachShader(GLuint p, GLuint s) {
     auto& v = itp->second.shaders;
     v.erase(std::remove(v.begin(), v.end(), s), v.end());
 }
+// Thay mọi lần xuất hiện `from` → `to`, trả SỐ lần thay. Patch text ở link
+// phải verify hit (>0) ở ngữ cảnh bắt buộc thay vì lặng khi pattern trượt.
+static int ReplaceAllCount(std::string& s, const std::string& from, const std::string& to) {
+    if (from.empty()) return 0;
+    int n = 0;
+    size_t p = 0;
+    while ((p = s.find(from, p)) != std::string::npos) {
+        s.replace(p, from.size(), to);
+        p += to.size();
+        ++n;
+    }
+    return n;
+}
+// Số location GL mà một biến chiếm: ma trận = số cột, mảng = ×arraySize
+// (cùng công thức phía adapter spirv dùng cho seed 900+). glslType dạng
+// "mat4"/"mat3x2" (và dmat*) hoặc mslType "float4x4" đều cho số cột; biến
+// đã tách cột ở converter cũ (mỗi cột một GLSLVar scalar/vector) = 1.
+static int GlLocationSlots(const std::string& glslType, const std::string& mslType,
+                           int arraySize) {
+    int cols = 1;
+    int c = 0, r = 0;
+    if (sscanf(mslType.c_str(), "float%dx%d", &c, &r) == 2 && c >= 1 && c <= 4) {
+        cols = c;
+    } else if (mslType.rfind("float", 0) == 0 || mslType.rfind("int", 0) == 0 ||
+               mslType.rfind("uint", 0) == 0 || mslType.rfind("bool", 0) == 0) {
+        // Entry scalar/vector thật (kể cả cột ma trận đã tách ở converter
+        // cũ: glslType còn "mat4" nhưng entry này chỉ là MỘT cột) → 1 slot.
+        cols = 1;
+    } else if (glslType.rfind("mat", 0) == 0 || glslType.rfind("dmat", 0) == 0) {
+        const char* p = glslType.c_str() + (glslType.rfind("dmat", 0) == 0 ? 4 : 3);
+        if (isdigit((unsigned char)*p)) cols = atoi(p);
+        if (cols < 1 || cols > 4) cols = 1;
+    }
+    int arr = arraySize > 0 ? arraySize : 1;
+    return cols * arr;
+}
+static int GlLocationSlots(const GLSLVar& v) {
+    return GlLocationSlots(v.glslType, v.mslType, v.arraySize);
+}
+// So reflection uniform của bản re-emit với conv cũ (thứ tự + offset/size là
+// thứ uniformLayout đã dựng theo). Lệch → link fail ở caller, không lặng.
+static bool UniformReflectionMatches(const GLSLConvertResult& a, const GLSLConvertResult& b,
+                                     std::string* firstDiff) {
+    auto diff = [&](const std::string& m) {
+        if (firstDiff) *firstDiff = m;
+        return false;
+    };
+    if (a.uniformBufferSize != b.uniformBufferSize)
+        return diff("uniformBufferSize " + std::to_string(a.uniformBufferSize) + " vs " +
+                    std::to_string(b.uniformBufferSize));
+    if (a.uniforms.size() != b.uniforms.size())
+        return diff("số uniform " + std::to_string(a.uniforms.size()) + " vs " +
+                    std::to_string(b.uniforms.size()));
+    for (size_t i = 0; i < a.uniforms.size(); ++i) {
+        const auto& x = a.uniforms[i];
+        const auto& y = b.uniforms[i];
+        if (x.name != y.name || x.glslType != y.glslType || x.mslType != y.mslType ||
+            x.uniformOffset != y.uniformOffset || x.uniformSize != y.uniformSize ||
+            x.arraySize != y.arraySize || x.isSampler != y.isSampler)
+            return diff("uniform #" + std::to_string(i) + " `" + x.name + "` (off " +
+                        std::to_string(x.uniformOffset) + ", size " +
+                        std::to_string(x.uniformSize) + ") vs re-emit `" + y.name +
+                        "` (off " + std::to_string(y.uniformOffset) + ", size " +
+                        std::to_string(y.uniformSize) + ")");
+    }
+    return true;
+}
 static std::string RewriteColorIndex(std::string msl, int from, int to) {
     if (from == to) return msl;
     std::string a = "[[color(" + std::to_string(from) + ")]]";
@@ -243,36 +311,65 @@ static std::string InjectSampleMask(std::string msl) {
                " { discard_fragment(); }\n");
     return msl;
 }
-static std::string WrapSingleFragColor(std::string msl, const std::string& type, int loc) {
-    if (loc <= 0 || msl.find("struct TGLMT_FOut") != std::string::npos) return msl;
+// Trả: 1 = đã wrap, 0 = không cần wrap (loc<=0 hoặc đã là struct output),
+// -1 = CẦN wrap nhưng không thấy signature/return (caller legacy phải fail
+// link rõ thay vì lặng để fragment ghi nhầm color(0)).
+static int WrapSingleFragColor(std::string& msl, const std::string& type, int loc) {
+    if (loc <= 0 || msl.find("struct TGLMT_FOut") != std::string::npos) return 0;
     std::string sig = "fragment " + type + " TGLMT_fs(";
     size_t p = msl.find(sig);
-    if (p == std::string::npos) return msl;
+    if (p == std::string::npos) return -1;
+    size_t r = msl.find("return tglmt_fragColor;", p);
+    if (r == std::string::npos) return -1;
     std::string rep = "struct TGLMT_FOut { " + type + " c [[color(" +
                       std::to_string(loc) + ")]]; };\nfragment TGLMT_FOut TGLMT_fs(";
     msl.replace(p, sig.size(), rep);
-    size_t r = msl.find("return tglmt_fragColor;", p);
-    if (r != std::string::npos)
-        msl.replace(r, strlen("return tglmt_fragColor;"),
-                    "TGLMT_FOut _out = {}; _out.c = tglmt_fragColor; return _out;");
-    return msl;
+    r = msl.find("return tglmt_fragColor;", p);
+    msl.replace(r, strlen("return tglmt_fragColor;"),
+                "TGLMT_FOut _out = {}; _out.c = tglmt_fragColor; return _out;");
+    return 1;
 }
-static std::string RewriteLocns(std::string msl, bool isAttrib, int from, int to) {
-    // Viết lại [[user(locnFROM)]] hoặc [[attribute(FROM)]] → số thật (token duy nhất).
-    std::string a, b;
-    if (isAttrib) {
-        a = "[[attribute(" + std::to_string(from) + ")]]";
-        b = "[[attribute(" + std::to_string(to) + ")]]";
-    } else {
-        a = "[[user(locn" + std::to_string(from) + ")]]";
-        b = "[[user(locn" + std::to_string(to) + ")]]";
-    }
+// Viết lại số trong [[user(locnFROM)...]] / [[attribute(FROM)...]] → TO, giữ
+// nguyên phần còn lại đến `]]` (dạng gộp qualifier `[[user(locnN), flat]]`
+// KHÔNG trượt như pattern cũ yêu cầu `)]]`). Trả số lần thay (0 = trượt).
+static int RewriteLocns(std::string& msl, bool isAttrib, int from, int to) {
+    const std::string pre = isAttrib ? "[[attribute(" : "[[user(locn";
+    const std::string toStr = std::to_string(to);
+    int hits = 0;
     size_t p = 0;
-    while ((p = msl.find(a, p)) != std::string::npos) {
-        msl.replace(p, a.size(), b);
-        p += b.size();
+    while ((p = msl.find(pre, p)) != std::string::npos) {
+        size_t ds = p + pre.size();
+        size_t de = ds;
+        while (de < msl.size() && isdigit((unsigned char)msl[de])) ++de;
+        if (de == ds || atoi(msl.substr(ds, de - ds).c_str()) != from ||
+            msl.find("]]", de) == std::string::npos) {
+            p = ds;
+            continue;
+        }
+        msl.replace(ds, de - ds, toStr);
+        p = ds + toStr.size();
+        ++hits;
     }
-    return msl;
+    return hits;
+}
+
+// Tên biến còn xuất hiện trong MSL không (word-boundary)? Dùng để phân biệt
+// "rewrite trượt vì pattern đổi" (lỗi thật) với "biến bị SPIRV-Cross prune
+// khỏi struct vì không dùng" (hợp lệ — reflection còn nhưng MSL không có).
+static bool MslHasIdent(const std::string& msl, const std::string& name) {
+    auto ident = [](char ch) {
+        return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+               (ch >= '0' && ch <= '9') || ch == '_';
+    };
+    size_t p = 0;
+    while ((p = msl.find(name, p)) != std::string::npos) {
+        bool lo = (p == 0) || !ident(msl[p - 1]);
+        size_t e = p + name.size();
+        bool hi = (e >= msl.size()) || !ident(msl[e]);
+        if (lo && hi) return true;
+        p = e;
+    }
+    return false;
 }
 
 // --- ARB_separate_shader_objects: subroutine reflection ---------------------
@@ -324,7 +421,7 @@ static void RefreshSubroutines(Context& c, ProgramObject& pr) {
         if (sit == c.shaders.end()) continue;
         GLenum st = sit->second.type;
         if (st != 0x8B31 && st != 0x8B30 && st != 0x8DD9 &&
-            st != 0x8E88 && st != 0x8E87) continue;
+            st != 0x8E88 && st != 0x8E87 && st != 0x91B9) continue;
         std::string src = SubStripComments(sit->second.source);
         auto& info = pr.subroutines[st];
         size_t i = 0;
@@ -441,13 +538,108 @@ static bool PrepareGeometryProgram(Context& c, ProgramObject& pr, ShaderObject* 
         v.mslType = o.mslType;
         vsOuts.push_back(v);
     }
+    // Uniform CHỈ GS có (VS không khai): nối vào struct uniform dùng chung,
+    // offset nối tiếp sau toàn bộ uniform VS (quy ước layout của converter:
+    // align/size tự nhiên MSL, tổng align 16). Vòng 1 không kiểm interface
+    // để lấy danh sách uniform của GS; tên/kiểu lấy từ translator, đối chiếu
+    // GS reflection (gs->conv) nếu có (hiện compile GS để conv rỗng).
+    // Upload lúc draw dùng chính pr.vsUniforms (MakeGsUniformBuffer trong
+    // gl_geometry_emulation.cpp) + pr.uniformLoc nên không cần đường riêng.
+    struct GsOnlyUniform {
+        GsVar v;
+        size_t offset = 0;
+        size_t size = 0;
+    };
+    std::vector<GsOnlyUniform> gsOnly;
+    size_t gsAugBufferSize = vs->conv.uniformBufferSize;
+    {
+        GsTranslation t0 = TranslateGeometryShader(gs->source, "", vsOuts, false);
+        if (!t0.ok) {
+            pr.infoLog = "error: geometry shader emulation: " + t0.log;
+            return false;
+        }
+        auto gsSizeAlign = [](const std::string& mslType, size_t* sz, size_t* al) -> bool {
+            if (mslType == "float" || mslType == "int" || mslType == "uint" ||
+                mslType == "bool") {
+                *sz = 4; *al = 4; return true;
+            }
+            if (mslType == "float2" || mslType == "int2" || mslType == "uint2") {
+                *sz = 8; *al = 8; return true;
+            }
+            if (mslType == "float3" || mslType == "int3" || mslType == "uint3" ||
+                mslType == "float4" || mslType == "int4" || mslType == "uint4") {
+                *sz = 16; *al = 16; return true;
+            }
+            if (mslType == "bool2" || mslType == "bool3" || mslType == "bool4") {
+                *sz = 4; *al = 4; return true;
+            }
+            return false; // GS parser đã loại mat/array/sampler khỏi uniform
+        };
+        size_t off = vs->conv.uniformBufferSize;
+        for (const auto& u : t0.uniforms) {
+            bool inVs = false;
+            for (const auto& uv : vs->conv.uniforms)
+                if (uv.name == u.name) { inVs = true; break; }
+            if (inVs) continue;
+            // Tên đã là member trong struct VS (VS khai nhưng converter prune
+            // khỏi reflection): giữ fail-loud ở vòng validate dưới, không nối
+            // thêm member trùng tên vào struct GS.
+            if (!uniformStruct.empty() &&
+                uniformStruct.find(u.name) != std::string::npos)
+                continue;
+            GsVar v = u;
+            for (const auto& gu : gs->conv.uniforms) {
+                if (gu.name != u.name) continue;
+                if (gu.mslType != u.mslType || gu.glslType != u.glslType) {
+                    pr.infoLog = "error: GS uniform `" + u.name +
+                                 "` lệch kiểu giữa GS reflection và bản dịch (" +
+                                 gu.glslType + " vs " + u.glslType + ")";
+                    return false;
+                }
+                v.glslType = gu.glslType;
+                v.mslType = gu.mslType;
+                break;
+            }
+            size_t sz = 0, al = 0;
+            if (!gsSizeAlign(v.mslType, &sz, &al)) {
+                pr.infoLog = "error: GS-only uniform `" + v.name + "` kiểu `" +
+                             v.glslType + "` chưa hỗ trợ layout";
+                return false;
+            }
+            off = (off + al - 1) & ~(al - 1);
+            gsOnly.push_back({v, off, sz});
+            off += sz;
+        }
+        if (!gsOnly.empty()) gsAugBufferSize = (off + 15) & ~(size_t)15;
+    }
+    if (!gsOnly.empty()) {
+        if (uniformStruct.empty()) {
+            if (vs->conv.uniformBufferSize > 0) {
+                pr.infoLog = "error: không trích được uniform struct của vertex "
+                             "shader nhưng vertex shader có uniform (GS-only "
+                             "uniform không nối được)";
+                return false;
+            }
+            uniformStruct = "struct TGLMTUniforms {\n};\n";
+        }
+        size_t close = uniformStruct.rfind('}');
+        if (close == std::string::npos) {
+            pr.infoLog = "error: uniform struct của vertex shader không đóng (GS-only uniform)";
+            return false;
+        }
+        std::string members;
+        for (const auto& g : gsOnly)
+            members += "  " + g.v.mslType + " " + g.v.name + ";\n";
+        uniformStruct.insert(close, members);
+    }
     GsTranslation t = TranslateGeometryShader(gs->source, uniformStruct, vsOuts);
     if (!t.ok) {
         pr.infoLog = "error: geometry shader emulation: " + t.log;
         return false;
     }
-    // Uniform của GS phải có trong VS (cùng tên + cùng kiểu): emulation dùng
-    // chung buffer uniform của VS nên GS không có uniform riêng.
+    // Uniform của GS: có trong VS (cùng tên + cùng kiểu, dùng chung buffer)
+    // hoặc GS-only đã nối vào struct ở trên. Ngoài hai trường hợp này
+    // (vd VS prune khỏi reflection) vẫn fail rõ như trước.
     for (const auto& u : t.uniforms) {
         bool found = false;
         for (const auto& uv : vs->conv.uniforms) {
@@ -459,6 +651,19 @@ static bool PrepareGeometryProgram(Context& c, ProgramObject& pr, ShaderObject* 
                 return false;
             }
             break;
+        }
+        if (!found) {
+            for (const auto& g : gsOnly) {
+                if (g.v.name != u.name) continue;
+                found = true;
+                if (g.v.mslType != u.mslType) {
+                    pr.infoLog = "error: GS uniform `" + u.name +
+                                 "` kiểu lệch với bản nối struct (" + u.glslType +
+                                 " vs " + g.v.glslType + ")";
+                    return false;
+                }
+                break;
+            }
         }
         if (!found) {
             pr.infoLog = "error: GS uniform `" + u.name +
@@ -528,7 +733,22 @@ static bool PrepareGeometryProgram(Context& c, ProgramObject& pr, ShaderObject* 
         pr.vsUniforms.push_back({u.name, u.uniformOffset, u.uniformSize, u.glslType,
                                   u.arraySize});
     }
-    pr.vsUniformBytes = vs->conv.uniformBufferSize;
+    // GS-only uniform: vào stage list của VS (draw build vsUB từ đây) và vào
+    // vsC để section uniformLayout/gán location phía dưới gồm chúng. Offset
+    // nối tiếp sau uniform VS ⇒ capture kernel (đọc struct VS gốc) không đổi.
+    for (const auto& g : gsOnly) {
+        pr.vsUniforms.push_back({g.v.name, g.offset, g.size, g.v.glslType, 0});
+        GLSLVar nv;
+        nv.name = g.v.name;
+        nv.glslType = g.v.glslType;
+        nv.mslType = g.v.mslType;
+        nv.uniformOffset = g.offset;
+        nv.uniformSize = g.size;
+        nv.arraySize = 0;
+        vsC->uniforms.push_back(nv);
+    }
+    if (!gsOnly.empty()) vsC->uniformBufferSize = gsAugBufferSize;
+    pr.vsUniformBytes = gsAugBufferSize;
     for (auto& u : fs->conv.uniforms) {
         if (u.isSampler) continue;
         pr.fsUniforms.push_back({u.name, u.uniformOffset, u.uniformSize, u.glslType,
@@ -720,6 +940,112 @@ static bool InjectRawTessInputCapture(ProgramObject& pr, const GLSLConvertResult
     return true;
 }
 
+// Raw tess interstage: SPIRV-Cross prune khỏi struct TES những varying mà
+// TES không đọc (inactive) — kể cả field ở giữa → offset các field sau lệch
+// so với struct TCS out, TES đọc sai field lặng. Hai helper dưới parse
+// declaration từng field để link chèn lại field thiếu (nguyên văn khai báo
+// phía TCS) đúng thứ tự vào struct TES, giữ layout khớp tuyệt đối. Mọi
+// lệch không xếp được thành subsequence (thiếu/thừa/sai kiểu) → caller ép
+// legacy thay vì vá bừa.
+struct TessStructField {
+    std::string decl; // đã trim, không gồm dấu ';'
+    std::string name;
+};
+static std::string TessTrim(const std::string& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && std::isspace((unsigned char)s[a])) ++a;
+    while (b > a && std::isspace((unsigned char)s[b - 1])) --b;
+    return s.substr(a, b - a);
+}
+static std::string TessFieldName(const std::string& declIn) {
+    std::string decl = declIn;
+    // Bỏ attribute [[...]] (có thể lồng dấu ] đơn lẻ trong locnN? không lồng ngoặc vuông)
+    size_t p;
+    while ((p = decl.find("[[")) != std::string::npos) {
+        size_t e = decl.find("]]", p);
+        if (e == std::string::npos) break;
+        decl.erase(p, e + 2 - p);
+    }
+    decl = TessTrim(decl);
+    size_t sp = decl.find_last_of(" \t");
+    std::string name = (sp == std::string::npos) ? decl : decl.substr(sp + 1);
+    // Bỏ hậu tố mảng [N] nếu có (struct interstage theo control point không mảng)
+    size_t br = name.find('[');
+    if (br != std::string::npos) name = name.substr(0, br);
+    return name;
+}
+static std::string TessNormDecl(const std::string& declIn) {
+    std::string decl = declIn;
+    size_t p;
+    while ((p = decl.find("[[")) != std::string::npos) {
+        size_t e = decl.find("]]", p);
+        if (e == std::string::npos) break;
+        decl.erase(p, e + 2 - p);
+    }
+    std::string out;
+    bool ws = false;
+    for (char ch : decl) {
+        if (std::isspace((unsigned char)ch)) { ws = true; continue; }
+        if (ws && !out.empty()) out += ' ';
+        ws = false;
+        out += ch;
+    }
+    return out;
+}
+static bool ParseTessStructFields(const std::string& msl, const char* structName,
+                                  std::vector<TessStructField>& out,
+                                  size_t* blockBegin = nullptr, size_t* blockEnd = nullptr) {
+    out.clear();
+    const std::string key = std::string("struct ") + structName;
+    size_t sp = msl.find(key);
+    if (sp == std::string::npos) return false;
+    size_t sb = msl.find('{', sp);
+    if (sb == std::string::npos) return false;
+    size_t se = msl.find("};", sb);
+    if (se == std::string::npos) return false;
+    if (blockBegin) *blockBegin = sp;
+    if (blockEnd) *blockEnd = se + 2;
+    std::string body = msl.substr(sb + 1, se - (sb + 1));
+    size_t pos = 0;
+    while (true) {
+        size_t semi = body.find(';', pos);
+        if (semi == std::string::npos) break;
+        std::string decl = TessTrim(body.substr(pos, semi - pos));
+        pos = semi + 1;
+        if (decl.empty()) continue;
+        TessStructField f;
+        f.decl = decl;
+        f.name = TessFieldName(decl);
+        if (f.name.empty()) return false;
+        out.push_back(std::move(f));
+    }
+    return !out.empty();
+}
+// Viết lại struct `structName` trong tesMsl với đúng thứ tự field của
+// phía TCS (`want`): field TES có phải subsequence khớp tên+kiểu; field
+// thiếu được chèn nguyên văn khai báo TCS. Field lạ/sai thứ tự → false.
+static bool AlignTessInStruct(std::string& tesMsl, const char* structName,
+                              const std::vector<TessStructField>& want) {
+    std::vector<TessStructField> have;
+    size_t b = 0, e = 0;
+    if (!ParseTessStructFields(tesMsl, structName, have, &b, &e)) return false;
+    size_t h = 0;
+    for (const auto& wf : want) {
+        if (h < have.size() && have[h].name == wf.name) {
+            if (TessNormDecl(have[h].decl) != TessNormDecl(wf.decl)) return false;
+            ++h;
+        }
+        // Không khớp ở vị trí hiện tại → field này TES không có (inactive,
+        // bị SPIRV-Cross prune): sẽ chèn từ khai báo TCS bên dưới.
+    }
+    if (h != have.size()) return false; // TES có field TCS không có / sai thứ tự
+    std::string repl = std::string("struct ") + structName + "\n{\n";
+    for (const auto& wf : want) repl += "    " + wf.decl + ";\n";
+    repl += "};";
+    tesMsl.replace(b, e - b, repl);
+    return true;
+}
+
 // D14.8 (phần preflight): Metal có 16 sampler + 96 texture entry mỗi stage.
 // Kiểm tra trước khi compile MSL để shader vượt limit fail link với thông báo
 // rõ ràng thay vì lỗi Metal compiler khó hiểu. Argument buffer fallback (>31
@@ -855,8 +1181,19 @@ void glLinkProgram(GLuint p) {
     // Draw path cũng đã từ chối hasTessStages + PATCHES (trace-only, xem AppleDrawGL).
     bool rawTessProgram = false;
     auto forceLegacyAll = [&]() -> bool {
+        // Legacy fallback cần đủ 4 stage: thiếu stage nào cũng không deref
+        // (toLegacy(null) cũ trả true rồi crash tại `vs->msl` khi program gắn
+        // TCS+TES mà thiếu VS/FS). Mọi đường false đều đã set infoLog để
+        // caller `if (!forceLegacyAll()) return;` fail link rõ.
+        if (!vs || !fs || !tcs || !tes) {
+            pr.infoLog = "error: tess legacy fallback cần đủ VS+TCS+TES+FS";
+            return false;
+        }
         auto toLegacy = [&](ShaderObject* sh) -> bool {
-            if (!sh) return true;
+            if (!sh) {
+                pr.infoLog = "error: tess legacy fallback cần đủ VS+TCS+TES+FS";
+                return false;
+            }
             GLSLConvertResult lr = ConvertGLSLtoMSL(sh->source, sh->type);
             if (!lr.ok) {
                 pr.infoLog = "error: legacy tess convert: " + lr.log;
@@ -885,11 +1222,67 @@ void glLinkProgram(GLuint p) {
         // Raw interstage là buffer thô: layout TCS out và TES in phải trùng
         // tuyệt đối. Shader hợp lệ có thể prune varying không dùng ở TES; khi
         // đó dùng legacy (đã hỗ trợ) thay vì fail link.
+        // TES MSL sau khi chèn field inactive còn thiếu (xem khối varSeq
+        // bên dưới); rỗng = dùng nguyên tes->conv.msl.
+        std::string patchedTesMsl;
         if (tcs && tes && tcs->conv.rawABI && tes->conv.rawABI &&
             (tcs->conv.tessOutStride != tes->conv.tessInStride ||
              tcs->conv.tessHasPatchOut != tes->conv.tessHasPatchIn ||
              tcs->conv.tessPatchOutStride != tes->conv.tessPatchInStride)) {
             if (!forceLegacyAll()) return;
+        }
+        // Cùng stride chưa đủ: raw interstage là buffer vị trí, hai shader
+        // khai varying khác thứ tự (cùng tổng kích thước) thì TES đọc sai
+        // field lặng. So chuỗi (tên, kiểu GLSL/MSL, isPatch) của TCS outputs
+        // với TES inputs THEO THỨ TỰ từ reflection conv (bỏ tên gl_* của
+        // builtin). TES inputs phải là DÃY CON của TCS outputs: varying TCS
+        // ghi nhưng TES không đọc (inactive phía TES, bị SPIRV-Cross prune
+        // khỏi cả reflection lẫn struct TGLMT_TEIn) được chấp nhận nếu ta
+        // chèn lại field đó vào struct TES đúng vị trí (AlignTessInStruct)
+        // để offset các field sau khớp layout TCS. Sai thứ tự/sai kiểu/
+        // không vá được struct → ép legacy.
+        // arraySize KHÔNG so: mảng control-point phía TES (`in vec2 v[]`) là
+        // unsized theo GLSL (độ dài = layout(vertices) của TCS) nên reflection
+        // của nó là số giả (32) — tổng kích thước đã được stride check ở trên
+        // bảo vệ.
+        if (tcs && tes && tcs->conv.rawABI && tes->conv.rawABI) {
+            using TessVarKey = std::tuple<std::string, std::string, std::string, bool>;
+            auto varSeq = [](const std::vector<GLSLVar>& vars) {
+                std::vector<TessVarKey> seq;
+                for (const auto& v : vars) {
+                    if (v.name.rfind("gl_", 0) == 0) continue;
+                    seq.push_back({v.name, v.glslType, v.mslType, v.isPatch});
+                }
+                return seq;
+            };
+            const auto tcsSeq = varSeq(tcs->conv.outputs);
+            const auto tesSeq = varSeq(tes->conv.inputs);
+            bool subseq = true;
+            {
+                size_t ti = 0;
+                for (const auto& tk : tesSeq) {
+                    bool found = false;
+                    while (ti < tcsSeq.size()) {
+                        if (tcsSeq[ti++] == tk) { found = true; break; }
+                    }
+                    if (!found) { subseq = false; break; }
+                }
+            }
+            bool aligned = false;
+            if (subseq) {
+                patchedTesMsl = tes->conv.msl;
+                std::vector<TessStructField> tcsOutFields, tcsPatchFields;
+                aligned = ParseTessStructFields(tcs->conv.msl, "TGLMT_TCOut", tcsOutFields) &&
+                          AlignTessInStruct(patchedTesMsl, "TGLMT_TEIn", tcsOutFields);
+                if (aligned && tcs->conv.tessHasPatchOut) {
+                    aligned = ParseTessStructFields(tcs->conv.msl, "main0_patchOut", tcsPatchFields) &&
+                              AlignTessInStruct(patchedTesMsl, "main0_patchIn", tcsPatchFields);
+                }
+            }
+            if (!subseq || !aligned) {
+                if (!forceLegacyAll()) return;
+                patchedTesMsl.clear();
+            }
         }
         // D-014 Phase 3: TCS/TES do SPIRV-Cross sinh (multi_patch_workgroup /
         // raw_buffer_tese_input). Subset: resource raw (uniform/UBO/SSBO/
@@ -924,28 +1317,44 @@ void glLinkProgram(GLuint p) {
                 return;
             }
             std::string tcsMsl = tcs->conv.msl;
-            std::string tesMsl = tes->conv.msl;
+            std::string tesMsl = patchedTesMsl.empty() ? tes->conv.msl : patchedTesMsl;
             if (patchType == 3) {
                 // SPIRV-Cross luôn phát MTLQuad... cho tess factor buffer; domain
                 // triangles cần MTLTriangle... (8B/patch thay vì 12B).
+                // Patch (a): factor buffer chỉ tồn tại ở TCS (TES raw nhận
+                // factor qua patch system của Metal, entry không khai buffer
+                // này — đã kiểm chứng qua MSL thật của adapter). Bắt buộc hit
+                // ở TCS; TES thay best-effort. Trượt ở TCS = output adapter
+                // đổi format → fail link rõ, không lặng dùng sai struct.
                 const std::string from = "MTLQuadTessellationFactorsHalf";
                 const std::string to = "MTLTriangleTessellationFactorsHalf";
-                for (size_t q = 0; (q = tcsMsl.find(from, q)) != std::string::npos;
-                     q += to.size())
-                    tcsMsl.replace(q, from.size(), to);
-                for (size_t q = 0; (q = tesMsl.find(from, q)) != std::string::npos;
-                     q += to.size())
-                    tesMsl.replace(q, from.size(), to);
+                int hitA_Tcs = ReplaceAllCount(tcsMsl, from, to);
+                int hitA_Tes = ReplaceAllCount(tesMsl, from, to);
+                if (hitA_Tcs == 0) {
+                    pr.infoLog = "error: raw tess text-patch (a) MTLQuadTessellationFactorsHalf→MTLTriangle không khớp (TCS hits=" +
+                                 std::to_string(hitA_Tcs) + ", TES hits=" +
+                                 std::to_string(hitA_Tes) + ")";
+                    return;
+                }
                 // Triangle factor struct có insideTessellationFactor scalar;
-                // SPIRV-Cross phát [0] theo quad.
+                // SPIRV-Cross phát [0] theo quad khi stage chưa biết domain.
+                // Nhưng adapter nay biên dịch TES với domain thật nên TES đã
+                // phát dạng Triangle+scalar ngay từ đầu, và TCS không ghi
+                // inner level thì cả hai stage đều không có truy cập `[0]`
+                // nào (hits=0 là HỢP LỆ, không phải patch trượt). Điều kiện
+                // đúng: sau khi thay, không còn sót truy cập `[` nào trên
+                // field scalar này ở bất kỳ stage nào.
                 const std::string inFrom = ".insideTessellationFactor[0]";
                 const std::string inTo = ".insideTessellationFactor";
-                for (size_t q = 0; (q = tcsMsl.find(inFrom, q)) != std::string::npos;
-                     q += inTo.size())
-                    tcsMsl.replace(q, inFrom.size(), inTo);
-                for (size_t q = 0; (q = tesMsl.find(inFrom, q)) != std::string::npos;
-                     q += inTo.size())
-                    tesMsl.replace(q, inFrom.size(), inTo);
+                int hitIn = ReplaceAllCount(tcsMsl, inFrom, inTo) +
+                            ReplaceAllCount(tesMsl, inFrom, inTo);
+                (void)hitIn;
+                if (tcsMsl.find(".insideTessellationFactor[") != std::string::npos ||
+                    tesMsl.find(".insideTessellationFactor[") != std::string::npos) {
+                    pr.infoLog = "error: raw tess text-patch (a) .insideTessellationFactor[0]→scalar không khớp (hits=" +
+                                 std::to_string(hitIn) + ")";
+                    return;
+                }
             }
             // TES raw buffer input: SPIRV-Cross không biết output control point
             // count của TCS khi dịch riêng stage → `gl_PrimitiveID * 0`. Link
@@ -953,49 +1362,69 @@ void glLinkProgram(GLuint p) {
             const std::string zeroStride = "spvIn[gl_PrimitiveID * 0]";
             const std::string realStride =
                 "spvIn[gl_PrimitiveID * " + std::to_string(outCP) + "]";
-            for (size_t q = 0; (q = tesMsl.find(zeroStride, q)) != std::string::npos;
-                 q += realStride.size())
-                tesMsl.replace(q, zeroStride.size(), realStride);
+            // Patch (b): chỉ bắt buộc khi TES thật sự đọc per-vertex input
+            // của TCS (tessInStride > 0); TES chỉ đọc patch data thì không
+            // có spvIn để patch (không fail oan).
+            int hitB = ReplaceAllCount(tesMsl, zeroStride, realStride);
+            if (tes->conv.tessInStride > 0 && hitB == 0) {
+                pr.infoLog = "error: raw tess text-patch (b) `spvIn[gl_PrimitiveID * 0]` không khớp trong TES MSL";
+                return;
+            }
             // SPIRV-Cross dịch TES riêng stage nên không biết input patch size
             // (TCS output CP) và hardcode gl_PatchVerticesIn = 0. Link đã biết
             // outCP; thay để gl_in.length()/gl_PatchVerticesIn đúng GL.
+            // Patch (c): bắt buộc khi TES MSL có nhắc gl_PatchVerticesIn;
+            // biến hoàn toàn vắng mặt thì không có gì để patch.
             const std::string pvZero = "uint gl_PatchVerticesIn = 0;";
             const std::string pvReal =
                 "uint gl_PatchVerticesIn = " + std::to_string(outCP) + ";";
-            for (size_t q = 0; (q = tesMsl.find(pvZero, q)) != std::string::npos;
-                 q += pvReal.size())
-                tesMsl.replace(q, pvZero.size(), pvReal);
+            bool pvReferenced = tesMsl.find("gl_PatchVerticesIn") != std::string::npos;
+            int hitC = ReplaceAllCount(tesMsl, pvZero, pvReal);
+            if (pvReferenced && hitC == 0) {
+                pr.infoLog = "error: raw tess text-patch (c) `uint gl_PatchVerticesIn = 0;` không khớp trong TES MSL";
+                return;
+            }
             // TES output → FS input: link theo tên như varying GL, không dựa
             // location tạm 900 của Metal interstage.
             {
-                std::vector<std::pair<int, int>> remap;
+                // Patch (d): RewriteLocns đọc số sau `[[user(locn` và giữ
+                // nguyên phần còn lại đến `]]` nên khớp cả `[[user(locnN)]]`
+                // lẫn dạng gộp `[[user(locnN), flat]]`. Mỗi cặp remap phải
+                // hit (pha sentinel lẫn pha cuối); trượt → fail link rõ.
+                struct TessRemap {
+                    int from = -1;
+                    int to = -1;
+                    std::string name;
+                };
+                std::vector<TessRemap> remap;
                 for (auto& o : tes->conv.outputs) {
                     if (o.location < 0) continue;
                     for (auto& fi : fs->conv.inputs) {
                         if (fi.name != o.name || fi.location < 0) continue;
                         if (fi.location != o.location)
-                            remap.push_back({o.location, fi.location});
+                            remap.push_back({o.location, fi.location, o.name});
                         break;
                     }
                 }
                 int sent = 2000;
                 for (auto& r : remap) {
-                    std::string from = "[[user(locn" + std::to_string(r.first) + ")]]";
-                    std::string mid = "[[user(locn" + std::to_string(sent++) + ")]]";
-                    size_t q = 0;
-                    while ((q = tesMsl.find(from, q)) != std::string::npos) {
-                        tesMsl.replace(q, from.size(), mid);
-                        q += mid.size();
+                    int hits = RewriteLocns(tesMsl, false, r.from, sent);
+                    if (hits == 0) {
+                        pr.infoLog = "error: raw tess text-patch (d) TES→FS remap `" +
+                                     r.name + "` [[user(locn" + std::to_string(r.from) +
+                                     ")]] không khớp trong TES MSL";
+                        return;
                     }
+                    r.from = sent++;
                 }
-                sent = 2000;
                 for (auto& r : remap) {
-                    std::string mid = "[[user(locn" + std::to_string(sent++) + ")]]";
-                    std::string to = "[[user(locn" + std::to_string(r.second) + ")]]";
-                    size_t q = 0;
-                    while ((q = tesMsl.find(mid, q)) != std::string::npos) {
-                        tesMsl.replace(q, mid.size(), to);
-                        q += to.size();
+                    // r.from lúc này là sentinel của pha 1.
+                    int hits = RewriteLocns(tesMsl, false, r.from, r.to);
+                    if (hits == 0) {
+                        pr.infoLog = "error: raw tess text-patch (d) TES→FS remap `" +
+                                     r.name + "` sentinel locn" + std::to_string(r.from) +
+                                     " không khớp trong TES MSL";
+                        return;
                     }
                 }
             }
@@ -1147,7 +1576,8 @@ void glLinkProgram(GLuint p) {
                     if (!pr.samplerUnits.count(s.name)) pr.samplerUnits[s.name] = 0;
                     if (activeSamplerNames.insert(s.name).second) {
                         GLenum ty = GlslTypeToGLEnum(s.glslType);
-                        if (ty) pr.activeUniforms.push_back({s.name, ty, 1});
+                        if (ty) { GLint sz = s.arraySize > 0 ? s.arraySize : 1;
+                            pr.activeUniforms.push_back({s.arraySize > 0 ? s.name + "[0]" : s.name, ty, sz}); }
                     }
                 }
             };
@@ -1412,6 +1842,11 @@ void glLinkProgram(GLuint p) {
                 return;
             }
         }
+        // Subroutine reflection cho compute (trước đây return sớm nên
+        // pr.subroutines luôn rỗng với compute program). Đặt trước
+        // BuildUniformSpecMap để uniform subroutine có loc/spec như thường;
+        // không đụng đường compile/dispatch compute ở trên.
+        RefreshSubroutines(c, pr);
         pr.linked = true; ++pr.linkGen;
         pr.reflectionComplete = true;
         BuildUniformSpecMap(pr);
@@ -1488,11 +1923,16 @@ void glLinkProgram(GLuint p) {
     // 2. Gán locn thật cho varying tạm (>=900). Ưu tiên: explicit khớp nhau;
     //    explicit vs tạm → theo explicit; cả 2 tạm → số mới. Explicit khác nhau → link lỗi.
     {
+        // Slot thật mỗi varying (mat = số cột, array = ×arraySize; cùng công
+        // thức seed 900+ phía adapter): `next` tiến theo slot chứ không ++,
+        // và điểm khởi tạo phải vượt cả dải explicit (mat tại N chiếm N..N+C-1).
         int next = 0;
         for (auto& vo : vsC.outputs)
-            if (vo.location < kTempLocBase) next = std::max(next, vo.location + 1);
+            if (vo.location >= 0 && vo.location < kTempLocBase)
+                next = std::max(next, vo.location + GlLocationSlots(vo));
         for (auto& fi : fsC.inputs)
-            if (fi.location < kTempLocBase) next = std::max(next, fi.location + 1);
+            if (fi.location >= 0 && fi.location < kTempLocBase)
+                next = std::max(next, fi.location + GlLocationSlots(fi));
         for (auto& vo : vsC.outputs) {
             GLSLVar* fi = nullptr;
             for (auto& f : fsC.inputs)
@@ -1503,13 +1943,42 @@ void glLinkProgram(GLuint p) {
                 pr.infoLog = "error: varying location mismatch: " + vo.name;
                 return;
             }
-            int assigned = voExp ? vo.location : (fiExp ? fi->location : next++);
+            int assigned;
+            if (voExp) {
+                assigned = vo.location;
+            } else if (fiExp) {
+                assigned = fi->location;
+            } else {
+                assigned = next;
+                int slots = GlLocationSlots(vo);
+                if (fi) slots = std::max(slots, GlLocationSlots(*fi));
+                next += slots;
+            }
             if (vo.location != assigned) {
-                pr.vertexMSL = RewriteLocns(pr.vertexMSL, false, vo.location, assigned);
+                // GS: vsC.outputs là output của GS (temp 900+i) còn vertexMSL
+                // là MSL của VS thật — token GS không có trong đó và bản text
+                // này không dùng cho draw GS (passthrough thay thế) nên không
+                // verify-hit phía VS khi có GS.
+                int hits = RewriteLocns(pr.vertexMSL, false, vo.location, assigned);
+                if (hits == 0 && !hasGeometry && MslHasIdent(pr.vertexMSL, vo.name)) {
+                    pr.linked = false;
+                    pr.infoLog = "error: varying location rewrite (vertex) `" + vo.name +
+                                 "`: không thấy [[user(locn" + std::to_string(vo.location) +
+                                 ")]] trong vertex MSL";
+                    return;
+                }
                 vo.location = assigned;
             }
             if (fi && fi->location != assigned) {
-                pr.fragmentMSL = RewriteLocns(pr.fragmentMSL, false, fi->location, assigned);
+                int fiFrom = fi->location;
+                int hits = RewriteLocns(pr.fragmentMSL, false, fiFrom, assigned);
+                if (hits == 0 && MslHasIdent(pr.fragmentMSL, fi->name)) {
+                    pr.linked = false;
+                    pr.infoLog = "error: varying location rewrite (fragment) `" + fi->name +
+                                 "`: không thấy [[user(locn" + std::to_string(fiFrom) +
+                                 ")]] trong fragment MSL";
+                    return;
+                }
                 fi->location = assigned;
             }
         }
@@ -1547,7 +2016,15 @@ void glLinkProgram(GLuint p) {
                 taken.insert(next);
             }
             if (assigned != a.location) {
-                pr.vertexMSL = RewriteLocns(pr.vertexMSL, true, a.location, assigned);
+                int aFrom = a.location;
+                int hits = RewriteLocns(pr.vertexMSL, true, aFrom, assigned);
+                if (hits == 0 && MslHasIdent(pr.vertexMSL, a.name)) {
+                    pr.linked = false;
+                    pr.infoLog = "error: attribute location rewrite `" + a.name +
+                                 "`: không thấy [[attribute(" + std::to_string(aFrom) +
+                                 ")]] trong vertex MSL";
+                    return;
+                }
                 a.location = assigned;
             }
             pr.attribLoc[a.name] = assigned;
@@ -1647,7 +2124,11 @@ void glLinkProgram(GLuint p) {
                 }
                 explicitLoc[u.name] = u.location;
                 locOwner[u.location] = u.name;
-                taken.insert(u.location);
+                // Mat/array explicit chiếm cả dải location (xem GlLocationSlots).
+                {
+                    int slots = GlLocationSlots(u);
+                    for (int s2 = 0; s2 < slots; ++s2) taken.insert(u.location + s2);
+                }
             }
             return true;
         };
@@ -1670,8 +2151,16 @@ void glLinkProgram(GLuint p) {
         // một bản sao) → phải dùng chung location, nếu không VS nhận loc 0 còn
         // FS nhận loc 1 thì glUniform*(loc) chỉ tới 1 stage → VS đọc 0.
         std::unordered_map<std::string, GLint> assigned;
+        auto rangeFree = [&](GLint base, int slots) {
+            for (int s2 = 0; s2 < slots; ++s2)
+                if (taken.count(base + s2)) return false;
+            return true;
+        };
         for (auto& e : pr.uniformLayout) {
             if (e.loc >= 0) continue;               // đã gán
+            // Số slot GL của uniform này (mat = cột, array = ×phần tử); cả
+            // dải phải trống và `next` tiến qua hết dải, không ++ một slot.
+            int slots = GlLocationSlots(e.glslType, "", e.arraySize);
             auto ex = explicitLoc.find(e.name);
             if (ex != explicitLoc.end()) {
                 e.loc = ex->second;
@@ -1681,18 +2170,18 @@ void glLinkProgram(GLuint p) {
             auto as = assigned.find(e.name);
             if (as != assigned.end()) { e.loc = as->second; continue; }
             auto old = pr.uniformLoc.find(e.name);
-            if (old != pr.uniformLoc.end() && !taken.count(old->second)) {
+            if (old != pr.uniformLoc.end() && rangeFree(old->second, slots)) {
                 e.loc = old->second;
-                taken.insert(old->second);
+                for (int s2 = 0; s2 < slots; ++s2) taken.insert(old->second + s2);
                 assigned[e.name] = old->second;
                 continue;
             }
-            while (taken.count(next)) ++next;
+            while (!rangeFree(next, slots)) ++next;
             e.loc = next;
-            taken.insert(next);
+            for (int s2 = 0; s2 < slots; ++s2) taken.insert(next + s2);
             assigned[e.name] = next;
             pr.uniformLoc[e.name] = next;
-            ++next;
+            next += slots;
         }
     }
     RefreshSubroutines(c, pr);
@@ -1744,9 +2233,21 @@ void glLinkProgram(GLuint p) {
         o.location = loc; // để debug/reflection phía sau
         if (fsC.rawABI) o.index = (int)outIdx; // raw: re-emit cần index cuối
     }
-    if (fsC.outputs.size() == 1 && !pr.fragOutputs.empty() && pr.fragOutputs[0].location > 0)
-        pr.fragmentMSL = WrapSingleFragColor(pr.fragmentMSL, fsC.outputs[0].mslType,
-                                             pr.fragOutputs[0].location);
+    if (fsC.outputs.size() == 1 && !pr.fragOutputs.empty() && pr.fragOutputs[0].location > 0) {
+        // Patch (f): legacy cần wrap thật → không thấy signature/return của
+        // `fragment <type> TGLMT_fs(` thì fail link rõ (trước đây lặng để
+        // fragment ghi nhầm color(0)). Raw bỏ text này ở re-emit bên dưới
+        // (adapter gán color theo location cuối) nên không verify phía raw.
+        int wrap = WrapSingleFragColor(pr.fragmentMSL, fsC.outputs[0].mslType,
+                                       pr.fragOutputs[0].location);
+        if (wrap < 0 && !fsC.rawABI) {
+            pr.linked = false;
+            pr.infoLog = "error: fragment wrap `fragment " + fsC.outputs[0].mslType +
+                         " TGLMT_fs(` không khớp trong fragment MSL (cần wrap color(" +
+                         std::to_string(pr.fragOutputs[0].location) + "))";
+            return;
+        }
+    }
     {
         std::set<std::string> seen;
         auto add = [&](const GLSLVar& u) {
@@ -1792,7 +2293,10 @@ void glLinkProgram(GLuint p) {
         pr.vsImages.clear(); pr.fsImages.clear();
         for (size_t k = 0; k < vsC.images.size(); ++k) {
             auto& im = vsC.images[k];
-            int slot = (int)pr.vsSamplers.size() + (int)k;
+            // Raw: slot texture do adapter cấp (như đường compute); legacy
+            // (mslTextureSlot=-1) giữ công thức samplerCount+k.
+            int slot = im.mslTextureSlot >= 0 ? im.mslTextureSlot
+                                              : (int)pr.vsSamplers.size() + (int)k;
             int binding = im.imageBinding;
             if (binding < 0) {
                 auto uit = pr.samplerUnits.find(im.name);
@@ -1803,7 +2307,8 @@ void glLinkProgram(GLuint p) {
         }
         for (size_t k = 0; k < fsC.images.size(); ++k) {
             auto& im = fsC.images[k];
-            int slot = (int)pr.fsSamplers.size() + (int)k;
+            int slot = im.mslTextureSlot >= 0 ? im.mslTextureSlot
+                                              : (int)pr.fsSamplers.size() + (int)k;
             int binding = im.imageBinding;
             if (binding < 0) {
                 auto uit = pr.samplerUnits.find(im.name);
@@ -1985,13 +2490,32 @@ void glLinkProgram(GLuint p) {
                 pr.infoLog = "error: re-emit MSL VS: " + err;
                 return;
             }
+            // uniformLayout ở trên dựng theo reflection cũ: re-emit mà lệch
+            // thứ tự/offset uniform → fail rõ thay vì lặng giữ layout sai.
+            std::string diff;
+            if (!UniformReflectionMatches(vsC, re, &diff)) {
+                pr.linked = false;
+                pr.infoLog = "error: re-emit MSL VS: uniform reflection lệch sau re-emit (" +
+                             diff + ")";
+                return;
+            }
             pr.vertexMSL = re.msl;
         }
-        if (fsC.rawABI && fs && hasV) {
+        // FS raw đơn độc (separable, chưa ghép VS) cũng re-emit với chính
+        // reflection của nó làm finalLocs — trước đây điều kiện hasV khiến
+        // MSL tạm 900+ bị giữ nguyên.
+        if (fsC.rawABI && fs) {
             GLSLConvertResult re;
             if (!ReemitMSLFromSpirv(fs->source, fsC.spirv, 0x8B30, fsC, &re, &err)) {
                 pr.linked = false;
                 pr.infoLog = "error: re-emit MSL FS: " + err;
+                return;
+            }
+            std::string diff;
+            if (!UniformReflectionMatches(fsC, re, &diff)) {
+                pr.linked = false;
+                pr.infoLog = "error: re-emit MSL FS: uniform reflection lệch sau re-emit (" +
+                             diff + ")";
                 return;
             }
             pr.fragmentMSL = re.msl;
@@ -2097,11 +2621,18 @@ void glLinkProgram(GLuint p) {
                              pr.fragmentMSL.substr(0, 1200);
                 return;
             }
-            // Bản có sample-mask phải tồn tại để MSAA draw phản ánh glSampleMaski;
-            // nếu Metal từ chối (shader lạ), fallback bản thường thay vì fail link.
+            // Bản có sample-mask phải tồn tại để MSAA draw phản ánh glSampleMaski.
+            // Compile bản masked fail → link fail rõ (trước đây bỏ maskErr và
+            // lặng dùng bản thường ở draw MSAA, sample mask bị bỏ qua câm).
+            std::string maskedMsl = InjectSampleMask(pr.fragmentMSL);
             std::string maskErr;
-            pr.appleFSMasked = c.device->compileLibrary(
-                InjectSampleMask(pr.fragmentMSL), maskErr);
+            pr.appleFSMasked = c.device->compileLibrary(maskedMsl, maskErr);
+            if (!pr.appleFSMasked) {
+                pr.linked = false;
+                pr.infoLog = "error: MSL fragment compile (sample-masked): " + maskErr +
+                             "\n--- MSL head ---\n" + maskedMsl.substr(0, 1200);
+                return;
+            }
         }
     }
     // GS: sinh passthrough vertex + biên dịch kernel/capture + lưu side-table.
@@ -2335,16 +2866,19 @@ void glBindProgramPipeline(GLuint p) {
 }
 void glGenProgramPipelines(GLsizei n, GLuint* p) {
     Context& c = Context::Current();
+    if (n < 0 || (n > 0 && !p)) { c.errors.Record(0x0501); return; }
     c.registry.Gen(ObjectKind::ProgramPipeline, n, p);
     for (GLsizei i = 0; i < n; ++i) c.pipelines[p[i]] = ProgramPipelineObject{p[i]};
 }
 void glCreateProgramPipelines(GLsizei n, GLuint* p) {
     Context& c = Context::Current();
+    if (n < 0 || (n > 0 && !p)) { c.errors.Record(0x0501); return; }
     c.registry.Create(ObjectKind::ProgramPipeline, n, p);
     for (GLsizei i = 0; i < n; ++i) c.pipelines[p[i]] = ProgramPipelineObject{p[i]};
 }
 void glDeleteProgramPipelines(GLsizei n, const GLuint* p) {
     Context& c = Context::Current();
+    if (n < 0 || (n > 0 && !p)) { c.errors.Record(0x0501); return; }
     GLuint bound = 0;
     c.state.GetShadow(0x825A /*PROGRAM_PIPELINE_BINDING*/, &bound, 4);
     bool unbind = false;

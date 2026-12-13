@@ -192,6 +192,8 @@ struct GsDrawBuffers {
 
 // Sinh MSL passthrough vertex (đọc buffer GS output → trả varying cho FS).
 // `fsFields` = các field FS cần, đã gán location GL (link path gán).
+// gl_Position trong buffer GS output là GL clip-space [-w,w]; passthrough
+// đổi z sang Metal [0,w] đúng một lần tại output cuối (xem implementation).
 std::string BuildGeometryPassthroughMsl(const GsTranslation& gs,
                                         const std::vector<GsFsField>& fsFields);
 

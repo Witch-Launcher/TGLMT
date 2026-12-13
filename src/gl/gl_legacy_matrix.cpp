@@ -230,6 +230,13 @@ void glTranslatef(GLfloat x, GLfloat y, GLfloat z) {
     if (LegacyCheckBeginEndAllowed(c, "glTranslatef")) return;
     MatrixStack* s = StackForMode(c.legacy.matrixMode);
     if (!s) { c.errors.Record(0x0500); return; }
+    // Display list: không có op Translate riêng trong LegacyDisplayList ⇒
+    // ghi như MultMatrix(ma trận tịnh tiến) — replay áp đúng phép biến đổi;
+    // GL_COMPILE ⇒ LegacyRecord* trả true ⇒ chỉ ghi, không thực thi.
+    {
+        GLMatrix tmp; tmp.LoadIdentity(); tmp.Translate(x, y, z);
+        if (LegacyRecordMultMatrix(tmp.m, false)) return;
+    }
     s->top().Translate(x, y, z);
 }
 void glTranslated(GLdouble x, GLdouble y, GLdouble z) {
@@ -248,11 +255,12 @@ void glTranslatedv(const GLdouble* v) {
 void glScalef(GLfloat x, GLfloat y, GLfloat z) {
     Context& c = Context::Current();
     if (LegacyCheckBeginEndAllowed(c, "glScalef")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glTranslatedv")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glTranslatefv")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glTranslated")) return;
     MatrixStack* s = StackForMode(c.legacy.matrixMode);
     if (!s) { c.errors.Record(0x0500); return; }
+    {   // Display list: ghi như MultMatrix(ma trận scale) — xem glTranslatef.
+        GLMatrix tmp; tmp.LoadIdentity(); tmp.Scale(x, y, z);
+        if (LegacyRecordMultMatrix(tmp.m, false)) return;
+    }
     s->top().Scale(x, y, z);
 }
 void glScaled(GLdouble x, GLdouble y, GLdouble z) {
@@ -271,11 +279,12 @@ void glScaledv(const GLdouble* v) {
 void glRotatef(GLfloat angle, GLfloat x, GLfloat y, GLfloat z) {
     Context& c = Context::Current();
     if (LegacyCheckBeginEndAllowed(c, "glRotatef")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glScaledv")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glScalefv")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glScaled")) return;
     MatrixStack* s = StackForMode(c.legacy.matrixMode);
     if (!s) { c.errors.Record(0x0500); return; }
+    {   // Display list: ghi như MultMatrix(ma trận xoay) — xem glTranslatef.
+        GLMatrix tmp; tmp.LoadIdentity(); tmp.Rotate(angle, x, y, z);
+        if (LegacyRecordMultMatrix(tmp.m, false)) return;
+    }
     s->top().Rotate(angle, x, y, z);
 }
 void glRotated(GLdouble angle, GLdouble x, GLdouble y, GLdouble z) {
@@ -295,14 +304,15 @@ void glRotatedv(const GLdouble* v) {
 void glOrtho(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f) {
     Context& c = Context::Current();
     if (LegacyCheckBeginEndAllowed(c, "glOrtho")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glRotatedv")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glRotatefv")) return;
-    if (LegacyCheckBeginEndAllowed(c, "glRotated")) return;
     if (c.legacy.matrixMode != 0x1701 /*GL_PROJECTION*/) {
         c.errors.Record(0x0502);  // INVALID_OPERATION
         return;
     }
     if (l == r || b == t || n == f) { c.errors.Record(0x0501); return; }  // INVALID_VALUE
+    {   // Display list: ghi như MultMatrix(ma trận ortho) — xem glTranslatef.
+        GLMatrix tmp; tmp.LoadIdentity(); tmp.Ortho(l, r, b, t, n, f);
+        if (LegacyRecordMultMatrix(tmp.m, false)) return;
+    }
     c.legacy.projection.top().Ortho(l, r, b, t, n, f);
 }
 void glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdouble f) {
@@ -314,6 +324,10 @@ void glFrustum(GLdouble l, GLdouble r, GLdouble b, GLdouble t, GLdouble n, GLdou
     }
     if (l == r || b == t || n == f) { c.errors.Record(0x0501); return; }
     if (n <= 0.0 || f <= 0.0) { c.errors.Record(0x0501); return; }
+    {   // Display list: ghi như MultMatrix(ma trận frustum) — xem glTranslatef.
+        GLMatrix tmp; tmp.LoadIdentity(); tmp.Frustum(l, r, b, t, n, f);
+        if (LegacyRecordMultMatrix(tmp.m, false)) return;
+    }
     c.legacy.projection.top().Frustum(l, r, b, t, n, f);
 }
 

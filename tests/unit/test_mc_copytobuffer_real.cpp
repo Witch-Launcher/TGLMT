@@ -133,7 +133,7 @@ int main() {
     glGenBuffers(1, &pbo);
     glBindBuffer(0x88EB /*PIXEL_PACK*/, pbo);
     std::vector<uint8_t> zero(NEED, 0);
-    glBufferData(0x88EB, (GLsizeiptr)NEED, zero.data(), 0x88E8 /*STREAM_READ*/);
+    glBufferData(0x88EB, (GLsizeiptr)NEED, zero.data(), 0x88E8 /*GL_DYNAMIC_DRAW (bản cũ ghi STREAM_READ=0x88E1)*/);
     Check(glGetError() == 0, "pbo data");
 
     // Đúng thứ tự vanilla: bind READ → attach đã làm ở trên, set PACK_ROW_LENGTH

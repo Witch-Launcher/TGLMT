@@ -92,7 +92,7 @@ int main() {
         GLuint fboD = 0;
         glGenFramebuffers(1, &fboD);
         glBindFramebuffer(0x8CA9 /*DRAW_FRAMEBUFFER*/, fboD);
-        GLuint depthTex = MakeTex2D(8, 8, 0x81A5 /*DEPTH_COMPONENT24*/);
+        GLuint depthTex = MakeTex2D(8, 8, 0x81A6 /*GL_DEPTH_COMPONENT24 (bản cũ ghi 0x81A5=...16)*/);
         glFramebufferTexture2D(0x8D40, 0x8D00 /*DEPTH_ATTACHMENT*/, 0x0DE1, depthTex, 0);
         Check(glCheckFramebufferStatus(0x8D40) == 0x8CD5,
               "depth-only FBO (draw buffer mặc định trống) → COMPLETE");
@@ -177,8 +177,11 @@ int main() {
         Check(glGetError() == 0, "named draw buffer id 0 → default FB, OK");
         glNamedFramebufferDrawBuffers(0, 1, (const GLenum[]){0x0402 /*BACK_LEFT*/});
         Check(glGetError() == 0, "named drawBuffers id 0 → default FB, OK");
+        // GL 4.5+ §17.4.1: BACK trong bufs hợp lệ trên default FB khi n==1
+        // (n!=1 → INVALID_OPERATION, đã kiểm ở nhánh FBO phía trên). Bản cũ
+        // khoá hành vi tiền-4.5 (chối cả n==1).
         glDrawBuffers(1, (const GLenum[]){0x0405 /*BACK*/});
-        Check(glGetError() == 0x0502, "default FB + BACK trong DrawBuffers → INVALID_OPERATION");
+        Check(glGetError() == 0, "default FB + BACK trong DrawBuffers (n=1) → OK (GL 4.5+)");
         glDrawBuffers(1, (const GLenum[]){0x0402 /*BACK_LEFT*/});
         Check(glGetError() == 0, "default FB + BACK_LEFT trong DrawBuffers → OK");
         glDrawBuffer(0x0405 /*BACK*/); // restore default FB

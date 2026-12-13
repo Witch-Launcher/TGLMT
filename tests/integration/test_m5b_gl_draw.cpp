@@ -28,7 +28,7 @@ static const char* kFS =
 int main() {
     tglmt::Context ctx("apple");
     tglmt::Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_m5b_gl_draw SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_m5b_gl_draw SKIP: no MTL device\n"); return 77; }
     using namespace tglmt::gl;
     // Default target như shell app làm (offscreen 64x64)
     auto target = ctx.device->makeRenderTarget(64, 64, tglmt::metal::PixelFormat::RGBA8Unorm);

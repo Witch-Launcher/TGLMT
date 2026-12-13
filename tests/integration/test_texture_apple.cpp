@@ -23,9 +23,9 @@ static std::string FindMSL() {
 int main() {
     using namespace tglmt::metal;
     auto dev = CreateDevice("apple");
-    if (!dev || dev->isNull()) { printf("test_texture_apple SKIP: no MTL device\n"); return 0; }
+    if (!dev || dev->isNull()) { printf("test_texture_apple SKIP: no MTL device\n"); return 77; }
     std::string msl = FindMSL();
-    if (msl.empty()) { printf("test_texture_apple SKIP: shader not found\n"); return 0; }
+    if (msl.empty()) { printf("test_texture_apple SKIP: shader not found\n"); return 77; }
     std::string err;
     auto lib = dev->compileLibrary(msl, err);
     if (!lib) { printf("test_texture_apple FAIL: compile: %s\n", err.c_str()); return 1; }

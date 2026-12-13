@@ -149,14 +149,17 @@ def src_defs():
 
 
 def c_exported_names():
-    """Tên đã có extern "C" trong gl_c_exports.cpp (core 4.6 + BONUS) → không
-    sinh lại (tránh duplicate symbol). Parse file generated, không hardcode."""
+    """Tên đã CÓ ĐỊNH NGHĨA extern "C" trong gl_c_exports.cpp (core 4.6 + BONUS
+    wrappers) → không sinh lại (tránh duplicate symbol). Chỉ tính dòng ĐỊNH
+    NGHĨA (kết thúc bằng '{'), KHÔNG tính khối forward-declaration của các
+    ext_sigs ở đầu file: khai báo chỉ để bảng proc lấy địa chỉ, không phải
+    định nghĩa — trước đây tính cả khai báo khiến ~520 ext alias bị bỏ qua
+    và thành undefined symbol. Parse file generated, không hardcode."""
     out = set()
     f = SRC / "gl_c_exports.cpp"
     if f.exists():
-        for m in re.finditer(r'^extern "C"|^(?:\w[\w ]*?)\b(gl[A-Za-z0-9_]+)\s*\(', f.read_text(), re.M):
-            if m.group(1):
-                out.add(m.group(1))
+        for m in re.finditer(r'^(?:[\w\* ]+?)\b(gl[A-Za-z0-9_]+)\s*\([^;{}]*\)\s*\{', f.read_text(), re.M):
+            out.add(m.group(1))
     return out
 
 
@@ -273,6 +276,33 @@ def main():
     # Đây là lý do P3 cần file này: 5 ext đang advertise nhưng hàm ARB/EXT của
     # chúng KHÔNG có symbol (glSpecializeShaderARB=0) → code check ext rồi gọi
     # sẽ null. Sinh extern "C" forward làm alias resolvable.
+    # fn -> các extension (gl.xml <extension>) liệt kê hàm này. Dùng cho
+    # guard runtime (chỉ chạy khi extension được advertise cho context hiện
+    # tại) và bảng kExtAliasTable cho tglmtGetProcAddress tra cứu.
+    fn_exts = {}
+    for f, _b, _n in forward:
+        fn_exts.setdefault(f, set()).add(_n)
+    for f, _n in native:
+        fn_exts.setdefault(f, set()).add(_n)
+
+    def guard(f, ret_e, base=None):
+        """Câu lệnh guard đầu mỗi wrapper: chưa có context ⇒ không thực thi;
+        extension không advertise ⇒ INVALID_OPERATION + không thực thi.
+        Ngoại lệ: nếu hàm lõi đích có trong context hiện tại (extension đã
+        lên core, vd glSampleCoverageARB→glSampleCoverage core từ GL 1.3 mà
+        GL_ARB_multisample không còn được liệt kê ở Core 4.6) thì cho qua."""
+        ret0 = "return;" if ret_e == "void" else f"return ({ret_e})0;"
+        exts = sorted(fn_exts.get(f, ()))
+        g = f"if (!tglmt::Context::CurrentPtr()) {{ {ret0} }}\n"
+        if exts:
+            cond = " && ".join(
+                f'!tglmt::tglmt_extension_advertised("{e}")' for e in exts)
+            if base:
+                cond += f' && !tglmt::CoreFnAvailable("{base}")'
+            g += (f"if ({cond}) {{ tglmt::Context::CurrentPtr()->errors.Record(0x0502); "
+                  f"{ret0} }}\n")
+        return g
+
     seen = set()
     with open(OUT, "w") as fp:
         fp.write("// AUTO-GENERATED bởi tools/gen_ext_aliases.py — KHÔNG SỬA TAY.\n")
@@ -280,7 +310,10 @@ def main():
         fp.write("// Chỉ sinh khi chữ ký khớp (gl.xml ↔ gl.xml, hoặc parse từ src/gl).\n")
         fp.write('// LWJGL dlsym("glXxxARB") thấy symbol này khi extension được advertise.\n')
         fp.write('#include "tglmt/gl46.h"\n')
+        fp.write('#include "tglmt/Context.h"\n')
         fp.write("using namespace tglmt;\n")
+        fp.write("namespace tglmt { bool tglmt_extension_advertised(const char*); }\n")
+        fp.write("namespace tglmt { bool CoreFnAvailable(const char*); }\n")
         fp.write("namespace tglmt { namespace gl {\n")
         # forward decl cho mọi hàm đích (an toàn dù đã có trong gl46.h)
         for f, b, _ in forward:
@@ -303,7 +336,7 @@ def main():
             args = ", ".join(f"{t} a{i}" for i, t in enumerate(params_e)) if params_e else "void"
             call = ", ".join(f"a{i}" for i in range(len(params_e)))
             kw = "return " if ret_e != "void" else ""
-            fp.write(f"{ret_e} {f}({args}) {{ {kw}tglmt::gl::{b}({call}); }}\n")
+            fp.write(f"{ret_e} {f}({args}) {{\n{guard(f, ret_e, b)}{kw}tglmt::gl::{b}({call}); }}\n")
         for f, _ in native:
             if f in seen:
                 continue
@@ -314,8 +347,20 @@ def main():
             args = ", ".join(f"{t} a{i}" for i, t in enumerate(params_e)) if params_e else "void"
             call = ", ".join(f"a{i}" for i in range(len(params_e)))
             kw = "return " if ret_e != "void" else ""
-            fp.write(f"{ret_e} {f}({args}) {{ {kw}tglmt::gl::{f}({call}); }}\n")
+            fp.write(f"{ret_e} {f}({args}) {{\n{guard(f, ret_e, f)}{kw}tglmt::gl::{f}({call}); }}\n")
         fp.write("} // extern \"C\"\n")
+        # Bảng fn -> extension + con trỏ hàm, cho tglmtGetProcAddress
+        # (gl_context_api.cpp) quyết định trả con trỏ hay nullptr. Sắp xếp
+        # theo (fn, ext) để tra cứu nhị phân theo tên hàm.
+        entries = sorted((f, e) for f, es in fn_exts.items() for e in es)
+        fp.write("\nnamespace tglmt {\n")
+        fp.write("struct ExtAliasEntry { const char* fn; const char* ext; void* ptr; };\n")
+        fp.write("extern const ExtAliasEntry kExtAliasTable[] = {\n")
+        for f, e in entries:
+            fp.write('    {"%s", "%s", reinterpret_cast<void*>(&%s)},\n' % (f, e, f))
+        fp.write("};\n")
+        fp.write(f"extern const unsigned int kExtAliasCount = {len(entries)}u;\n")
+        fp.write("} // namespace tglmt\n")
     print(f"\nWrote {OUT}: {len(seen)} functions (extern \"C\", "
           f"{len(forward)} alias + {len(native)} native).")
     return 0

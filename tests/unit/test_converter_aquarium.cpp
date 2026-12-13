@@ -2,12 +2,12 @@
 // Không cần GPU: assert convert ok + metal -c biên dịch được + varyings 2 stage
 // khớp nhau (tên/location/type) + uniform layout sanity. Thiếu tool → SKIP phần đó.
 #include "tglmt/GLSLConverter.h"
-#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 
 static std::string ShaderDir() {
     const char* cands[] = {"apps/aquarium/shaders", "../apps/aquarium/shaders",
@@ -31,7 +31,7 @@ static bool Run(const std::string& cmd) { return system(cmd.c_str()) == 0; }
 int main() {
     using namespace tglmt;
     std::string dir = ShaderDir();
-    if (dir.empty()) { printf("test_converter_aquarium SKIP: shaders not found\n"); return 0; }
+    if (dir.empty()) { printf("test_converter_aquarium SKIP: shaders not found\n"); return 77; }
     const char* pairs[7][2] = {{"fish.vert", "fish.frag"}, {"water.vert", "water.frag"},
                                {"sand.vert", "sand.frag"}, {"plant.vert", "plant.frag"},
                                {"bubble.vert", "bubble.frag"}, {"bg.vert", "bg.frag"},
@@ -42,9 +42,10 @@ int main() {
         // `metal -c` khi đó fail MỌI input (kể cả MSL đúng) → FAIL oan.
         // Probe bằng snippet tầm thường; fail → SKIP phần metal -c (trung thực).
         // (Gặp 2026-10-15: metal Analyses fail, runtime compileLibrary vẫn OK.)
-        { std::ofstream f("/tmp/tglmt-conv-toolchain-check.metal");
+        const std::string tcBase = "/tmp/tglmt-conv-toolchain-check-" + std::to_string((long)getpid());
+        { std::ofstream f(tcBase + ".metal");
           f << "#include <metal_stdlib>\nusing namespace metal;\nkernel void tglmt_toolchain_probe(){}\n"; }
-        if (!Run("xcrun -sdk macosx metal -c /tmp/tglmt-conv-toolchain-check.metal -o /tmp/tglmt-conv-toolchain-check.air >/dev/null 2>&1"))
+        if (!Run("xcrun -sdk macosx metal -c " + tcBase + ".metal -o " + tcBase + ".air >/dev/null 2>&1"))
             haveMetal = false;
     }
     for (auto& pr : pairs) {
@@ -66,7 +67,11 @@ int main() {
         // uniform layout sanity: offsets tăng dần, trong buffer
         for (auto& u : vr.uniforms) {
             if (u.glslType == "sampler2D") continue;
-            assert(u.uniformOffset + u.uniformSize <= vr.uniformBufferSize);
+            if (u.uniformOffset + u.uniformSize > vr.uniformBufferSize) {
+                printf("FAIL uniform layout %s: offset %zu + size %zu > buffer %zu\n",
+                       u.name.c_str(), u.uniformOffset, u.uniformSize, vr.uniformBufferSize);
+                return 1;
+            }
         }
         if (haveMetal) {
             // Ghi và biên dịch CÙNG một đường dẫn. Trước đây file ghi là
@@ -74,7 +79,7 @@ int main() {
             // .msl là linker input, exit 0, KHÔNG sinh .air ⇒ gate "Metal
             // compiler chấp nhận MSL" KHÔNG BAO GIỜ chạy (và trên máy sạch
             // thì `metal -c file.msl` trả về 1 ⇒ test fail ngẫu nhiên).
-            std::string base = std::string("/tmp/tglmt-conv-") + pr[0];
+            std::string base = "/tmp/tglmt-conv-" + std::to_string((long)getpid()) + "-" + pr[0];
             { std::ofstream f(base + ".metal"); f << vr.msl; }
             { std::ofstream f(base + ".frag.metal"); f << fr.msl; }
             auto compileCheck = [&](const std::string& src, const std::string& air,
@@ -99,7 +104,10 @@ int main() {
         printf("ok %s + %s (vsUB=%zu fsUB=%zu)\n", pr[0], pr[1], vr.uniformBufferSize,
                fr.uniformBufferSize);
     }
-    if (!haveMetal) printf("(metal compiler missing/broken: compile-check skipped)\n");
-    printf("test_converter_aquarium PASS (12/14 stages)\n");
+    if (!haveMetal) {
+        printf("test_converter_aquarium SKIP: thiếu Metal toolchain (convert-only chưa đủ chuẩn test này)\n");
+        return 77;
+    }
+    printf("test_converter_aquarium PASS (%d/14 stages)\n", (int)(sizeof(pairs) / sizeof(pairs[0])) * 2);
     return 0;
 }

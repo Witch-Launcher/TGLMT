@@ -80,7 +80,7 @@ static bool checkPx(const unsigned char* p, int r, int g, int b, int tol) {
 
 int main() {
     auto dev = CreateDevice("apple");
-    if (!dev || dev->isNull()) { printf("test_texel_fetch_apple SKIP: no MTL device\n"); return 0; }
+    if (!dev || dev->isNull()) { printf("test_texel_fetch_apple SKIP: no MTL device\n"); return 77; }
     std::string err;
     auto lib = dev->compileLibrary(kMSL, err);
     if (!lib) { printf("test_texel_fetch_apple FAIL: compile: %s\n", err.c_str()); return 1; }

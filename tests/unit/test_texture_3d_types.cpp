@@ -35,7 +35,7 @@ int main() {
     glBindTexture(0x806F, us);
     std::vector<unsigned char> ussrc(2 * 2 * 2 * 2);
     for (size_t i = 0; i < ussrc.size(); ++i) ussrc[i] = (unsigned char)(255 - i);
-    glTexImage3D(0x806F, 0, 0x822E /*R16UI*/, 2, 2, 2, 0,
+    glTexImage3D(0x806F, 0, 0x8234 /*GL_R16UI (bản cũ ghi 0x822E=GL_R32F)*/, 2, 2, 2, 0,
                  0x1903 /*RED*/, 0x1403 /*UNSIGNED_SHORT*/, ussrc.data());
     Check(glGetError() == 0, "R16UI/USHORT upload no error");
     auto& tu = ctx.textures[us];
@@ -47,9 +47,12 @@ int main() {
     glBindTexture(0x806F, dbl);
     std::vector<unsigned char> dsrc(2 * 2 * 2 * 8);
     for (size_t i = 0; i < dsrc.size(); ++i) dsrc[i] = (unsigned char)(i * 3 + 1);
-    glTexImage3D(0x806F, 0, 0x822F /*R32F*/, 2, 2, 2, 0,
+    // Registry không có sized-format R64F: đường DOUBLE đi bằng base format
+    // GL_RED + type DOUBLE (component 8 byte). Bản cũ ghi 0x822F (GL_RG16F,
+    // 2 component) dưới nhãn R32F.
+    glTexImage3D(0x806F, 0, 0x1903 /*GL_RED*/, 2, 2, 2, 0,
                  0x1903 /*RED*/, 0x140A /*DOUBLE*/, dsrc.data());
-    Check(glGetError() == 0, "R32F/DOUBLE upload no error");
+    Check(glGetError() == 0, "RED/DOUBLE upload no error");
     auto& td = ctx.textures[dbl];
     Check(td.pixels.size() == dsrc.size(), "DOUBLE shadow đủ 8 byte/component");
 

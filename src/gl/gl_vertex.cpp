@@ -8,16 +8,19 @@ using namespace tglmt;
 namespace tglmt::gl {
 void glGenVertexArrays(GLsizei n, GLuint* a) {
     Context& c = Context::Current();
+    if (n < 0 || (n > 0 && !a)) { c.errors.Record(0x0501); return; }
     c.registry.Gen(ObjectKind::VertexArray, n, a);
     for (GLsizei i = 0; i < n; ++i) { VertexArrayObject v; v.id = a[i]; c.vaos[a[i]] = v; }
 }
 void glCreateVertexArrays(GLsizei n, GLuint* a) {
     Context& c = Context::Current();
+    if (n < 0 || (n > 0 && !a)) { c.errors.Record(0x0501); return; }
     c.registry.Create(ObjectKind::VertexArray, n, a);
     for (GLsizei i = 0; i < n; ++i) { VertexArrayObject v; v.id = a[i]; c.vaos[a[i]] = v; }
 }
 void glDeleteVertexArrays(GLsizei n, const GLuint* a) {
     Context& c = Context::Current();
+    if (n < 0 || (n > 0 && !a)) { c.errors.Record(0x0501); return; }
     c.registry.Delete(ObjectKind::VertexArray, n, a);
     for (GLsizei i = 0; i < n; ++i) {
         // GL 4.6 §10.3.1: VAO đang bind bị xoá → binding về 0 (default VAO).

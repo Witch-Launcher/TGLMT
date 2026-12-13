@@ -40,6 +40,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace tglmt;
@@ -64,8 +65,9 @@ bool Has(const std::string& s, const char* needle) {
 bool MetalCompiles(const std::string& msl, std::string* err) {
     if (std::system("xcrun -sdk macosx metal --version >/dev/null 2>&1") != 0)
         return true;  // không có compiler ⇒ bỏ qua (không tạo pass giả)
-    const char* path = "/tmp/tglmt_final_check.metal";
-    FILE* f = fopen(path, "wb");
+    const std::string path =
+        "/tmp/tglmt_final_check-" + std::to_string((long)getpid()) + ".metal";
+    FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;
     fputs(msl.c_str(), f);
     fclose(f);

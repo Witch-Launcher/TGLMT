@@ -47,9 +47,9 @@ static uint8_t Expect(uint32_t op, uint8_t s, uint8_t d) {
 int main() {
     using namespace tglmt::metal;
     auto dev = CreateDevice("apple");
-    if (!dev || dev->isNull()) { printf("test_rop_apple SKIP: no MTL device\n"); return 0; }
+    if (!dev || dev->isNull()) { printf("test_rop_apple SKIP: no MTL device\n"); return 77; }
     std::string msl = FindMSL();
-    if (msl.empty()) { printf("test_rop_apple SKIP: rop.metal not found\n"); return 0; }
+    if (msl.empty()) { printf("test_rop_apple SKIP: rop.metal not found\n"); return 77; }
     std::string err;
     auto lib = dev->compileLibrary(msl, err);
     if (!lib) { printf("test_rop_apple FAIL: compile: %s\n", err.c_str()); return 1; }

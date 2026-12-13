@@ -99,14 +99,14 @@ int main() {
 
     if (!hasGPU) {
         printf("test_mc_binding_apple SKIP pixel (no MTL device)\n");
-        return 0;
+        return 77;
     }
 
     // ---- Lớp 2: pixel (Apple backend, shader gui vanilla thật) ----
     fs::path root = TGLMT_CORPUS_DIR;
     if (!fs::exists(root)) {
         printf("test_mc_binding_apple SKIP: thieu corpus %s\n", root.string().c_str());
-        return 0;
+        return 77;
     }
     auto target = ctx.device->makeRenderTarget(256, 256, metal::PixelFormat::RGBA8Unorm);
     if (!target) {

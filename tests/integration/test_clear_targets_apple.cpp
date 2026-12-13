@@ -71,7 +71,7 @@ int main() {
     bool hasGPU = !ctx.device->isNull();
     if (!hasGPU) {
         printf("test_clear_targets_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
 
     GLuint fboA = MakeFBO(/*wantDepth=*/true);

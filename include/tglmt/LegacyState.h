@@ -513,7 +513,7 @@ struct LegacyState {
         // INVALID_OPERATION khi tràn.
         GLsizei selectUsed = 0;
         GLsizei feedbackUsed = 0;
-        LegacySelection() { nameStack.push_back(0); }
+        LegacySelection() = default; // name stack rỗng thật (spec: depth khởi tạo 0)
     };
     LegacySelection selection;
 

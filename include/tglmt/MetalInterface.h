@@ -142,6 +142,7 @@ struct SamplerDesc {
     uint32_t magFilter = 0x2601; // GL_LINEAR
     uint32_t sWrap = 0x2901;     // GL_REPEAT
     uint32_t tWrap = 0x2901;     // GL_REPEAT
+    uint32_t rWrap = 0x2901;     // GL_TEXTURE_WRAP_R
     float maxAniso = 1.0f;
     // noMip=true: texture chỉ có 1 level → tắt lọc mip (NotMipmapped) để
     // A11 không fetch LOD>0 (fault/đen). Đúng cho mọi texture UI 1-level.
@@ -204,6 +205,7 @@ struct PipelineOpts {
     // stencil đều phải là Depth32Float_Stencil8.
     PixelFormat depthFmt = PixelFormat::Invalid;
     uint32_t samples = 1;            // rasterSampleCount (MSAA target)
+    bool alphaToCoverageEnabled = false; // GL_SAMPLE_ALPHA_TO_COVERAGE
     // MRT: số color attachment (draw slot) pipeline ghi. Slot không ghi
     // (GL_NONE / không có texture) → colorFmts[i] = Invalid (Metal cho phép slot
     // rỗng giữa các attachment có format).
@@ -512,6 +514,9 @@ public:
     virtual ~IDevice() = default;
     virtual std::string name() const = 0;
     virtual bool isNull() const = 0;
+    // Serial ổn định theo từng device object (phân biệt device trong cache
+    // key phía GL). Apple: bộ đếm toàn cục tăng mỗi lần tạo device; Null: 1.
+    virtual uint64_t deviceSerial() const { return 0; }
     // Bộ nhớ process còn dùng được (iOS: os_proc_available_memory). (size_t)-1 =
     // backend không biết. Context dùng để trim shadow CPU trước alloc lớn thay vì
     // để Jetsam giết app (iPhone 8 Plus, limit ~2.1GB).
@@ -587,11 +592,14 @@ public:
     }
     virtual std::shared_ptr<IEncoder> makeEncoder() = 0;
     virtual void commitAndWait() = 0;
-    // Apple: trỏ 2 con trỏ đếm command buffer đã commit / đã execute xong
-    // (addCompletedHandler). Context dùng để biết còn bao nhiêu frame đang bay
-    // mà KHÔNG cần commitAndWait mỗi frame (giữ pipelining + giảm latency).
-    virtual void setCommandBufferCounters(std::atomic<uint64_t>* committed,
-                                           std::atomic<uint64_t>* completed) {
+    // Apple: 2 bộ đếm command buffer đã commit / đã execute xong
+    // (addCompletedHandler), giữ bằng shared_ptr để handler capture theo
+    // giá trị và sống lâu hơn cả device lẫn Context tạm. Context dùng để
+    // biết còn bao nhiêu frame đang bay mà KHÔNG cần commitAndWait mỗi
+    // frame (giữ pipelining + giảm latency).
+    virtual void setCommandBufferCounters(
+            std::shared_ptr<std::atomic<uint64_t>> committed,
+            std::shared_ptr<std::atomic<uint64_t>> completed) {
         (void)committed; (void)completed;
     }
     // p6: CB đã commit nhưng chưa chắc GPU xong. Context dùng để chờ ĐÚNG CB CŨ

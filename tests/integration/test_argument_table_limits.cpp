@@ -64,11 +64,11 @@ static bool Link(int samplerCount, std::string* log) {
     return ok != 0;
 }
 
-int main() {
-    Context ctx("null");
+static void Run(Context& ctx, const char* backend) {
     Context::MakeCurrent(&ctx);
+    printf("[%s]\n", backend);
 
-    // Boundary: 16 sampler vẫn link được (chưa chạm Metal compile trên Null).
+    // Boundary: 16 sampler vẫn link được (Metal compile nếu có device).
     std::string log;
     TGLMT_CHECK(Link(16, &log), "16 sampler phải link được");
     if (!log.empty()) printf("16 sampler infoLog: %s\n", log.c_str());
@@ -117,6 +117,20 @@ int main() {
     glGetIntegerv(GL_MAX_TEXTURE_IMAGE_UNITS, &maxTex);
     TGLMT_CHECK(maxTex == kMetalMaxSamplersPerStage,
                 "MAX_TEXTURE_IMAGE_UNITS phải phản ánh sampler table 16");
+}
 
+int main() {
+    {
+        Context ctx("null");
+        Run(ctx, "null");
+    }
+    {
+        Context ctx("apple");
+        if (!ctx.device || ctx.device->isNull()) {
+            printf("[apple] SKIP: no MTL device\n");
+        } else {
+            Run(ctx, "apple");
+        }
+    }
     return TGLMT_RESULT;
 }

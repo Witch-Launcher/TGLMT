@@ -30,6 +30,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <unistd.h>
 #include <vector>
 
 using namespace tglmt;
@@ -87,11 +88,17 @@ int LocnOf(const std::string& structBody, const char* name) {
     return v;
 }
 
+static bool gMetalToolMissing = false;
+
 // Biên dịch MSL NGUYÊN (chưa remap location tạm) bằng compiler Metal thật.
 bool MetalCompilesRaw(const std::string& msl, std::string* err) {
-    if (std::system("xcrun -sdk macosx metal --version >/dev/null 2>&1") != 0) return true;  // không có compiler ⇒ bỏ qua
-    const char* path = "/tmp/tglmt_legacy_raw.metal";
-    FILE* f = fopen(path, "wb");
+    if (std::system("xcrun -sdk macosx metal --version >/dev/null 2>&1") != 0) {
+        gMetalToolMissing = true; // caller phải SKIP (77), không PASS trá hình
+        return true;
+    }
+    const std::string path =
+        "/tmp/tglmt_legacy_raw-" + std::to_string((long)getpid()) + ".metal";
+    FILE* f = fopen(path.c_str(), "wb");
     if (!f) return false;
     fputs(msl.c_str(), f);
     fclose(f);
@@ -542,5 +549,9 @@ int main() {
     }
 
     printf("test_glsl_builtin_legacy: %d vong kiem tra Metal compile\n", metalChecked);
+    if (gMetalToolMissing && tglmt_test::Failures() == 0) {
+        printf("test_glsl_builtin_legacy SKIP: thiếu Metal toolchain\n");
+        return 77;
+    }
     return TGLMT_RESULT;
 }

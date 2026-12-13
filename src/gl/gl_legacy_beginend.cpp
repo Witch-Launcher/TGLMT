@@ -96,6 +96,14 @@ const char* const kForbidden[] = {
     // Raster
     "glClipPlane", "glAlphaFunc", "glPolygonMode", "glPolygonOffset",
     "glPointSize", "glLineStipple", "glPolygonStipple",
+    // §2.6.3 (bổ sung): pixel zoom/clear/hint/scissor/stencil-func đều không
+    // nằm trong danh sách được phép ⇒ cấm. Tên đầy đủ (kèm hậu tố 1D/2D/3D)
+    // vì NameIs chỉ khớp hậu tố kiểu thường (f/v/i/d...).
+    "glPixelZoom", "glClear", "glClearColor", "glClearDepth", "glClearStencil",
+    "glHint", "glScissor", "glStencilFunc", "glStencilOp", "glStencilMask",
+    "glTexImage1D", "glTexImage2D", "glTexImage3D",
+    "glTexSubImage1D", "glTexSubImage2D", "glTexSubImage3D",
+    "glBindBuffer", "glBindTexture",
     // Client state (spec: error optional — TGLMT sinh lỗi cho an toàn)
     "glEnableClientState", "glDisableClientState",
     "glPushClientAttrib", "glPopClientAttrib",

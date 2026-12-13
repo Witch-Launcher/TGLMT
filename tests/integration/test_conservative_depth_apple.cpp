@@ -41,7 +41,7 @@ static GLuint Make(const char* fs) {
 }
 int main() {
     Context ctx("apple"); Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_conservative_depth_apple SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_conservative_depth_apple SKIP: no MTL device\n"); return 77; }
     while (glGetError() != GL_NO_ERROR) {}
 
     GLint nExt = 0; glGetIntegerv(0x821D, &nExt);

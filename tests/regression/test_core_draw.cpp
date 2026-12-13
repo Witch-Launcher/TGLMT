@@ -121,12 +121,16 @@ bool TestDrawIndirect() {
         TGLMT_CHECK(t.indexed, "glDrawElementsIndirect phải indexed");
     }
 
-    // instanceCount = 0 → theo GL, vẽ 0 lần (không phải 1).
+    // instanceCount = 0 → theo GL hợp lệ và vẽ 0 lần (không phải 1, không lỗi):
+    // implementation bỏ qua tại EmitDraw sau khi validate.
     ArrCmd ac0 = {3, 0, 0, 0};
     ctx.device->clearTrace();
+    DrainErrors();
     glDrawArraysIndirect(GL_TRIANGLES, &ac0);
-    TGLMT_CHECK(ctx.device->drawTrace().size() == 1,
-                "instanceCount=0 vẫn phát 1 draw call với instanceCount=0");
+    TGLMT_CHECK(glGetError() == GL_NO_ERROR,
+                "instanceCount=0 hợp lệ, không sinh lỗi");
+    TGLMT_CHECK(ctx.device->drawTrace().size() == 0,
+                "instanceCount=0 không phát draw call nào");
 
     // --- command trong DRAW_INDIRECT_BUFFER (đường đúng của GL) ---
     GLuint dib = 0;
@@ -285,12 +289,16 @@ bool TestMultiDrawArraysIndirectCount() {
     TGLMT_CHECK(ctx.device->drawTrace().size() == 2,
                 "glMultiDrawArraysIndirectCount đọc drawcount từ PARAMETER_BUFFER");
 
-    // Không có PARAMETER_BUFFER → dùng maxdrawcount.
+    // Không có PARAMETER_BUFFER → GL_INVALID_OPERATION, không vẽ
+    // (spec ARB_indirect_parameters) — trước đây dùng maxdrawcount là sai.
     glBindBuffer(GL_PARAMETER_BUFFER, 0);
     ctx.device->clearTrace();
+    DrainErrors();
     glMultiDrawArraysIndirectCount(GL_TRIANGLES, (void*)0, 0, 2, 0);
-    TGLMT_CHECK(ctx.device->drawTrace().size() == 2,
-                "glMultiDrawArraysIndirectCount không có PARAMETER_BUFFER thì dùng maxdrawcount");
+    TGLMT_CHECK(FirstError() == GL_INVALID_OPERATION,
+                "glMultiDrawArraysIndirectCount không có PARAMETER_BUFFER ⇒ INVALID_OPERATION");
+    TGLMT_CHECK(ctx.device->drawTrace().size() == 0,
+                "glMultiDrawArraysIndirectCount thiếu PARAMETER_BUFFER không vẽ");
 
     // stride < 16 → INVALID_VALUE.
     DrainErrors();
@@ -438,8 +446,10 @@ int main() {
         tglmt::Context nullCtx("null");
         tglmt::Context::MakeCurrent(&nullCtx);
         if (!BuildProgram()) {
-            printf("SKIP: không dựng được program\n");
-            return 0;
+            // Program test tầm thường dựng không được = lỗi implementation,
+            // không phải thiếu môi trường → FAIL (trước đây nuốt thành SKIP 77).
+            printf("FAIL: không dựng được program test\n");
+            return 1;
         }
         BuildGeometry();
         const Case kCases[] = {

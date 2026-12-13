@@ -8,7 +8,17 @@
 #include "tglmt/GLSLToMSLSpirv.h"
 #include <cstdio>
 #include <cstdlib>
+#include <map>
+#include <utility>
+#include <vector>
 using namespace tglmt;
+
+namespace {
+// glSpecializeShader: ShaderObject (Context.h, ngoài write-scope của lần sửa
+// này) không có field lưu specialization constants, nên pending values giữ ở
+// đây theo shader id cho lần glCompileShader ngay sau đó (thread như context).
+thread_local std::map<GLuint, std::vector<std::pair<uint32_t, uint32_t>>> gPendingSpecs;
+} // namespace
 
 namespace tglmt::gl {
 GLuint glCreateShader(GLenum type) {
@@ -62,6 +72,17 @@ void glCompileShader(GLuint s) {
     auto it = c.shaders.find(s);
     if (it == c.shaders.end()) { c.errors.Record(0x0502); return; }
     if (it->second.source.empty()) { it->second.compiled = false; it->second.infoLog = "error: empty source"; return; }
+    // Rút pending specialization constants ngay từ đầu để mọi nhánh return
+    // sớm (ES/GS/unknown stage) đều đã tiêu thụ, không lưu lại cho lần compile sau.
+    std::vector<std::pair<uint32_t, uint32_t>> pendingSpec;
+    {
+        auto pit = gPendingSpecs.find(s);
+        if (pit != gPendingSpecs.end()) {
+            pendingSpec = pit->second;
+            gPendingSpecs.erase(pit);
+        }
+    }
+    const bool hasSpec = !pendingSpec.empty();
     uint32_t stage = it->second.type;
     // P6f: compute (0x91B9) → kernel. P-Tess T1: TCS (0x8E88) → kernel.
     // P-Tess T2: TES (0x8E87) → post-tessellation vertex. GS vẫn fail trung thực.
@@ -90,26 +111,96 @@ void glCompileShader(GLuint s) {
         return;
     }
     GLSLConvertResult r;
-    // D-014: VS/FS hiện đại (core ≥330), compute và tess đi glslang +
-    // SPIRV-Cross; legacy/compatibility/subroutine và tess ngoài subset raw
-    // quay về converter cũ. Compute/tess fallback nếu adapter raw lỗi; VS/FS
-    // lỗi shader thật không fallback.
+    // Routing (chốt với chủ sở hữu, thay substring-match cũ trên error text
+    // của glslang): PARSE #version/profile/subroutine từ source TRƯỚC khi gọi
+    // SPIRV — không bao giờ suy từ chuỗi lỗi của glslang/driver.
+    //   • GLSL ES (#version NNN es): ngoài phạm vi A5 => compile fail rõ,
+    //     không đi handmade.
+    //   • version <330 (kể cả không #version = mặc định 110), HOẶC profile
+    //     compatibility, HOẶC có khai báo `subroutine` => thẳng handmade.
+    //     (GLSL >=330 không ghi profile = core theo mặc định glslang.)
+    //   • Còn lại (core >=330): VS/FS SPIRV-only, lỗi là lỗi cứng — TUYỆT ĐỐI
+    //     không fallback handmade. TCS/TES/compute: adapter SPIRV-Cross còn
+    //     thiếu subset (gl_InstanceID trong tess, gl_in block...) ⇒ fallback
+    //     handmade CÓ LOG (thiết kế D-014); link ép cả chương trình về legacy
+    //     khi trộn ABI. Đây là rẽ nhánh theo STAGE + kết quả adapter, không
+    //     phải theo nội dung chuỗi lỗi.
+    //   • TGLMT_SPIRV_SHADER=0: opt-out tường minh về handmade + warning
+    //     stderr (không im lặng); build không có SPIRV cũng về handmade.
+    GlslSourceEnv env = DetectGlslSourceEnv(it->second.source);
+    if (env.isES) {
+        it->second.conv = GLSLConvertResult{};
+        it->second.msl.clear();
+        it->second.compiled = false;
+        it->second.infoLog = "error: GLSL ES (#version " + std::to_string(env.version) +
+                              " es) ngoài phạm vi — TGLMT chỉ hỗ trợ OpenGL Desktop (A5)";
+        return;
+    }
     const bool rawStage = (stage == 0x8B31 || stage == 0x8B30 || stage == 0x91B9 ||
                            stage == 0x8E88 || stage == 0x8E87);
     const char* off = getenv("TGLMT_SPIRV_SHADER");
-    const bool spirvEnabled =
-        GLSLSpirvPathAvailable() && rawStage && !(off && off[0] == '0');
-    if (spirvEnabled) {
+    const bool spirvOptOut = off && off[0] == '0';
+    if (spirvOptOut) {
+        fprintf(stderr,
+                "TGLMT: TGLMT_SPIRV_SHADER=0 — SPIR-V shader path bị tắt, dùng "
+                "handmade converter (hành vi opt-out tường minh)\n");
+    }
+    const bool spirvEnabled = GLSLSpirvPathAvailable() && rawStage && !spirvOptOut;
+    const bool legacyRoute = !env.hasVersion || env.version < 330 ||
+                             env.isCompatibility || env.hasSubroutine;
+    const bool useSpirv = spirvEnabled && !legacyRoute;
+    if (!useSpirv) {
+        if (hasSpec) {
+            it->second.conv = GLSLConvertResult{};
+            it->second.msl.clear();
+            it->second.compiled = false;
+            it->second.infoLog =
+                "error: glSpecializeShader chưa hỗ trợ trên handmade/legacy path "
+                "(specialization constants chỉ áp qua SPIRV core >=330)";
+            return;
+        }
+        if (spirvEnabled && legacyRoute && getenv("TGLMT_SPIRV_DEBUG")) {
+            fprintf(stderr,
+                    "TGLMT legacy route (stage 0x%X, version=%d compat=%d subroutine=%d): "
+                    "handmade converter\n",
+                    stage, env.version, env.isCompatibility ? 1 : 0,
+                    env.hasSubroutine ? 1 : 0);
+        }
+        r = ConvertGLSLtoMSL(it->second.source, stage);
+        if (!r.ok) {
+            it->second.conv = GLSLConvertResult{};
+            it->second.msl.clear();
+            it->second.compiled = false;
+            it->second.infoLog = "error: " + r.log;
+            return;
+        }
+    } else {
         std::string err;
-        bool spirvOk = ConvertGLSLtoMSLSpirv(it->second.source, stage, &r, &err);
+        bool spirvOk = ConvertGLSLtoMSLSpirv(it->second.source, stage, &r, &err,
+                                             hasSpec ? &pendingSpec : nullptr);
         if (!spirvOk) {
-            const bool legacyErr =
-                stage == 0x91B9 || stage == 0x8E88 || stage == 0x8E87 ||
-                err.find("version 330 or higher") != std::string::npos ||
-                err.find("compatibility profile") != std::string::npos ||
-                err.find("subroutine") != std::string::npos ||
-                err.find("atomic_uint binding is too large") != std::string::npos;
-            if (!legacyErr) {
+            // VS/FS core >=330: FAIL CỨNG, không fallback handmade — adapter
+            // lỗi phải lộ ra để sửa adapter, không che bằng converter cũ.
+            // TCS/TES/compute: SPIRV-Cross subset còn thiếu tính năng hợp lệ
+            // (gl_InstanceID trong tess, gl_in block...) mà handheld đã hỗ trợ
+            // (thiết kế D-014) ⇒ fallback handmade CÓ LOG; link sẽ ép cả
+            // chương trình về legacy khi trộn ABI (forceLegacyAll ở gl_program).
+            const bool tessOrCompute =
+                (stage == 0x8E88 || stage == 0x8E87 || stage == 0x91B9);
+            if (tessOrCompute && !hasSpec) {
+                r = ConvertGLSLtoMSL(it->second.source, stage);
+                if (!r.ok) {
+                    it->second.conv = GLSLConvertResult{};
+                    it->second.msl.clear();
+                    it->second.compiled = false;
+                    it->second.infoLog = "error: SPIR-V: " + err + "; legacy: " + r.log;
+                    return;
+                }
+                if (getenv("TGLMT_SPIRV_DEBUG")) {
+                    fprintf(stderr, "TGLMT legacy fallback (stage 0x%X): %s\n", stage,
+                            err.c_str());
+                }
+            } else {
                 it->second.conv = GLSLConvertResult{};
                 it->second.msl.clear();
                 it->second.compiled = false;
@@ -120,28 +211,6 @@ void glCompileShader(GLuint s) {
                 }
                 return;
             }
-            r = ConvertGLSLtoMSL(it->second.source, stage);
-            if (!r.ok) {
-                it->second.conv = GLSLConvertResult{};
-                it->second.msl.clear();
-                it->second.compiled = false;
-                it->second.infoLog = "error: SPIR-V: " + err + "; legacy: " + r.log;
-                return;
-            }
-            if (getenv("TGLMT_SPIRV_DEBUG")) {
-                fprintf(stderr, "TGLMT legacy fallback (stage 0x%X): %s\n", stage,
-                        err.c_str());
-            }
-        }
-    } else {
-        // Compute/tess, legacy build hoặc TGLMT_SPIRV_SHADER=0: converter cũ.
-        r = ConvertGLSLtoMSL(it->second.source, stage);
-        if (!r.ok) {
-            it->second.conv = GLSLConvertResult{};
-            it->second.msl.clear();
-            it->second.compiled = false;
-            it->second.infoLog = "error: " + r.log;
-            return;
         }
     }
     it->second.conv = r;
@@ -158,8 +227,36 @@ void glGetShaderSource(GLuint s, GLsizei n, GLsizei* l, GLchar* src) {
     if (l) *l = (GLsizei)k;
 }
 void glSpecializeShader(GLuint s, const GLchar* pEntry, GLuint n, const GLuint* idx, const GLuint* val) {
-    // GL 4.6 + ARB_gl_spirv: entry-point specialization cho SPIR-V. TGLMT: lưu + recompile MSL.
-    (void)pEntry; (void)n; (void)idx; (void)val;
+    // GL 4.6 + ARB_gl_spirv: specialization cho SPIR-V. ShaderObject không có
+    // field lưu pending values (Context.h ngoài write-scope) nên giữ ở
+    // gPendingSpecs (đầu file) cho glCompileShader ngay sau dùng rồi xoá.
+    // n==0: compile lại như cũ (test hiện có dùng dạng này).
+    // n>0: áp qua SPIRV-Cross get_constant trong adapter nếu đi đường SPIRV
+    // core>=330; đi handmade/legacy/GS thì glCompileShader đánh dấu
+    // compiled=false + infoLog rõ thay vì compile nguyên bản lặng.
+    (void)pEntry; // entry point cố định "main" như toàn đường biên dịch hiện tại
+    Context& c = Context::Current();
+    auto it = c.shaders.find(s);
+    if (it == c.shaders.end()) { c.errors.Record(0x0502); return; }
+    if (n == 0) {
+        glCompileShader(s);
+        return;
+    }
+    if (!idx || !val) {
+        it->second.compiled = false;
+        it->second.infoLog =
+            "error: glSpecializeShader: mảng constant index/value là NULL với n>0";
+        return;
+    }
+    if (it->second.type == 0x8DD9) { // GS: không qua SPIRV path
+        it->second.compiled = false;
+        it->second.infoLog =
+            "error: glSpecializeShader chưa hỗ trợ cho geometry shader";
+        return;
+    }
+    auto& pend = gPendingSpecs[s];
+    pend.clear();
+    for (GLuint i = 0; i < n; ++i) pend.push_back({idx[i], val[i]});
     glCompileShader(s);
 }
 // glShaderStorageBlockBinding định nghĩa duy nhất ở gl_uniform.cpp

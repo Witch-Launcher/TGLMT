@@ -19,7 +19,7 @@ static GLuint Make(){
  GLuint p=glCreateProgram();glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);return p; }
 int main(){
  Context ctx("apple"); Context::MakeCurrent(&ctx);
- if(ctx.device->isNull()){printf("test_mip_storage_apple SKIP: no MTL device\n");return 0;}
+ if(ctx.device->isNull()){printf("test_mip_storage_apple SKIP: no MTL device\n");return 77;}
  while(glGetError()!=GL_NO_ERROR){}
  GLuint tex=0; glCreateTextures(0x0DE1,1,&tex);
  glTextureStorage2D(tex,4,0x8058,8,8);

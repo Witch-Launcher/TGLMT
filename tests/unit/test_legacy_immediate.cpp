@@ -60,7 +60,7 @@ int main() {
         glEnd();
         DrainErrors();
         glBegin(0x9999);
-        TGLMT_CHECK(glGetError() == GL_INVALID_VALUE, "glBegin mode sai ⇒ INVALID_VALUE");
+        TGLMT_CHECK(glGetError() == GL_INVALID_ENUM, "glBegin mode sai ⇒ INVALID_ENUM [spec §2.6]");
         DrainErrors();
         glVertex3f(0, 0, 0);
         TGLMT_CHECK(glGetError() == GL_INVALID_OPERATION,
@@ -250,11 +250,11 @@ int main() {
         glTexCoord2f(0.1f, 0.2f);
         glMultiTexCoord2f(0x84C1 /*GL_TEXTURE1*/, 0.3f, 0.4f);
         GLfloat tc[4] = {0, 0, 0, 0};
-        glGetFloatv(0x0B04 /*GL_CURRENT_TEXTURE_COORDS*/, tc);
+        glGetFloatv(GL_CURRENT_TEXTURE_COORDS /*0x0B03 theo registry*/, tc);
         TGLMT_CHECK(tc[0] == 0.1f && tc[1] == 0.2f,
                     "GL_CURRENT_TEXTURE_COORDS = unit đang hoạt động (unit 0)");
         glActiveTexture(0x84C1 /*GL_TEXTURE1*/);
-        glGetFloatv(0x0B04, tc);
+        glGetFloatv(GL_CURRENT_TEXTURE_COORDS, tc);
         TGLMT_CHECK(tc[0] == 0.3f && tc[1] == 0.4f,
                     "unit 1 giữ texcoord riêng của nó");
         glActiveTexture(0x84C0);

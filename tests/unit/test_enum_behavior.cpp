@@ -124,8 +124,8 @@ int main() {
     struct C { GLenum type; GLenum want; };
     const C kCases[] = {
         {0x140B /*HALF_FLOAT*/, 0x140B},
-        {0x8368 /*INT_2_10_10_10_REV*/, 0x8368},
-        {0x8367 /*UNSIGNED_INT_2_10_10_10_REV*/, 0x8367},
+        {0x8D9F /*GL_INT_2_10_10_10_REV (bản cũ ghi 0x8368) */, 0x8D9F},
+        {0x8368 /*GL_UNSIGNED_INT_2_10_10_10_REV (bản cũ ghi 0x8367=..._8_8_8_8_REV)*/, 0x8368},
         {0x80E1 /*GL_BGRA*/, 0x80E1},
     };
     for (const C& t : kCases) {
@@ -335,7 +335,7 @@ int main() {
         glGenBuffers(1, &dataBuf);
         glBindBuffer(0x8892 /*ARRAY_BUFFER*/, dataBuf);
         float bufData[16] = {0};
-        glBufferData(0x8892, sizeof(bufData), bufData, 0x88E4 /*STATIC_COPY*/);
+        glBufferData(0x8892, sizeof(bufData), bufData, 0x88E4 /*GL_STATIC_DRAW (bản cũ ghi STATIC_COPY=0x88E6)*/);
         glTexBufferRange(0x8C2A /*TEXTURE_BUFFER*/, 0x822E /*R32F*/, dataBuf, 0, 16);
         Check(glGetError() == 0, "glTexBufferRange không lỗi");
         glDeleteBuffers(1, &dataBuf);
@@ -465,16 +465,20 @@ int main() {
         // 9d. GL_ATI_separate_stencil: round-trip front/back riêng.
         while (glGetError() != 0) {}
         glStencilFuncSeparateATI(0x0404 /*FRONT*/, 0x0202 /*EQUAL*/, 1, 0xFF);
-        glStencilOpSeparateATI(0x0404, 0x1E00 /*KEEP*/, 0x1E01 /*ZERO*/, 0x1E02 /*REPLACE*/);
+        glStencilOpSeparateATI(0x0404, 0x1E00 /*KEEP*/, 0x1E01 /*ZERO*/, 0x1E01 /*GL_REPLACE=0x1E01 (bản cũ 0x1E02=GL_INCR)*/);
         Check(glGetError() == 0, "glStencilFuncSeparateATI/OpSeparate không lỗi");
         GLint sf = 0, so = 0;
         glGetIntegerv(0x0B92 /*STENCIL_FUNC*/, &sf);
         Check(sf == 0x0202, "ATI separate stencil front func round-trip");
         glGetIntegerv(0x0B94 /*STENCIL_FAIL*/, &so);
         Check(so == 0x1E00, "ATI separate stencil front sfail round-trip");
-        glStencilFuncSeparateATI(0x0405 /*BACK*/, 0x0204 /*NOTEQUAL*/, 7, 0x0F);
+        glGetIntegerv(0x0B95 /*STENCIL_PASS_DEPTH_FAIL*/, &so);
+        Check(so == 0x1E01, "ATI separate stencil front dpfail=ZERO round-trip");
+        glGetIntegerv(0x0B96 /*STENCIL_PASS_DEPTH_PASS*/, &so);
+        Check(so == 0x1E01, "ATI separate stencil front dppass=REPLACE round-trip");
+        glStencilFuncSeparateATI(0x0405 /*BACK*/, 0x0205 /*GL_NOTEQUAL (bản cũ 0x0204=GL_GREATER)*/, 7, 0x0F);
         glGetIntegerv(0x8800 /*STENCIL_BACK_FUNC*/, &sf);
-        Check(sf == 0x0204, "ATI separate stencil back func round-trip");
+        Check(sf == 0x0205, "ATI separate stencil back func round-trip");
         glGetIntegerv(0x8CA3 /*STENCIL_BACK_REF*/, &sf);
         Check(sf == 7, "ATI separate stencil back ref round-trip");
 

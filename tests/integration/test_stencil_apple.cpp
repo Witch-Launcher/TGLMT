@@ -38,7 +38,7 @@ static void Pixel(Context& ctx, unsigned char* px) {
 int main() {
     Context ctx("apple");
     Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_stencil_apple SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_stencil_apple SKIP: no MTL device\n"); return 77; }
     while (glGetError() != GL_NO_ERROR) {}
 
     GLuint red = Make(kFSRed), green = Make(kFSGreen);

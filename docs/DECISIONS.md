@@ -509,7 +509,8 @@ buffer fallback, chặn sớm hai giới hạn Metal ảnh hưởng trực tiế
   vẫn 36 và converter vẫn từ chối slot >30. Đây là phần còn lại của D14.8.
 - **Bằng chứng:** `test_argument_table_limits` PASS (16 sampler link OK;
   17 sampler fail với `HARDWARE_LIMITED`; 96/97 texture helper; query 16);
-  `ctest -j8` **222/222 PASS**. Nhãn `REFERENCE_ONLY`; A11 chưa chạy.
+  `ctest -j8` **222/222 PASS**; `test_argument_table_limits` PASS trên macOS
+  GPU (`OTHER_GPU`). A11 chưa chạy.
 
 **D14.5b — separate sampler KHÔNG áp dụng cho desktop GL.** `uniform sampler s;`
 và `uniform texture2D t;` là cú pháp Vulkan GLSL/HLSL; glslang từ chối ở desktop
@@ -542,3 +543,39 @@ GLSL (`unexpected IDENTIFIER`). Desktop GL dùng combined `sampler2D` +
   (reflection đã có, draw chưa dùng hết); compute đặc biệt (specialization
   constant local size, shared memory/barrier phức tạp) chưa phủ test; raw tess
   cho spacing/isolines chưa kiểm chứng; raw tess trên A11/Iris thật.
+
+
+## D-015 — Routing shader theo stage+version, platform iOS, third_party đóng băng (2026-12-10)
+
+**Trạng thái:** chốt (thay thế cách phân loại fallback bằng substring của
+D-014; phần còn lại của D-014 giữ nguyên).
+
+**Quyết định.**
+1. **Routing không bao giờ suy từ chuỗi lỗi của glslang.** Parse
+   `#version`/profile/subroutine từ source trước khi gọi SPIRV:
+   - `<330`/compatibility/subroutine → handmade (glslang không xuất SPIR-V
+     cho các dạng này; geometry emulation cũng dùng handmade frontend).
+   - VS/FS core ≥330 → SPIRV-only; lỗi adapter là lỗi cứng
+     (`COMPILE_STATUS=false`), không fallback lặng.
+   - TCS/TES/compute core ≥330 → SPIRV-Cross trước; adapter thiếu subset
+     hợp lệ (gl_InstanceID trong tess, gl_in block) → fallback handmade có
+     log, link ép cả chương trình về legacy khi trộn ABI (D-014 giữ nguyên).
+2. **SPIRV-Cross platform theo target build**: iOS khi `TARGET_OS_IPHONE`,
+   macOS còn lại; MSL version giữ 2.2 (floor đã kiểm chứng, không nâng khi
+   chưa có capability query/A11 thật).
+3. **Internal-param của SPIRV-Cross** (spvDrawIndex, spvBufferSizeConstants,
+   spvSwizzleConstants, spvViewMask, spvDynamicOffsets, buffer tess nội bộ)
+   là một phần của ABI: adapter giữ nguyên trong entry, reserve slot, ghi
+   vào reflection để draw bind; loại nào draw chưa bind được thì compile
+   fail rõ, không phát MSL thiếu buffer.
+4. **third_party đóng băng bằng submodule** (glslang 9dbe42fa, SPIRV-Cross
+   57e4efcc). CMake thiếu thư mục khi `TGLMT_GLSLANG_SPIRV_CROSS=ON` →
+   FATAL_ERROR, không im lặng rơi về handmade. Static `.a` phải tự chứa
+   (libtool merge) và .dylib không export symbol glslang/spirv_cross.
+5. **CTest**: test skip trả exit 77 + `SKIP_RETURN_CODE 77`; skip không bao
+   giờ được tính là PASS ở lượt chạy Null.
+
+**Bằng chứng (2026-12-10):** `ctest` build-work 222/222 (139 passed + 83
+skipped thật, `REFERENCE_ONLY`); device-suite 78/78 + tess/blend/
+argument-limits PASS trên macOS GPU (`OTHER_GPU`); `nm` .dylib 0 symbol
+spirv_cross/glslang; link standalone bằng .a merge PASS. Chưa chạy A11.

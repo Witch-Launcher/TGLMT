@@ -354,5 +354,14 @@ const GLubyte* glGetStringi(GLenum n, GLuint i) {
 }
 } // namespace tglmt::gl
 namespace tglmt {
+// Dùng chung cho tglmtGetProcAddress (gl_context_api.cpp) và guard trong
+// gl_ext_aliases_gen.cpp: extension chỉ được coi là "có" khi nằm trong
+// kExts (danh sách glGetStringi trả ra). Chuỗi so khớp chính xác.
+bool tglmt_extension_advertised(const char* ext) {
+    if (!ext) return false;
+    for (GLuint i = 0; i < gl::kNumExts; ++i)
+        if (std::strcmp(ext, gl::kExts[i]) == 0) return true;
+    return false;
+}
 GLuint tglmt_num_extensions() { return gl::kNumExts; }
 } // namespace tglmt

@@ -48,9 +48,12 @@ int main() {
     GLint loc = glGetSubroutineUniformLocation(p, GL_FRAGMENT_SHADER, "myF");
     Check(loc >= 0, "subroutine uniform location");
     GLint stageN = 0;
-    glGetProgramStageiv(p, GL_FRAGMENT_SHADER, 0x8DE5 /*ACTIVE_SUBROUTINE_UNIFORMS*/, &stageN);
+    // Trị registry (gl46_types.h): ACTIVE_SUBROUTINE_UNIFORMS=0x8DE6 (có 1
+    // uniform myF), ACTIVE_SUBROUTINES=0x8DE5 (có 2 impl f1/f2). Bản cũ dùng
+    // 0x8DE5/0x8DE7 với nhãn ngược nhau — khớp impl sai cùng kiểu.
+    glGetProgramStageiv(p, GL_FRAGMENT_SHADER, 0x8DE6 /*GL_ACTIVE_SUBROUTINE_UNIFORMS*/, &stageN);
     Check(stageN == 1, "program stage active subroutine uniforms");
-    glGetProgramStageiv(p, GL_FRAGMENT_SHADER, 0x8DE7 /*ACTIVE_SUBROUTINES*/, &stageN);
+    glGetProgramStageiv(p, GL_FRAGMENT_SHADER, 0x8DE5 /*GL_ACTIVE_SUBROUTINES*/, &stageN);
     Check(stageN == 2, "program stage active subroutines");
 
     GLint n = 0;

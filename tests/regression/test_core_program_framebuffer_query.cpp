@@ -103,11 +103,12 @@ bool TestFramebuffer() {
     DrainErrors();
     glNamedFramebufferTextureLayer(fbo, GL_COLOR_ATTACHMENT0, tex, 0, 0);
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "glNamedFramebufferTextureLayer không lỗi");
-    // Object type của attachment dùng giá trị 0x8DE1 (GL_TEXTURE trong
-    // registry, khác GL_TEXTURE=0x1702 là bind target — quirk của Khronos).
+    // Object type của attachment là GL_TEXTURE (0x1702) theo GL 4.6 §9.4
+    // (GL_TEXTURE/GL_RENDERBUFFER/GL_NONE). 0x8DE1 là
+    // GL_MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS — bản cũ khoá nhầm trị này.
     glGetNamedFramebufferAttachmentParameteriv(fbo, GL_COLOR_ATTACHMENT0,
                                               GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &v);
-    TGLMT_CHECK(v == 0x8DE1, "attach texture phải đổi object type sang TEXTURE");
+    TGLMT_CHECK(v == GL_TEXTURE /*0x1702*/, "attach texture phải đổi object type sang TEXTURE");
 
     // glFramebufferTexture1D / 3D (bản bound)
     glBindFramebuffer(GL_FRAMEBUFFER, fbo);
@@ -531,7 +532,7 @@ bool TestRemainingQueries() {
                                          GL_FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE, &v);
     TGLMT_CHECK(glGetError() == GL_NO_ERROR,
                 "glGetFramebufferAttachmentParameteriv không lỗi");
-    TGLMT_CHECK(v == 0x8DE1 /*TEXTURE*/,
+    TGLMT_CHECK(v == GL_TEXTURE /*0x1702*/,
                 "glGetFramebufferAttachmentParameteriv phải trả object type thật");
     glBindFramebuffer(GL_FRAMEBUFFER, 0);
 

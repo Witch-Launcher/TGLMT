@@ -10,7 +10,9 @@ Mỗi wrapper có version-gate: entry point không tồn tại trong (version, p
 của context hiện tại ⇒ GL_INVALID_OPERATION, không thực thi (GL 4.6 Core spec
 §2.3). Bảng gate sinh từ docs/khronos/gl.xml bởi tools/gen_version_gate.py.
 
-Usage: python3 tools/gen_c_exports.py
+Usage: python3 tools/gen_c_exports.py [--check]
+  --check: sinh vào thư mục tạm rồi diff với 2 file thật (không ghi đè repo);
+           exit 0 nếu khớp, 1 nếu lệch.
 Docs: docs/khronos/gl.xml (qua gl46.h đã sinh), COVERAGE.md
 """
 import re, pathlib, sys
@@ -24,6 +26,18 @@ GL_LEGACY_H = ROOT / "include/tglmt/gl_legacy.h"
 OUT = ROOT / "src/gl/gl_c_exports.cpp"
 # Public C ABI header (đây mới là API "chính thức" của thư viện).
 OUT_C_API = ROOT / "include/tglmt/gl_c_api.h"
+
+# --check: đổi đích ghi sang tmpdir, sinh như thường, diff ở cuối file.
+CHECK = "--check" in sys.argv[1:]
+if [a for a in sys.argv[1:] if a != "--check"]:
+    sys.exit("usage: gen_c_exports.py [--check]")
+_REAL_OUT, _REAL_OUT_C_API = OUT, OUT_C_API
+_TMPDIR = None
+if CHECK:
+    import tempfile
+    _TMPDIR = tempfile.mkdtemp(prefix="tglmt-gen-c-exports-check-")
+    OUT = pathlib.Path(_TMPDIR) / OUT.name
+    OUT_C_API = pathlib.Path(_TMPDIR) / OUT_C_API.name
 
 decls = []
 for hdr in (GL46_H, GL_LEGACY_H):
@@ -133,6 +147,7 @@ with open(OUT, "w") as f:
     f.write('#include "tglmt/gl_legacy.h"\n')
     f.write('#include "tglmt/GlProfile.h"\n')
     f.write('#include "tglmt/VersionGate.h"\n')
+    f.write('#include "tglmt/Context.h"\n')
     f.write("using namespace tglmt;\n")
     f.write("namespace tglmt { namespace gl {\n")
     f.write("void glGetPointerv(GLenum p, void** v);\n")
@@ -153,6 +168,15 @@ with open(OUT, "w") as f:
         gi = gate_index.get(name, -1)
         f.write(f"{ret} {name}({plist}) {{\n")
         f.write(f"    GlProfileScope _gp({i});\n")
+        if gi < 0:
+            # BONUS không có trong gate table (vd glDepthRangeArrayfvNV): không
+            # cho chạy khi chưa có context thật (CurrentPtr không tạo fallback).
+            f.write("    if (!tglmt::Context::CurrentPtr()) ")
+            d = default_return(ret)
+            if ret.strip() == "void":
+                f.write("return;\n")
+            else:
+                f.write(f"return {d if d is not None else 'nullptr'};\n")
         if gi >= 0:
             f.write(f"    if (!tglmt::GateCheck({gi})) ")
             d = default_return(ret)
@@ -218,4 +242,14 @@ with open(OUT_C_API, "w") as f:
         f.write(f"{ret} {name}({plist});\n")
     f.write("\n#ifdef __cplusplus\n} /* extern \"C\" */\n#endif\n")
 print(f"[c_exports] wrote {OUT_C_API} ({len(decls)} C ABI decls)")
+
+if CHECK:
+    import shutil
+    _ok = True
+    for _tmp, _real in ((OUT, _REAL_OUT), (OUT_C_API, _REAL_OUT_C_API)):
+        _same = _real.exists() and _real.read_bytes() == _tmp.read_bytes()
+        print(f"[c_exports] CHECK {'OK' if _same else 'FAILED'}: {_real}")
+        _ok = _ok and _same
+    shutil.rmtree(_TMPDIR, ignore_errors=True)
+    sys.exit(0 if _ok else 1)
 print(f"[c_exports] wrote {OUT} ({len(decls)} profiled slots)")

@@ -64,7 +64,7 @@ int main() {
     fs::path root = TGLMT_CORPUS_DIR;
     if (!fs::exists(root)) {
         printf("test_mc_corpus SKIP (thieu corpus %s)\n", root.string().c_str());
-        return 0;
+        return 77;
     }
     Context ctx("null");
     Context::MakeCurrent(&ctx);
@@ -264,6 +264,22 @@ int main() {
         }
         if (pairOk) ++okPairs;
     }
+    // Mọi .vsh trong corpus phải được convert ít nhất một lần — kể cả VS-only
+    // không có .fsh cùng tên (vd debug_point.vsh từng bị pairing bỏ qua âm
+    // thầm). Thiếu ngưỡng này thì corpus rỗng/vơi vẫn PASS (pairs=0).
+    {
+        std::set<std::string> usedVS;
+        for (auto& pr : pairs) usedVS.insert(pr.first);
+        int orphans = 0;
+        for (auto& kv : vsMap) {
+            if (usedVS.count(kv.first)) continue;
+            ++orphans;
+            GLuint vs = getVS(kv.first, 0);
+            if (!vs) printf("ORPHAN-FAIL %s: VS-only convert hỏng\n", kv.first.c_str());
+        }
+        if (orphans) printf("test_mc_corpus: %d VS-only orphan duoc convert rieng\n", orphans);
+    }
+
     // Hồi quy crash 2026-09-28: game (GlProgram.link) bind "Normal"→0 cho program
     // crumbling trong khi Normal inactive trong shader. Sau strip phải link OK,
     // attribute duy nhất, và Normal không còn trong VIn.
@@ -320,6 +336,12 @@ int main() {
 
     printf("test_mc_corpus: pairs=%d ok=%d variants=%d convertFail=%d linkFail=%d post=%d/%d\n",
            (int)pairs.size(), okPairs, okVariants, convertFail, linkFail, postOk, postOk + postFail);
+    if (pairs.size() < 35) {
+        // Ngưỡng chống cổng rỗng: corpus thiếu/vơi không được PASS.
+        printf("test_mc_corpus FAIL: pairs=%d < 35 (corpus thiếu hoặc pairing hỏng)\n",
+               (int)pairs.size());
+        return 1;
+    }
     if (convertFail || linkFail || postFail) {
         printf("test_mc_corpus FAIL\n");
         return 1;

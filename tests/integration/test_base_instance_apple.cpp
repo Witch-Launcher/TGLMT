@@ -42,7 +42,7 @@ static bool CheckRightOnly(tglmt::Context& ctx, const char* label) {
 
 int main() {
     tglmt::Context ctx("apple"); tglmt::Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_base_instance_apple SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_base_instance_apple SKIP: no MTL device\n"); return 77; }
     using namespace tglmt::gl;
     auto target = ctx.device->makeRenderTarget(64, 64, tglmt::metal::PixelFormat::RGBA8Unorm);
     if (!target) { printf("FAIL target\n"); return 1; }

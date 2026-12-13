@@ -68,6 +68,7 @@
 #include "tglmt/LegacyBeginEnd.h"
 #include "tglmt/Context.h"
 #include <cstring>
+#include <unordered_map>
 
 using namespace tglmt;
 
@@ -162,29 +163,27 @@ struct SideEntry {
 };
 
 // Side-table đi kèm Context::legacy.attribStack / clientAttribStack.
-// thread_local: Context của TGLMT cũng thread_local ⇒ mỗi thread một bảng.
+// thread_local theo Context*: mỗi Context giữ entry riêng và KHÔNG bị xoá
+// khi thread đổi current sang context khác rồi quay lại (trước đây một
+// SideTable dùng chung bị reset mỗi lần đổi owner ⇒ mất mask/snapshot của
+// stack đang push dở trên context cũ). Entry của context đã huỷ không còn
+// được truy cập (con trỏ chỉ dùng làm khóa so khớp).
 struct SideTable {
-    const void* owner = nullptr;
     std::vector<SideEntry> server;
     std::vector<SideEntry> client;
 };
 
-thread_local SideTable g_side;
+thread_local std::unordered_map<const void*, SideTable> g_sideTables;
 
 SideTable& Side(Context& c) {
-    if (g_side.owner != static_cast<const void*>(&c)) {
-        g_side = SideTable();
-        g_side.owner = &c;
-    }
-    return g_side;
+    return g_sideTables[static_cast<const void*>(&c)];
 }
 
-// Bảo đảm side-table khớp với stack của context (context cũ bị huỷ và
-// context mới tạo tại CÙNG địa chỉ ⇒ phải xoá bảng cũ).
+// Bảo đảm entry tồn tại cho context này; KHÔNG xoá trắng khi lệch kích cỡ
+// (giữ state đã snapshot — lệch cỡ chỉ xảy ra khi stack bị thao tác ngoài
+// Push/Pop của file này, và xoá trắng sẽ mất dữ liệu restore).
 void SyncSideWithStack(Context& c) {
-    SideTable& s = Side(c);
-    if (s.server.size() != c.legacy.attribStack.size()) s.server.clear();
-    if (s.client.size() != c.legacy.clientAttribStack.size()) s.client.clear();
+    (void)Side(c);
 }
 
 // Đồng bộ 2 chỗ của state fixed-function khi restore enable bits
@@ -501,8 +500,9 @@ void glPushAttrib(GLbitfield mask) {
     // generated if glPushAttrib or glPopAttrib is executed between the
     // execution of glBegin and the corresponding execution of glEnd").
     if (c.legacy.inBeginEnd) { c.errors.Record(GL_INVALID_OPERATION); return; }
-    // mask = 0 ⇒ không có nhóm nào để push ⇒ INVALID_OPERATION.
-    if (mask == 0) { c.errors.Record(GL_INVALID_OPERATION); return; }
+    // mask == 0 hợp lệ: không nhóm nào được push (spec: "Bits set in mask
+    // that do not correspond to an attribute group are ignored") — vẫn tạo
+    // entry rỗng trên stack để PopAttrib cân bằng.
     // Stack đầy ⇒ STACK_OVERFLOW (spec §6.1.22, PDF p.530).
     if (c.legacy.attribStack.size() >= kAttribStackDepth) {
         c.errors.Record(GL_STACK_OVERFLOW);
@@ -553,7 +553,7 @@ void glPushClientAttrib(GLbitfield mask) {
     // glPushClientAttrib/glPopClientAttrib nằm trong danh sách lệnh bị cấm
     // trong Begin/End của repo (src/gl/gl_legacy_beginend.cpp) ⇒ INVALID_OPERATION.
     if (LegacyCheckBeginEndAllowed(c, "glPushClientAttrib")) return;
-    if (mask == 0) { c.errors.Record(GL_INVALID_OPERATION); return; }
+    // mask == 0 hợp lệ (xem glPushAttrib): push entry rỗng, không sinh lỗi.
     if (c.legacy.clientAttribStack.size() >= kClientAttribStackDepth) {
         c.errors.Record(GL_STACK_OVERFLOW);
         return;

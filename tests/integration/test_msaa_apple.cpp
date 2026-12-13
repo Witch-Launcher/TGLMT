@@ -22,9 +22,9 @@ static std::string FindMSL() {
 int main() {
     using namespace tglmt::metal;
     auto dev = CreateDevice("apple");
-    if (!dev || dev->isNull()) { printf("test_msaa_apple SKIP: no MTL device\n"); return 0; }
+    if (!dev || dev->isNull()) { printf("test_msaa_apple SKIP: no MTL device\n"); return 77; }
     std::string msl = FindMSL();
-    if (msl.empty()) { printf("test_msaa_apple SKIP: shader not found\n"); return 0; }
+    if (msl.empty()) { printf("test_msaa_apple SKIP: shader not found\n"); return 77; }
     std::string err;
     auto lib = dev->compileLibrary(msl, err);
     if (!lib) { printf("test_msaa_apple FAIL: compile\n"); return 1; }
@@ -33,7 +33,7 @@ int main() {
                                      PixelFormat::RGBA8Unorm, 4);
     if (!pso) { printf("test_msaa_apple FAIL: pipeline\n"); return 1; }
     auto target = dev->makeMSAATarget(64, 64, 4);
-    if (!target) { printf("test_msaa_apple SKIP/FAIL: MSAA target nil (GPU không hỗ trợ?)\n"); return 0; }
+    if (!target) { printf("test_msaa_apple FAIL: MSAA target nil dù pipeline MSAA vừa tạo OK\n"); return 1; }
     struct V { float x, y, r, g, b, a; };
     V tri[3] = {{-0.5f,-0.5f, 1,0,0,1}, {0.5f,-0.5f, 1,0,0,1}, {0.0f,0.5f, 1,0,0,1}};
     auto vb = dev->newBufferWithBytes(tri, sizeof(tri), StorageMode::Shared);

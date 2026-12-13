@@ -1074,7 +1074,7 @@ void glWindowPos3i(GLint x, GLint y, GLint z);
 void glWindowPos3iv(const GLint *v);
 void glWindowPos3s(GLshort x, GLshort y, GLshort z);
 void glWindowPos3sv(const GLshort *v);
-void glDepthRangeArrayfvNV(GLuint a, GLsizei b, const GLfloat* c_);
+void glDepthRangeArrayfvNV(GLuint f, GLsizei n, const GLfloat* v);
 
 #ifdef __cplusplus
 } /* extern "C" */

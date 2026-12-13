@@ -173,8 +173,8 @@ static void GetTexSubImpl(Context& c, TextureObject& tx, GLint level, GLint x, G
         c.errors.Record(0x0502); // type/format ngoài subset (M5b mở rộng)
         return;
     }
-    if ((size_t)(x + w) > (size_t)tw || (size_t)(y + h) > (size_t)th ||
-        (size_t)(z + d) > (size_t)td) {
+    if ((int64_t)x + w > tw || (int64_t)y + h > th ||
+        (int64_t)z + d > td) {
         static int nOob = 0;
         if (++nOob <= 8) {
             fprintf(stderr,
@@ -443,7 +443,7 @@ static void CompressedGetImpl(Context& c, TextureObject& tx, int face, GLint lev
     if (xoff < 0 || yoff < 0 || zoff < 0 || w < 0 || h < 0 || d < 0) {
         c.errors.Record(0x0501); return;
     }
-    if (xoff + w > lw || yoff + h > lh || zoff + d > ld) { c.errors.Record(0x0501); return; }
+    if ((int64_t)xoff + w > lw || (int64_t)yoff + h > lh || (int64_t)zoff + d > ld) { c.errors.Record(0x0501); return; }
     bool full = (xoff == 0 && yoff == 0 && zoff == 0 && w == lw && h == lh && d == ld);
     if (!full && (xoff % bw || yoff % bh || w % bw || h % bh)) {
         c.errors.Record(0x0501); return;
@@ -666,7 +666,15 @@ void glGetTextureLevelParameteriv(GLuint t, GLint l, GLenum p, GLint* v) {
     if (p == 0x1000) *v = (GLint)it->second.w;
     else if (p == 0x1001) *v = (GLint)it->second.h;
     else if (p == 0x8071) *v = (GLint)it->second.d;   // GL_TEXTURE_DEPTH (3D/array)
-    else if (p == 0x8848) *v = (GLint)it->second.d;   // GL_TEXTURE_DEPTH_SIZE
+    else if (p == 0x884A) { // GL_TEXTURE_DEPTH_SIZE (registry; 0x8848 không tồn tại)
+        // Số BIT chiều sâu theo internalFormat — không phải tx.d (số slice).
+        switch (it->second.internalFormat) {
+            case 0x81A5: *v = 16; break; // DEPTH_COMPONENT16
+            case 0x81A6: case 0x88F0: *v = 24; break; // DEPTH_COMPONENT24 / DEPTH24_STENCIL8
+            case 0x81A7: case 0x8CAC: *v = 32; break; // DEPTH_COMPONENT32 / 32F
+            default: *v = 0; break;
+        }
+    }
     else if (p == 0x1003) *v = (GLint)it->second.internalFormat;
     else if (p == 0x9106) *v = (GLint)it->second.samples;
     else if (p == 0x9107) *v = 1;
@@ -703,10 +711,7 @@ void glGetSamplerParameterIuiv(GLuint s, GLenum p, GLuint* v) { GLint x=0; glGet
 // fbo==0 → FBO đang bind (quy ước TGLMT: first-FBO nếu không track bound).
 static void FboAttachParam(Context& c, GLuint fbo, GLenum a, GLenum p, GLint* v) {
     if (!v) return;
-    if (fbo == 0) {
-        if (c.fbos.empty()) { *v = 0; return; }
-        fbo = c.fbos.begin()->first;
-    }
+    if (fbo == 0) { *v = 0; return; } // default FB: không có attachment object (NONE/0)
     auto fit = c.fbos.find(fbo);
     if (fit == c.fbos.end()) { c.errors.Record(0x0501); *v = 0; return; }
     auto& f = fit->second;
@@ -720,7 +725,7 @@ static void FboAttachParam(Context& c, GLuint fbo, GLenum a, GLenum p, GLint* v)
         if (ct != f.colorTex.end() && ct->second) {
             obj = ct->second;
             auto ot = f.colorObjType.find(k);
-            objType = (ot != f.colorObjType.end()) ? ot->second : 0x8DE1; // TEXTURE
+            objType = (ot != f.colorObjType.end()) ? ot->second : 0x1702; // GL_TEXTURE (spec §9.4: OBJECT_TYPE trả GL_TEXTURE/GL_RENDERBUFFER/GL_NONE)
             auto on = f.colorObjName.find(k);
             obj = (on != f.colorObjName.end()) ? on->second : ct->second;
             auto lv = f.colorLevel.find(k);
@@ -731,24 +736,24 @@ static void FboAttachParam(Context& c, GLuint fbo, GLenum a, GLenum p, GLint* v)
     } else if (a == 0x8D00 /*DEPTH*/) {
         if (f.depthTex) {
             obj = f.depthObjName ? f.depthObjName : f.depthTex;
-            objType = f.depthObjType ? f.depthObjType : 0x8DE1;
+            objType = f.depthObjType ? f.depthObjType : 0x1702;
             level = f.depthLevel; layer = f.depthLayer;
         }
     } else if (a == 0x8D20 /*STENCIL*/) {
         if (f.stencilTex) {
             obj = f.stencilObjName ? f.stencilObjName : f.stencilTex;
-            objType = f.stencilObjType ? f.stencilObjType : 0x8DE1;
+            objType = f.stencilObjType ? f.stencilObjType : 0x1702;
             level = f.stencilLevel; layer = f.stencilLayer;
         }
     } else if (a == 0x821A /*DEPTH_STENCIL*/) {
         if (f.depthStencilTex) {
             obj = f.depthStencilObjName ? f.depthStencilObjName : f.depthStencilTex;
-            objType = f.depthStencilObjType ? f.depthStencilObjType : 0x8DE1;
+            objType = f.depthStencilObjType ? f.depthStencilObjType : 0x1702;
             level = f.depthStencilLevel; layer = f.depthStencilLayer;
         }
     }
     switch (p) {
-        case 0x8CD0: *v = (GLint)objType; break;              // OBJECT_TYPE (TEXTURE=0x8DE1 / NONE=0)
+        case 0x8CD0: *v = (GLint)objType; break;              // OBJECT_TYPE (TEXTURE=0x1702 / NONE=0)
         case 0x8CD1: *v = (GLint)obj; break;                  // OBJECT_NAME
         case 0x8CD2: *v = level; break;                       // TEXTURE_LEVEL
         case 0x8CD3: *v = 0; break;                           // CUBE_MAP_FACE (TEXTURE_2D → 0)
@@ -759,11 +764,15 @@ static void FboAttachParam(Context& c, GLuint fbo, GLenum a, GLenum p, GLint* v)
 void glGetFramebufferAttachmentParameteriv(GLenum t, GLenum a, GLenum p, GLint* v) {
     Context& c = Context::Current();
     if (!v) return;
-    // Chỉ FBO (GL_FRAMEBUFFER/READ/DRAW). Default FB → INVALID_OPERATION.
+    // Chỉ FBO (GL_FRAMEBUFFER/READ/DRAW); target lạ ⇒ INVALID_ENUM.
+    // fbo=0 (default FB đang bind) ⇒ theo target: READ→read, DRAW/FRAMEBUFFER→draw
+    // (trước đây lấy c.fbos.begin() đầu tiên — attachment của FBO ngẫu nhiên).
     if (t != 0x8D40 && t != 0x8CA9 && t != 0x8CA8) {
-        c.errors.Record(0x0502); *v = 0; return;
+        c.errors.Record(0x0500); *v = 0; return;
     }
-    FboAttachParam(c, 0, a, p, v);
+    GLuint fbo = (t == 0x8CA8 /*READ_FRAMEBUFFER*/) ? c.state.BoundReadFBO()
+                                                     : c.state.BoundDrawFBO();
+    FboAttachParam(c, fbo, a, p, v);
 }
 void glGetNamedFramebufferAttachmentParameteriv(GLuint f, GLenum a, GLenum p, GLint* v) {
     Context& c = Context::Current();
@@ -995,7 +1004,7 @@ void glGetSynciv(GLsync s, GLenum p, GLsizei n, GLsizei* l, GLint* v) {
 // ARB_program_interface_query, introspect từ converter data thật thay vì stub 0).
 // Xoá stubs ở đây để khỏi duplicate symbol.
 static bool SubStage(GLenum st) {
-    return st == 0x8B31 || st == 0x8B30 || st == 0x8DD9 || st == 0x8E88 || st == 0x8E87;
+    return st == 0x8B31 || st == 0x8B30 || st == 0x8DD9 || st == 0x8E88 || st == 0x8E87 || st == 0x91B9;
 }
 void glGetProgramStageiv(GLuint p, GLenum st, GLenum q, GLint* v) {
     Context& c = Context::Current();
@@ -1007,16 +1016,21 @@ void glGetProgramStageiv(GLuint p, GLenum st, GLenum q, GLint* v) {
     auto si = it->second.subroutines.find(st);
     if (si == it->second.subroutines.end()) return; // stage không có subroutine
     auto& info = si->second;
+    // Trị thật theo registry (gl46_types.h): ACTIVE_SUBROUTINES=0x8DE5,
+    // ACTIVE_SUBROUTINE_UNIFORMS=0x8DE6, ACTIVE_SUBROUTINE_MAX_LENGTH=0x8E48,
+    // ACTIVE_SUBROUTINE_UNIFORM_MAX_LENGTH=0x8E49. (MAX_SUBROUTINES=0x8DE7 và
+    // MAX_SUBROUTINE_UNIFORM_LOCATIONS=0x8DE8 là pname của glGetProgramiv,
+    // không thuộc đường stage này.)
     switch (q) {
-        case 0x8DE5: *v = (GLint)info.uniforms.size(); break; // ACTIVE_SUBROUTINE_UNIFORMS
-        case 0x8DE6: { // ACTIVE_SUBROUTINE_UNIFORM_MAX_LENGTH
+        case 0x8DE5: *v = (GLint)info.impls.size(); break;   // ACTIVE_SUBROUTINES
+        case 0x8DE6: *v = (GLint)info.uniforms.size(); break; // ACTIVE_SUBROUTINE_UNIFORMS
+        case 0x8E49: { // ACTIVE_SUBROUTINE_UNIFORM_MAX_LENGTH
             size_t m = 0;
             for (auto& u : info.uniforms) m = std::max(m, u.first.size());
             *v = (GLint)m;
             break;
         }
-        case 0x8DE7: *v = (GLint)info.impls.size(); break; // ACTIVE_SUBROUTINES
-        case 0x8DE8: { // ACTIVE_SUBROUTINE_MAX_LENGTH
+        case 0x8E48: { // ACTIVE_SUBROUTINE_MAX_LENGTH
             size_t m = 0;
             for (auto& n : info.impls) m = std::max(m, n.size());
             *v = (GLint)m;

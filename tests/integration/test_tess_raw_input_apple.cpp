@@ -1,6 +1,10 @@
 // test_tess_raw_input_apple.cpp — D14.7c: raw TCS đọc gl_in từ VS capture.
 // VS có attribute + varying; TCS đọc gl_in/vPos/vBias, ghi gl_out + varying;
 // TES đọc lại gl_in/TCS varying. Kỳ vọng rawTess=true và tâm đỏ.
+// LƯU Ý (fix 2026-12-12): VS capture đọc gl_Position NGUYÊN BẢN theo ngữ
+// nghĩa GL (clip space [-1,1], trước khi đổi sang Metal [0,1] ở rasterizer)
+// — bản cũ của test dựa vào z đã-convert bị leak vào capture (z=0.0 → 0.5).
+// Nay VS đặt z=0.5 sẵn nên cổng `z > 0.2` trong TES vẫn đúng ngữ nghĩa.
 #include "tglmt/gl46.h"
 #include "tglmt/Context.h"
 #include <cstdio>
@@ -16,7 +20,7 @@ static const char* kVS =
     "void main() {\n"
     "  vPos = aPos;\n"
     "  vBias = aBias + uBias;\n"
-    "  gl_Position = vec4(aPos, 0.0, 1.0);\n"
+    "  gl_Position = vec4(aPos, 0.5, 1.0);\n"
     "}\n";
 static const char* kTCS =
     "#version 460 core\n"
@@ -77,7 +81,7 @@ static tglmt::GLuint Compile(tglmt::GLenum type, const char* src, const char* nm
 int main() {
     tglmt::Context ctx("apple");
     tglmt::Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_tess_raw_input_apple SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_tess_raw_input_apple SKIP: no MTL device\n"); return 77; }
     using namespace tglmt::gl;
     auto target = ctx.device->makeRenderTarget(64, 64, tglmt::metal::PixelFormat::RGBA8Unorm);
     if (!target) { printf("FAIL target\n"); return 1; }

@@ -15,6 +15,7 @@
 //
 // Nhãn môi trường: REFERENCE_ONLY (backend Null — không có GPU).
 #include "tglmt/gl_c_api.h"
+#include "tglmt/gl46_types.h"
 #include "tglmt/gl_legacy_types.h"
 #include "tglmt/gl_context_api.h"
 #include "tglmt/Context.h"
@@ -84,8 +85,8 @@ static void TestGeneratedTables() {
                 "0x3000 (GL_CLIP_PLANE0/GL_CLIP_DISTANCE0 alias) không được reject ở Core");
     TGLMT_CHECK(!IsCompatOnlyEnableCap(0x3001u), "0x3001 alias cũng không reject");
     // Cap CORE không được nằm trong bảng.
-    for (GLenum cap : {0x0B71 /*GL_DEPTH_TEST*/, 0x0BE2 /*GL_BLEND*/,
-                       0x0B44 /*GL_CULL_FACE*/, 0x8B4F /*GL_SCISSOR_TEST*/}) {
+    for (GLenum cap : {0x0B71u /*GL_DEPTH_TEST*/, 0x0BE2u /*GL_BLEND*/,
+                       0x0B44u /*GL_CULL_FACE*/, GLenum(GL_SCISSOR_TEST) /*0x0C11; bản cũ dùng 0x8B4F=GL_SHADER_TYPE*/}) {
         TGLMT_CHECK(!IsCompatOnlyEnableCap((unsigned)cap),
                     "cap core không được nằm trong bảng compat-only");
     }
@@ -96,8 +97,8 @@ static void TestGeneratedTables() {
                     "pname fixed-function phải nằm trong bảng compat-only");
     }
     // Pname CORE không được nằm trong bảng.
-    for (GLenum p : {0x0BA2 /*GL_VIEWPORT*/, 0x0B73 /*GL_DEPTH_CLEAR_VALUE*/,
-                     0x8B4F /*GL_SCISSOR_TEST*/}) {
+    for (GLenum p : {0x0BA2u /*GL_VIEWPORT*/, 0x0B73u /*GL_DEPTH_CLEAR_VALUE*/,
+                     GLenum(GL_SCISSOR_TEST) /*0x0C11*/}) {
         TGLMT_CHECK(!IsCompatOnlyGetPName((unsigned)p),
                     "pname core không được nằm trong bảng compat-only");
     }
@@ -159,6 +160,27 @@ static void TestCoreRejects() {
     glEnable(0x0B71 /*GL_DEPTH_TEST*/);
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "Core Profile: cap core vẫn hợp lệ");
     glDisable(0x0B71);
+
+    // Hồi quy log thiết bị 2026-12-11: glEnable(GL_CULL_FACE) bị chối oan
+    // INVALID_ENUM vì thiếu trong IsKnownEnableCap (cull/polygon-offset
+    // không bao giờ bật). Mọi cap core dưới đây phải bật/tắt được và
+    // phản ánh vào glIsEnabled.
+    for (GLenum cap : {(GLenum)GL_CULL_FACE, (GLenum)GL_POLYGON_OFFSET_FILL,
+                       (GLenum)GL_POLYGON_OFFSET_LINE, (GLenum)GL_POLYGON_OFFSET_POINT,
+                       (GLenum)GL_DEBUG_OUTPUT_SYNCHRONOUS, (GLenum)GL_SCISSOR_TEST,
+                       (GLenum)GL_BLEND, (GLenum)GL_MULTISAMPLE}) {
+        DrainErrors();
+        glEnable(cap);
+        TGLMT_CHECK(glGetError() == GL_NO_ERROR, "Core Profile: glEnable(cap core) không lỗi");
+        TGLMT_CHECK(glIsEnabled(cap) == GL_TRUE, "Core Profile: cap core bật được (glIsEnabled)");
+        glDisable(cap);
+        DrainErrors();
+        TGLMT_CHECK(glIsEnabled(cap) == GL_FALSE, "Core Profile: cap core tắt được (glIsEnabled)");
+    }
+    // Cap lạ bịa vẫn bị chối đúng spec.
+    DrainErrors();
+    glEnable(0x12345678);
+    TGLMT_CHECK(glGetError() == GL_INVALID_ENUM, "cap lạ 0x12345678 vẫn INVALID_ENUM");
 
     // 0x3000 = GL_CLIP_DISTANCE0 ở Core ⇒ phải hợp lệ (alias với
     // GL_CLIP_PLANE0 của compat).

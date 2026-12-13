@@ -34,7 +34,7 @@ int main() {
     auto dev = CreateDevice("apple", nullptr);
     if (!dev || dev->isNull()) {
         printf("test_mip_grad_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
     std::string err;
     auto lib = dev->compileLibrary(kMSL, err);

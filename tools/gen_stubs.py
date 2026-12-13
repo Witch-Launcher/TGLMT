@@ -2,7 +2,9 @@
 """Sinh stub cho các hàm core 4.6 chưa được implement tay.
 Đảm bảo link đủ 698/698 mà vẫn TRUNG THỰC: stub log UNIMPLEMENTED qua debug callback
 và trả giá trị an toàn (0/null), không giả vờ pass.
-Usage: python3 tools/gen_stubs.py
+Usage: python3 tools/gen_stubs.py [--check]
+  --check: sinh vào thư mục tạm rồi diff với file thật (không ghi đè repo);
+           exit 0 nếu khớp, 1 nếu lệch.
 """
 import re, pathlib, xml.etree.ElementTree as ET, sys
 
@@ -13,6 +15,17 @@ import gen_version_inventory as gvi
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 GLXML = ROOT / "docs/khronos/gl.xml"
 OUT = ROOT / "src/gl/gl_stubs_gen.cpp"
+
+# --check: đổi đích ghi sang tmpdir, sinh như thường, diff ở cuối file.
+CHECK = "--check" in sys.argv[1:]
+if [a for a in sys.argv[1:] if a != "--check"]:
+    sys.exit("usage: gen_stubs.py [--check]")
+_REAL_OUT = OUT
+_TMPDIR = None
+if CHECK:
+    import tempfile
+    _TMPDIR = tempfile.mkdtemp(prefix="tglmt-gen-stubs-check-")
+    OUT = pathlib.Path(_TMPDIR) / OUT.name
 
 impl = set()
 for f in (ROOT / "src/gl").glob("*.cpp"):
@@ -89,3 +102,10 @@ with open(OUT, "w") as f:
         f.write("}\n")
     f.write("} // namespace tglmt::gl\n")
 print(f"[stubs] wrote {OUT}")
+
+if CHECK:
+    import shutil
+    _ok = _REAL_OUT.exists() and _REAL_OUT.read_bytes() == OUT.read_bytes()
+    print(f"[stubs] CHECK {'OK' if _ok else 'FAILED'}: {_REAL_OUT}")
+    shutil.rmtree(_TMPDIR, ignore_errors=True)
+    sys.exit(0 if _ok else 1)

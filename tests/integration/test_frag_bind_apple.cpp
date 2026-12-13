@@ -32,7 +32,7 @@ static GLuint MakeTex(int w, int h) {
 int main() {
     Context ctx("apple");
     Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_frag_bind_apple SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_frag_bind_apple SKIP: no MTL device\n"); return 77; }
     while (glGetError() != GL_NO_ERROR) {}
 
     GLuint vs = glCreateShader(0x8B31), fs = glCreateShader(0x8B30);

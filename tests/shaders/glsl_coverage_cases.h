@@ -423,7 +423,13 @@ inline int GLSLProbeRunAll(const std::vector<GLSLProbeCase>& all,
             }
         }
     } else {
-        for (size_t i = 0; i < N; ++i) metalOk[i] = convOk[i];
+        // Thiếu Metal compiler: KHÔNG được tự phong metalOk=convOk (đó là
+        // PASS convert-only giả). Trả -1 để caller SKIP (77) trung thực.
+        for (size_t i = 0; i < N; ++i) {
+            metalOk[i] = false;
+            if (convOk[i]) log[i] = "NO METAL TOOLCHAIN";
+        }
+        return -1;
     }
     // gl_ClipDistance[1]: giới hạn phần cứng của Metal (chỉ 1 [[clip_distance]])
     // ⇒ converter báo lỗi trung thực; đây là N/A đã biết, không phải gap.

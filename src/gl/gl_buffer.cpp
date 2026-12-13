@@ -180,7 +180,7 @@ void Context::FlushBufferStaging(GLuint buf) {
             // RAM pool nhưng dễ chạm nhánh chờ (bufWaitStall) khi GPU tụt hậu.
             const size_t kPool = opt.bufPoolSlots ? opt.bufPoolSlots : 1;
             if (bo.pool.size() != kPool) bo.pool.resize(kPool); // hạ setting → trả slot
-            const uint64_t done = cbCompleted.load(std::memory_order_relaxed);
+            const uint64_t done = cbCompleted ? cbCompleted->load(std::memory_order_relaxed) : 0;
             for (size_t i = 0; i < kPool; ++i) {
                 BufferObject::GpuSlot& sl = bo.pool[(bo.poolNext + i) % kPool];
                 if (sl.buf && sl.usedGen > done) continue; // GPU còn đang đọc slot này
@@ -280,7 +280,10 @@ void Context::FlushBufferStaging(GLuint buf) {
             if (rotated)
                 for (auto& sl : bo.pool)
                     if (sl.buf == target)
-                        sl.usedGen = cbCommitted.load(std::memory_order_relaxed);
+                        // +1: CB đầu tiên đọc slot này là CB sắp commit (draw
+                        // encode ngay sau flush). Draw-side stamp trong
+                        // gl_apple_draw.cpp ghi lại chính xác hơn khi bind.
+                        sl.usedGen = cbCommitted ? cbCommitted->load(std::memory_order_relaxed) + 1 : 1;
             bo.gpu = target; // draw sau dùng đúng buffer vừa ghi
         }
     }
@@ -314,9 +317,9 @@ static bool IsBufferTarget(GLenum t) {
         case 0x8F37:  // GL_COPY_WRITE_BUFFER
         case 0x8F3F:  // GL_DRAW_INDIRECT_BUFFER
         case 0x80EE:  // GL_PARAMETER_BUFFER
-        case 0x90EF:  // GL_DISPATCH_INDIRECT_BUFFER
+        case GL_DISPATCH_INDIRECT_BUFFER: // 0x90EE (0x90EF là *_BINDING — registry)
         case 0x90D2:  // GL_SHADER_STORAGE_BUFFER
-        case 0x91F2:  // GL_QUERY_BUFFER
+        case GL_QUERY_BUFFER: // 0x9192 (trước đây ghi 0x91F2 bịa)
         case 0x92C0:  // GL_ATOMIC_COUNTER_BUFFER
             return true;
         default:
@@ -328,6 +331,7 @@ static bool IsBufferTarget(GLenum t) {
 void glGenBuffers(GLsizei n, GLuint* buffers) {
     Context& c = Context::Current();
     if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !buffers) { c.errors.Record(0x0501); return; }
     c.registry.Gen(ObjectKind::Buffer, n, buffers);
     for (GLsizei i = 0; i < n; ++i) {
         c.buffers[buffers[i]] = BufferObject{buffers[i]};
@@ -336,6 +340,8 @@ void glGenBuffers(GLsizei n, GLuint* buffers) {
 }
 void glCreateBuffers(GLsizei n, GLuint* buffers) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !buffers) { c.errors.Record(0x0501); return; }
     c.registry.Create(ObjectKind::Buffer, n, buffers);
     for (GLsizei i = 0; i < n; ++i) {
         c.buffers[buffers[i]] = BufferObject{buffers[i]};
@@ -345,6 +351,7 @@ void glCreateBuffers(GLsizei n, GLuint* buffers) {
 void glDeleteBuffers(GLsizei n, const GLuint* buffers) {
     Context& c = Context::Current();
     if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !buffers) { c.errors.Record(0x0501); return; }
     c.registry.Delete(ObjectKind::Buffer, n, buffers);
     for (GLsizei i = 0; i < n; ++i) {
         GLuint b = buffers[i];
@@ -538,6 +545,7 @@ void glBufferData(GLenum target, GLsizeiptr size, const void* data, GLenum usage
 }
 void glNamedBufferData(GLuint b, GLsizeiptr size, const void* data, GLenum usage) {
     Context& c = Context::Current();
+    if (size < 0) { c.errors.Record(0x0501); return; } // như bản bound glBufferData
     auto it = c.buffers.find(b);
     if (it == c.buffers.end()) { c.errors.Record(0x0502); return; }
     if (it->second.immutable) { c.errors.Record(0x0502); return; }
@@ -615,7 +623,7 @@ void glBufferSubData(GLenum target, GLintptr offset, GLsizeiptr size, const void
     GLuint bid = c.state.BoundBuffer(target);
     BufferObject* bo = BoundBuf(target);
     if (!bo || !data) { if(!data) c.errors.Record(0x0501); return; }
-    if (offset < 0 || size < 0 || (size_t)(offset + size) > BufferLen(*bo)) { c.errors.Record(0x0501); return; }
+    if (offset < 0 || size < 0 || (size_t)offset > BufferLen(*bo) || (size_t)size > BufferLen(*bo) - (size_t)offset) { c.errors.Record(0x0501); return; }
     // Shadow còn → ghi vào shadow như cũ. Shadow rỗng (Apple backend — P1) →
     // payload carry theo range, ghi GPU ở FlushBufferStaging.
     const uint8_t* carry = nullptr;
@@ -633,7 +641,8 @@ void glNamedBufferSubData(GLuint b, GLintptr off, GLsizeiptr size, const void* d
     Context& c = Context::Current();
     auto it = c.buffers.find(b);
     if (it == c.buffers.end()) { c.errors.Record(0x0502); return; }
-    if (off < 0 || size < 0 || (size_t)(off + size) > BufferLen(it->second)) { c.errors.Record(0x0501); return; }
+    if (!data && size > 0) { c.errors.Record(0x0501); return; } // như bản bound
+    if (off < 0 || size < 0 || (size_t)off > BufferLen(it->second) || (size_t)size > BufferLen(it->second) - (size_t)off) { c.errors.Record(0x0501); return; }
     const uint8_t* carry = nullptr;
     if (!it->second.data.empty()) {
         if ((size_t)(off + size) > it->second.data.size())
@@ -659,7 +668,7 @@ void glGetNamedBufferSubData(GLuint b, GLintptr off, GLsizeiptr size, void* data
     Context& c = Context::Current();
     auto it = c.buffers.find(b);
     if (it == c.buffers.end()) { c.errors.Record(0x0502); return; }
-    if (off < 0 || size < 0 || (size_t)(off + size) > BufferLen(it->second)) { c.errors.Record(0x0501); return; }
+    if (off < 0 || size < 0 || (size_t)off > BufferLen(it->second) || (size_t)size > BufferLen(it->second) - (size_t)off) { c.errors.Record(0x0501); return; }
     Context::BufferView v = c.SyncBuffer(b);
     if (!v.p) { c.errors.Record(0x0502); return; }
     memcpy(data, v.p + off, (size_t)size);
@@ -671,7 +680,7 @@ void glCopyBufferSubData(GLenum rt, GLenum wt, GLintptr ro, GLintptr wo, GLsizei
     if (itR == c.buffers.end() || itW == c.buffers.end()) { c.errors.Record(0x0502); return; }
     if (ro < 0 || wo < 0 || size < 0) { c.errors.Record(0x0501); return; }
     // Metal: blit copyFromBuffer — ở Null backend copy CPU
-    if ((size_t)(ro + size) > BufferLen(itR->second) || (size_t)(wo + size) > BufferLen(itW->second)) { c.errors.Record(0x0501); return; }
+    if ((size_t)ro > BufferLen(itR->second) || (size_t)size > BufferLen(itR->second) - (size_t)ro || (size_t)wo > BufferLen(itW->second) || (size_t)size > BufferLen(itW->second) - (size_t)wo) { c.errors.Record(0x0501); return; }
     // Nguồn phải sync staging trước (SyncBuffer xả range chưa ghi).
     Context::BufferView src = c.SyncBuffer(r);
     if (!src.p) { c.errors.Record(0x0502); return; }
@@ -687,7 +696,8 @@ void glCopyNamedBufferSubData(GLuint r, GLuint w, GLintptr ro, GLintptr wo, GLsi
     Context& c = Context::Current();
     auto itR = c.buffers.find(r), itW = c.buffers.find(w);
     if (itR == c.buffers.end() || itW == c.buffers.end()) { c.errors.Record(0x0502); return; }
-    if ((size_t)(ro + size) > BufferLen(itR->second) || (size_t)(wo + size) > BufferLen(itW->second)) { c.errors.Record(0x0501); return; }
+    if (ro < 0 || wo < 0 || size < 0) { c.errors.Record(0x0501); return; } // như bản bound
+    if ((size_t)ro > BufferLen(itR->second) || (size_t)size > BufferLen(itR->second) - (size_t)ro || (size_t)wo > BufferLen(itW->second) || (size_t)size > BufferLen(itW->second) - (size_t)wo) { c.errors.Record(0x0501); return; }
     Context::BufferView src = c.SyncBuffer(r);
     if (!src.p) { c.errors.Record(0x0502); return; }
     if (!itW->second.data.empty()) {
@@ -752,7 +762,7 @@ void* glMapBufferRange(GLenum target, GLintptr off, GLsizeiptr len, GLbitfield a
     GLuint bid = c.state.BoundBuffer(target);
     BufferObject* bo = BoundBuf(target);
     if (!bo) return nullptr;
-    if (off < 0 || len < 0 || (size_t)(off + len) > BufferLen(*bo)) { c.errors.Record(0x0501); return nullptr; }
+    if (off < 0 || len < 0 || (size_t)off > BufferLen(*bo) || (size_t)len > BufferLen(*bo) - (size_t)off) { c.errors.Record(0x0501); return nullptr; }
     if (!MapAccessOk(c, *bo, len, access)) return nullptr;
     c.SyncComputeWritesTo(bid); // P1: compute đang ghi → chờ trước khi trả con trỏ
     c.FlushBufferStaging(bid);
@@ -797,7 +807,7 @@ void* glMapNamedBufferRange(GLuint b, GLintptr off, GLsizeiptr len, GLbitfield a
     Context& c = Context::Current();
     auto it = c.buffers.find(b);
     if (it == c.buffers.end()) { c.errors.Record(0x0502); return nullptr; }
-    if (off < 0 || len < 0 || (size_t)(off + len) > BufferLen(it->second)) { c.errors.Record(0x0501); return nullptr; }
+    if (off < 0 || len < 0 || (size_t)off > BufferLen(it->second) || (size_t)len > BufferLen(it->second) - (size_t)off) { c.errors.Record(0x0501); return nullptr; }
     if (!MapAccessOk(c, it->second, len, access)) return nullptr;
     c.SyncComputeWritesTo(b); // P1
     c.FlushBufferStaging(b);
@@ -820,6 +830,7 @@ GLboolean glUnmapBuffer(GLenum target) {
     GLuint bid = c.state.BoundBuffer(target);
     BufferObject* bo = BoundBuf(target);
     if (!bo) return 0;
+    if (!bo->mapped) { c.errors.Record(0x0502); return 0; } // chưa map ⇒ INVALID_OPERATION
     bo->mapped = false;
     // Map đã flush staging trước đó; Unmap ghi trực tiếp GPU nên staging còn lại
     // (nếu có SubData xen giữa Map/Unmap) phải xóa để tránh ghi đè dữ liệu map.
@@ -843,6 +854,7 @@ GLboolean glUnmapNamedBuffer(GLuint b) {
     Context& c = Context::Current();
     auto it = c.buffers.find(b);
     if (it == c.buffers.end()) { c.errors.Record(0x0502); return 0; }
+    if (!it->second.mapped) { c.errors.Record(0x0502); return 0; } // chưa map ⇒ INVALID_OPERATION
     it->second.mapped = false;
     c.FlushBufferStaging(b);
     // Mirror bản bound: didModify + chép ngược shadow (map trả con trỏ GPU).
@@ -986,7 +998,7 @@ void glClearNamedBufferSubData(GLuint b, GLenum inf, GLintptr off, GLsizeiptr si
     if (!ClearFormatSupported(inf)) { c.errors.Record(0x0500); return; }
     auto it = c.buffers.find(b);
     if (it == c.buffers.end()) { c.errors.Record(0x0502); return; }
-    if (off < 0 || size < 0 || (size_t)(off + size) > BufferLen(it->second)) { c.errors.Record(0x0501); return; }
+    if (off < 0 || size < 0 || (size_t)off > BufferLen(it->second) || (size_t)size > BufferLen(it->second) - (size_t)off) { c.errors.Record(0x0501); return; }
     const uint8_t* carry = nullptr;
     std::vector<uint8_t> tmp;
     if (!it->second.data.empty()) {

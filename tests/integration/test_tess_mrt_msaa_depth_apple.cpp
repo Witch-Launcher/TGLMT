@@ -60,7 +60,7 @@ static void Read(tglmt::GLenum slot, unsigned char out[4]) {
 }
 int main() {
     tglmt::Context ctx("apple"); tglmt::Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_tess_mrt_msaa_depth_apple SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_tess_mrt_msaa_depth_apple SKIP: no MTL device\n"); return 77; }
     using namespace tglmt::gl;
     while (glGetError() != 0) {}
     tglmt::GLuint nearP = MakeProgram(0.25f), farP = MakeProgram(0.75f);

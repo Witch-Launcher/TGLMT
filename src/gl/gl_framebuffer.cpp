@@ -3,6 +3,7 @@
 #include "tglmt/gl46.h"
 #include "tglmt/Context.h"
 #include "tglmt/GLAppleDraw.h"
+#include "tglmt/LegacyBeginEnd.h"
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -28,16 +29,22 @@ static void ClrProbeLog(Context& c, GLuint fbo, GLbitfield mask) {
 }
 void glGenFramebuffers(GLsizei n, GLuint* f) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !f) { c.errors.Record(0x0501); return; }
     c.registry.Gen(ObjectKind::Framebuffer, n, f);
     for (GLsizei i = 0; i < n; ++i) c.fbos[f[i]] = FramebufferObject{f[i]};
 }
 void glCreateFramebuffers(GLsizei n, GLuint* f) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !f) { c.errors.Record(0x0501); return; }
     c.registry.Create(ObjectKind::Framebuffer, n, f);
     for (GLsizei i = 0; i < n; ++i) c.fbos[f[i]] = FramebufferObject{f[i]};
 }
 void glDeleteFramebuffers(GLsizei n, const GLuint* f) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !f) { c.errors.Record(0x0501); return; }
     c.registry.Delete(ObjectKind::Framebuffer, n, f);
     ++c.objectGen; // cache wrap-target theo FBO không còn hợp lệ
     // GL 4.6 §9.2: xóa FBO đang bind → binding tự về 0 (default FB), không
@@ -63,8 +70,9 @@ void glBindFramebuffer(GLenum t, GLuint f) {
 }
 static bool AttachToFBO(Context& c, GLuint fbo, GLenum attach, GLuint tex,
                         GLint level, GLint layer = -1,
-                        GLenum objType = 0x8DE1 /*GL_TEXTURE*/, GLuint objName = 0);
+                        GLenum objType = 0x1702 /*GL_TEXTURE (spec §9.4; 0x8DE1 là MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS)*/, GLuint objName = 0);
 static GLuint ResolveFBOForTarget(Context& c, GLenum t);
+static bool IsValidFboTarget(GLenum t);
 
 static bool SupportedRenderbufferFormat(GLenum inf) {
     switch (inf) {
@@ -123,16 +131,22 @@ void glBindRenderbuffer(GLenum t, GLuint r) {
 }
 void glGenRenderbuffers(GLsizei n, GLuint* r) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !r) { c.errors.Record(0x0501); return; }
     c.registry.Gen(ObjectKind::Renderbuffer, n, r);
     for (GLsizei i = 0; i < n; ++i) c.renderbuffers[r[i]] = RenderbufferObject{r[i]};
 }
 void glCreateRenderbuffers(GLsizei n, GLuint* r) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !r) { c.errors.Record(0x0501); return; }
     c.registry.Create(ObjectKind::Renderbuffer, n, r);
     for (GLsizei i = 0; i < n; ++i) c.renderbuffers[r[i]] = RenderbufferObject{r[i]};
 }
 void glDeleteRenderbuffers(GLsizei n, const GLuint* r) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !r) { c.errors.Record(0x0501); return; }
     std::vector<GLuint> textures;
     for (GLsizei i = 0; i < n; ++i) {
         auto it = c.renderbuffers.find(r[i]);
@@ -188,6 +202,7 @@ static bool AttachRenderbuffer(Context& c, GLuint fbo, GLenum attach, GLenum rt,
 }
 void glFramebufferRenderbuffer(GLenum t, GLenum a, GLenum rt, GLuint r) {
     Context& c = Context::Current();
+    if (!IsValidFboTarget(t)) { c.errors.Record(0x0500); return; }
     AttachRenderbuffer(c, ResolveFBOForTarget(c, t), a, rt, r);
 }
 void glNamedFramebufferRenderbuffer(GLuint f, GLenum a, GLenum rt, GLuint r) {
@@ -202,6 +217,10 @@ void glFramebufferTexture1D(GLenum t, GLenum a, GLenum tx, GLuint x, GLint l) {
     // TGLMT FBO model không phân biệt dimension: attach như 2D.
     glFramebufferTexture2D(t, a, tx, x, l);
 }
+static bool IsValidFboTarget(GLenum t) {
+    return t == 0x8CA8 /*GL_READ_FRAMEBUFFER*/ || t == 0x8CA9 /*GL_DRAW_FRAMEBUFFER*/ ||
+           t == 0x8D40 /*GL_FRAMEBUFFER*/;
+}
 static GLuint ResolveFBOForTarget(Context& c, GLenum t) {
     // Spec §9.2 (đối chiếu client.jar 26.1.2 DirectStateAccess$Emulated):
     // Emulated.bindFrameBufferTextures(fbo, color, depth, level, target) gọi
@@ -213,26 +232,35 @@ static GLuint ResolveFBOForTarget(Context& c, GLenum t) {
     // DRAW (0x8CA9) và FRAMEBUFFER (0x8D40) → DRAW (khi bind qua FRAMEBUFFER
     // thì READ==DRAW nên tương đương; khi READ!=DRAW thì FRAMEBUFFER theo spec
     // tác động DRAW).
-    return c.state.BoundDrawFBO();
+    if (t == 0x8CA9 /*GL_DRAW_FRAMEBUFFER*/ || t == 0x8D40 /*GL_FRAMEBUFFER*/)
+        return c.state.BoundDrawFBO();
+    // Target lạ ⇒ INVALID_ENUM + 0 (trước đây rơi về DRAW câm). Các caller
+    // đều đã guard IsValidFboTarget ở đầu nên nhánh này chỉ là phòng thủ.
+    c.errors.Record(0x0500);
+    return 0;
 }
 void glFramebufferTexture2D(GLenum t, GLenum a, GLenum tx, GLuint x, GLint l) {
     Context& c = Context::Current();
+    if (!IsValidFboTarget(t)) { c.errors.Record(0x0500); return; }
     GLint layer = (tx >= 0x8515 && tx <= 0x851A) ? (GLint)(tx - 0x8515) : -1;
     AttachToFBO(c, ResolveFBOForTarget(c, t), a, x, l, layer);
 }
 void glFramebufferTexture3D(GLenum t, GLenum a, GLenum tx, GLuint x, GLint l, GLint z) {
     Context& c = Context::Current();
+    if (!IsValidFboTarget(t)) { c.errors.Record(0x0500); return; }
     AttachToFBO(c, ResolveFBOForTarget(c, t), a, x, l, z);
     (void)tx;
 }
 void glFramebufferTextureLayer(GLenum t, GLenum a, GLuint x, GLint l, GLint layer) {
     Context& c = Context::Current();
+    if (!IsValidFboTarget(t)) { c.errors.Record(0x0500); return; }
     AttachToFBO(c, ResolveFBOForTarget(c, t), a, x, l, layer);
 }
 // P8 ARB_geometry_shader4 (base cho glFramebufferTextureFaceARB alias):
 // Attach 1 face của cube map (hoặc layer của array) vào FBO.
 void glFramebufferTextureFace(GLenum t, GLenum a, GLuint x, GLint l, GLenum face) {
     Context& c = Context::Current();
+    if (!IsValidFboTarget(t)) { c.errors.Record(0x0500); return; }
     GLint layer = (face >= 0x8515 && face <= 0x851A) ? (GLint)(face - 0x8515) : -1;
     AttachToFBO(c, ResolveFBOForTarget(c, t), a, x, l, layer);
 }
@@ -242,9 +270,34 @@ static bool AttachToFBO(Context& c, GLuint fbo, GLenum attach, GLuint tex,
     if (fbo == 0) { c.errors.Record(0x0502); return false; } // default FB không attach
     auto it = c.fbos.find(fbo);
     if (it == c.fbos.end()) { c.errors.Record(0x0502); return false; }
-    if (level < 0) { c.errors.Record(0x0501); return false; }
+    if (level < 0 || level > 30) { c.errors.Record(0x0501); return false; } // >30: (w>>level) UB/shift vô nghĩa
+    if (tex && objType == 0x1702 /*GL_TEXTURE (spec §9.4; 0x8DE1 là MAX_GEOMETRY_TOTAL_OUTPUT_COMPONENTS)*/ && !c.textures.count(tex)) {
+        c.errors.Record(0x0502); return false; // texture id chưa tồn tại
+    }
     auto& f = it->second;
     if (objName == 0) objName = tex;  // texture: tên object = id texture
+    // Encoder đang mở có thể đang vẽ vào attachment cũ (depth/level cũ) —
+    // đóng encoder trước khi đổi attachment để không vẽ vào target đã thay.
+    // Nhưng re-attach ĐÚNG giá trị cũ (game gắn lại cùng texture level 0 mỗi
+    // frame) thì flush thừa: mỗi flush = 1 CB mới + encoder mới cho draw sau
+    // (đo thiết bị: ~9 glFramebufferTexture2D/frame, encNew 13.9/frame).
+    // Chỉ flush khi (tex, level, layer) của slot thật sự đổi; objType/objName
+    // không ảnh hưởng pass đang mở.
+    bool attachChanged = true;
+    if (attach == 0x8CE0) {
+        attachChanged = !(f.colorTex[0] == tex && f.colorLevel[0] == level && f.colorLayer[0] == layer);
+    } else if (attach >= 0x8CE0 && attach <= 0x8CE7) {
+        const GLenum k = attach - 0x8CE0;
+        attachChanged = !(f.colorTex[k] == tex && f.colorLevel[k] == level && f.colorLayer[k] == layer);
+    } else if (attach == 0x8D00) {
+        attachChanged = !(f.depthTex == tex && f.depthLevel == level && f.depthLayer == layer);
+    } else if (attach == 0x8D20) {
+        attachChanged = !(f.stencilTex == tex && f.stencilLevel == level && f.stencilLayer == layer);
+    } else if (attach == 0x821A || attach == 0x84F9) {
+        attachChanged = !(f.depthStencilTex == tex && f.depthStencilLevel == level &&
+                          f.depthStencilLayer == layer);
+    }
+    if (attachChanged && c.pendingEncoder) c.FlushPendingEncoder();
     if (attach == 0x8CE0) {
         f.colorTex[0] = tex; f.colorLevel[0] = level; f.colorLayer[0] = layer;
         f.colorObjType[0] = tex ? objType : 0; f.colorObjName[0] = tex ? objName : 0;
@@ -295,6 +348,7 @@ void glNamedFramebufferTextureLayer(GLuint f, GLenum a, GLuint x, GLint l, GLint
 void glFramebufferParameteri(GLenum t, GLenum p, GLint v) {
     // P10 ARB_framebuffer_no_attachments + ARB_sample_locations.
     Context& c = Context::Current();
+    if (!IsValidFboTarget(t)) { c.errors.Record(0x0500); return; }
     GLuint fbo = ResolveFBOForTarget(c, t);
     if (fbo == 0) {
         // Default framebuffer chỉ nhận 2 pname sample-location (spec ARB_sample_locations).
@@ -309,6 +363,11 @@ void glFramebufferParameteri(GLenum t, GLenum p, GLint v) {
     // Pnames: DEFAULT_WIDTH(0x9310), HEIGHT(0x9311), LAYERS(0x9312),
     // SAMPLES(0x9313), FIXED_SAMPLE_LOCATIONS(0x9314),
     // FRAMEBUFFER_PROGRAMMABLE_SAMPLE_LOCATIONS(0x9342), PIXEL_GRID(0x9343).
+    // Validate TRƯỚC khi store: giá trị âm cho các pname số học ⇒
+    // INVALID_VALUE và không lưu (trước đây lưu rồi mới báo lỗi).
+    if ((p == 0x9310 || p == 0x9311 || p == 0x9312 || p == 0x9313) && v < 0) {
+        c.errors.Record(0x0501); return; // INVALID_VALUE
+    }
     if (p == 0x9310) f.defaultWidth = v;
     else if (p == 0x9311) f.defaultHeight = v;
     else if (p == 0x9312) f.defaultLayers = v;
@@ -317,7 +376,6 @@ void glFramebufferParameteri(GLenum t, GLenum p, GLint v) {
     else if (p == 0x9342) f.programmableSampleLocations = (GLboolean)(v ? 1 : 0);
     else if (p == 0x9343) f.sampleLocationPixelGrid = (GLboolean)(v ? 1 : 0);
     else { c.errors.Record(0x0500); return; } // INVALID_ENUM
-    if (v < 0 && p >= 0x9310 && p <= 0x9313) { c.errors.Record(0x0501); return; }
 }
 void glNamedFramebufferParameteri(GLuint f, GLenum p, GLint v) {
     Context& c = Context::Current();
@@ -325,6 +383,10 @@ void glNamedFramebufferParameteri(GLuint f, GLenum p, GLint v) {
     if (it == c.fbos.end()) { c.errors.Record(0x0502); return; }
     // Reuse logic bằng cách bind tạm? Đơn giản: set trực tiếp (giống trên).
     auto& fo = it->second;
+    // Validate trước khi store (như bản bound): âm ⇒ INVALID_VALUE, không lưu.
+    if ((p == 0x9310 || p == 0x9311 || p == 0x9312 || p == 0x9313) && v < 0) {
+        c.errors.Record(0x0501); return;
+    }
     if (p == 0x9310) fo.defaultWidth = v;
     else if (p == 0x9311) fo.defaultHeight = v;
     else if (p == 0x9312) fo.defaultLayers = v;
@@ -333,11 +395,11 @@ void glNamedFramebufferParameteri(GLuint f, GLenum p, GLint v) {
     else if (p == 0x9342) fo.programmableSampleLocations = (GLboolean)(v ? 1 : 0);
     else if (p == 0x9343) fo.sampleLocationPixelGrid = (GLboolean)(v ? 1 : 0);
     else { c.errors.Record(0x0500); return; }
-    if (v < 0 && p >= 0x9310 && p <= 0x9313) { c.errors.Record(0x0501); return; }
 }
 void glGetFramebufferParameteriv(GLenum t, GLenum p, GLint* v) {
     Context& c = Context::Current();
     if (!v) return;
+    if (!IsValidFboTarget(t)) { c.errors.Record(0x0500); return; }
     GLuint fbo = ResolveFBOForTarget(c, t);
     if (fbo == 0) {
         if (p == 0x9342) *v = c.ext.defaultProgrammableSampleLocations;
@@ -448,6 +510,13 @@ static void ApplyDrawBuffers(Context& c, GLuint fbo, std::vector<GLenum> v) {
 static bool ValidateDrawBufferArray(Context& c, const GLenum* b, GLsizei n,
                                     bool fboMode) {
     for (GLsizei i = 0; i < n; ++i) {
+        // GL 4.5+ §17.4.1: GL_BACK trong bufs hợp lệ trên default framebuffer
+        // khi n==1 (ghi vào back-left / left nếu single-buffered); n!=1 →
+        // INVALID_OPERATION. (FRONT/LEFT/RIGHT/FRONT_AND_BACK vẫn bị cấm.)
+        if (!fboMode && b[i] == 0x0405 /*GL_BACK*/) {
+            if (n != 1) { c.errors.Record(0x0502); return false; }
+            continue;
+        }
         BufConstResult r = ClassifyBufferConst(b[i], /*plural=*/true, fboMode);
         if (r == BufConstResult::InvalidOp) { c.errors.Record(0x0502); return false; }
         if (r == BufConstResult::InvalidEnum) { c.errors.Record(0x0500); return false; }
@@ -536,7 +605,7 @@ static GLenum CheckFramebufferComplete(Context& c, FramebufferObject& f) {
 GLenum glCheckFramebufferStatus(GLenum t) {
     Context& c = Context::Current();
     // target phải là DRAW(0x8CA9) / READ(0x8CA8) / FRAMEBUFFER(0x8D40)
-    if (t != 0x8CA9 && t != 0x8CA8 && t != 0x8D40) { c.errors.Record(0x0500); return 0; }
+    if (!IsValidFboTarget(t)) { c.errors.Record(0x0500); return 0; }
     GLuint fbo = ResolveFBOForTarget(c, t);
     if (fbo == 0) return 0x8CD5; // default framebuffer
     auto it = c.fbos.find(fbo);
@@ -818,6 +887,9 @@ static void BlitWithDefault(Context& c, GLuint readFbo, GLuint drawFbo,
 }
 void glBlitFramebuffer(GLint s0, GLint s1, GLint s2, GLint s3, GLint d0, GLint d1, GLint d2, GLint d3, GLbitfield m, GLenum f) {
     Context& c = Context::Current();
+    if (f != 0x2600 /*GL_NEAREST*/ && f != 0x2601 /*GL_LINEAR*/) {
+        c.errors.Record(0x0500); return; // INVALID_ENUM
+    }
     c.FlushPendingEncoder(); // IR: blit đọc texture GPU → phải commit batch trước
     c.FlushAllBufferStaging();
     c.FlushAllTextureStaging();
@@ -915,7 +987,7 @@ void glBlitFramebuffer(GLint s0, GLint s1, GLint s2, GLint s3, GLint d0, GLint d
                             uint32_t sxp = (uint32_t)s0 + x * (uint32_t)sw / (uint32_t)dw;
                             uint32_t syp = (uint32_t)s1 + y * (uint32_t)sh / (uint32_t)dh;
                             if (sxp >= rw || syp >= rh) continue;
-                            if ((size_t)syp * rw + sxp > srcPx->size() / 4) continue;
+                            if ((size_t)syp * rw + sxp >= srcPx->size() / 4) continue;
                             memcpy(dstPx->data() + (((size_t)(d1 + y) * ww + (d0 + x)) * 4),
                                    srcPx->data() + ((size_t)syp * rw + sxp) * 4, 4);
                         }
@@ -990,9 +1062,12 @@ static void MarkInvalidate(Context& c, GLuint fboId, GLenum attachment) {
     } else if (attachment == 0x821A /*DEPTH_STENCIL_ATTACHMENT*/) {
         mark(fit->second.depthStencilTex);
         mark(fit->second.depthTex);
-    } else if (attachment == 0x1902 /*DEPTH*/ || attachment == 0x1903 /*STENCIL*/) {
+    } else if (attachment == GL_DEPTH) { // 0x1801 (registry; 0x1902 là DEPTH_COMPONENT)
         mark(fit->second.depthTex);
-    } else if (attachment == 0x84F9 /*COLOR*/) {
+    } else if (attachment == GL_STENCIL) { // 0x1802 (registry; 0x1903 là RED)
+        mark(fit->second.stencilTex);
+        mark(fit->second.depthStencilTex);
+    } else if (attachment == GL_COLOR) { // 0x1800 (registry; 0x84F9 là DEPTH_STENCIL_ATTACHMENT)
         for (auto& [k, v] : fit->second.colorTex) mark(v);
     }
 }
@@ -1077,6 +1152,7 @@ void glInvalidateNamedFramebufferSubData(GLuint f, GLsizei n, const GLenum* a,
 }
 void glClear(GLbitfield m) {
     Context& c = Context::Current();
+    if (LegacyCheckBeginEndAllowed(c, "glClear")) return; // cấm trong Begin/End (§2.6.3)
     Context::PhaseTimer pt(c.appleStats, &Context::AppleStats::nsClear);
     // Metal: renderPass loadAction=Clear + clearColor/Depth/Stencil — Null: ghi shadow để test đọc
     c.state.SetShadow(0x0B00 /*CLEAR_STATE_MARKER*/, &m, 4);

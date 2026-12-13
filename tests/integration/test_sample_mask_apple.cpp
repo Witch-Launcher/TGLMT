@@ -13,7 +13,7 @@ static GLuint Make(){ GLuint v=glCreateShader(0x8B31);glShaderSource(v,1,&kVS,nu
  GLuint p=glCreateProgram();glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);return p; }
 int main(){
  Context ctx("apple"); Context::MakeCurrent(&ctx);
- if(ctx.device->isNull()){printf("test_sample_mask_apple SKIP: no MTL device\n");return 0;}
+ if(ctx.device->isNull()){printf("test_sample_mask_apple SKIP: no MTL device\n");return 77;}
  while(glGetError()!=GL_NO_ERROR){}
  GLuint prog=Make(),vao=0,vbo=0;glGenVertexArrays(1,&vao);glBindVertexArray(vao);
  float tri[6]={-1,-1,3,-1,-1,3};glGenBuffers(1,&vbo);glBindBuffer(0x8892,vbo);

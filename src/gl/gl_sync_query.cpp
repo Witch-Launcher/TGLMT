@@ -42,6 +42,7 @@ void glWaitSync(GLsync s, GLbitfield f, GLuint64 t) {
 }
 void glGenQueries(GLsizei n, GLuint* ids) {
     Context& c = Context::Current();
+    if (n < 0 || (n > 0 && !ids)) { c.errors.Record(0x0501); return; }
     c.registry.Gen(ObjectKind::Query, n, ids);
     for (GLsizei i = 0; i < n; ++i) c.queries[ids[i]] = QueryObject{ids[i]};
 }
@@ -70,6 +71,7 @@ void glCreateQueries(GLenum t, GLsizei n, GLuint* ids) {
 }
 void glDeleteQueries(GLsizei n, const GLuint* ids) {
     Context& c = Context::Current();
+    if (n < 0 || (n > 0 && !ids)) { c.errors.Record(0x0501); return; }
     c.registry.Delete(ObjectKind::Query, n, ids);
     for (GLsizei i = 0; i < n; ++i) c.queries.erase(ids[i]);
 }
@@ -132,6 +134,10 @@ void glBeginQuery(GLenum t, GLuint id) {
     if (PipeStatOf(c.pipeStats, t, &v)) it->second.pipeSnapshot = v;
     // Occlusion: chỉ backend thật mới set visibility (Null không render → 0).
     if (IsOcclusionTarget(t) && c.device && !c.device->isNull()) {
+        // Flush encoder đang mở TRƯỚC (như TIME_ELAPSED): draw trước query
+        // phải nằm trong CB riêng đã commit, nếu không visibility của chúng
+        // bị tính lẫn vào query (pass đang mở đã đính visibility buffer).
+        c.FlushPendingEncoder();
         metal::IBuffer* vis = c.device->visibilityBuffer();
         if (vis && vis->contents()) {
             static uint64_t next = 0;

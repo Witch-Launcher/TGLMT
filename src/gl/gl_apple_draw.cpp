@@ -110,62 +110,95 @@ static std::shared_ptr<metal::IBuffer> TempUpload(Context& c, const void* data, 
 // Fallback chống GPU fault trên A11 (status=5 SubmissionsIgnored đã quan sát):
 // argument texture/buffer KHÔNG BAO GIỜ được để trống — GL quy định incomplete
 // texture = (0,0,0,1), UBO unbound = undefined (ta chọn 0, an toàn hơn fault).
-// Cache theo device (thread_local như SamplerForUnit).
+// Cache theo device (thread_local như SamplerForUnit). Khoá = deviceSerial()
+// (contract bridge: 0 = backend không có serial, Apple có serial thật,
+// Null=1) — KHÔNG key bằng IDevice* trần (allocator tái dùng địa chỉ sau khi
+// device cũ chết ⇒ cache trả texture/buffer của device cũ cho device mới).
+// Backend serial=0 (không có serial thật): rơi về con trỏ device để hai
+// device serial-less khác nhau không bao giờ dùng chung entry.
+static uint64_t DeviceKey(Context& c) {
+    uint64_t s = c.device ? c.device->deviceSerial() : 0;
+    return s ? s : (uint64_t)(uintptr_t)c.device.get();
+}
 static std::shared_ptr<metal::ITexture> FallbackBlackTex(Context& c) {
-    static thread_local std::map<metal::IDevice*, std::shared_ptr<metal::ITexture>> cache;
-    auto it = cache.find(c.device.get());
+    static thread_local std::map<uint64_t, std::shared_ptr<metal::ITexture>> cache;
+    const uint64_t dk = DeviceKey(c);
+    auto it = cache.find(dk);
     if (it != cache.end() && it->second) return it->second;
     uint8_t black[4] = {0, 0, 0, 255};
     auto t = c.device->newTextureWithBytes(1, 1, metal::PixelFormat::RGBA8Unorm, black, 4);
-    if (t) cache[c.device.get()] = t;
+    if (t) cache[dk] = t;
     return t;
 }
 // Depth 1x1 cho sampler2DShadow unbound: MSL param depth2d → Metal BẮT texture
 // depth; bind RGBA8 vào depth2d = validation fail/GPU fault. Nội dung Private
 // chưa init (coi như 0) — GL incomplete shadow tex cũng trả 0.
 static std::shared_ptr<metal::ITexture> FallbackShadowTex(Context& c) {
-    static thread_local std::map<metal::IDevice*, std::shared_ptr<metal::ITexture>> cache;
-    auto it = cache.find(c.device.get());
+    static thread_local std::map<uint64_t, std::shared_ptr<metal::ITexture>> cache;
+    const uint64_t dk = DeviceKey(c);
+    auto it = cache.find(dk);
     if (it != cache.end() && it->second) return it->second;
     auto t = c.device->newDepthTexture(1, 1, metal::PixelFormat::Depth32Float);
-    if (t) cache[c.device.get()] = t;
+    if (t) {
+        // Texture Private MỚI TẠO chứa rác (chưa init) ≠ 0 — GL incomplete
+        // shadow tex phải trả 0. Ghi 0 qua đường upload sẵn có của bridge
+        // (updateTexture: staging+blit cho Private, cùng queue ⇒ draw sau
+        // thấy 0). Bridge không có clearTexture/memset chuyên dụng (đã đọc
+        // MetalInterface.h) — updateTexture là đường rẻ nhất sẵn có; nếu
+        // backend từ chối thì giữ texture như cũ + LogDebug 1 lần (rủi ro
+        // còn lại: đọc rác thay vì 0 trên backend đó).
+        float zero = 0.0f; // Depth32Float texel = 4B
+        if (!c.device->updateTexture(t.get(), 0, 0, 1, 1, &zero, 4)) {
+            static bool loggedShadowClear = false;
+            if (!loggedShadowClear) {
+                loggedShadowClear = true;
+                c.LogDebug(0, 0, 0, 0,
+                           "AppleDrawGL: fallback shadow texture khong clear duoc "
+                           "qua updateTexture (backend tu choi) — giu nguyen noi dung");
+            }
+        }
+        cache[dk] = t;
+    }
     return t;
 }
 static std::shared_ptr<metal::ITexture> FallbackBlackCube(Context& c) {
-    static thread_local std::map<metal::IDevice*, std::shared_ptr<metal::ITexture>> cache;
-    auto it = cache.find(c.device.get());
+    static thread_local std::map<uint64_t, std::shared_ptr<metal::ITexture>> cache;
+    const uint64_t dk = DeviceKey(c);
+    auto it = cache.find(dk);
     if (it != cache.end() && it->second) return it->second;
     auto t = c.device->newCubeTexture(1, metal::PixelFormat::RGBA8Unorm);
     if (t) {
         uint8_t black[4] = {0, 0, 0, 255};
         for (uint32_t f = 0; f < 6; ++f)
             c.device->updateCubeFace(t.get(), f, black, 4);
-        cache[c.device.get()] = t;
+        cache[dk] = t;
     }
     return t;
 }
 
 static std::shared_ptr<metal::ITexture> FallbackBlackArray(Context& c) {
-    static thread_local std::map<metal::IDevice*, std::shared_ptr<metal::ITexture>> cache;
-    auto it = cache.find(c.device.get());
+    static thread_local std::map<uint64_t, std::shared_ptr<metal::ITexture>> cache;
+    const uint64_t dk = DeviceKey(c);
+    auto it = cache.find(dk);
     if (it != cache.end() && it->second) return it->second;
     auto t = c.device->newTexture2DArray(1, 1, 1, metal::PixelFormat::RGBA8Unorm);
     if (t) {
         uint8_t black[4] = {0, 0, 0, 255};
         c.device->updateTexture3DLevel(t.get(), 0, 0, 0, 0, 1, 1, black, 4);
-        cache[c.device.get()] = t;
+        cache[dk] = t;
     }
     return t;
 }
 static std::shared_ptr<metal::ITexture> FallbackBlack3D(Context& c) {
-    static thread_local std::map<metal::IDevice*, std::shared_ptr<metal::ITexture>> cache;
-    auto it = cache.find(c.device.get());
+    static thread_local std::map<uint64_t, std::shared_ptr<metal::ITexture>> cache;
+    const uint64_t dk = DeviceKey(c);
+    auto it = cache.find(dk);
     if (it != cache.end() && it->second) return it->second;
     auto t = c.device->newTexture3D(1, 1, 1, metal::PixelFormat::RGBA8Unorm);
     if (t) {
         uint8_t black[4] = {0, 0, 0, 255};
         c.device->updateTexture3DLevel(t.get(), 0, 0, 0, 0, 1, 1, black, 4);
-        cache[c.device.get()] = t;
+        cache[dk] = t;
     }
     return t;
 }
@@ -175,17 +208,43 @@ static std::shared_ptr<metal::ITexture> FallbackForKind(Context& c, char kind) {
         case 'S': return FallbackShadowTex(c);
         case 'A': return FallbackBlackArray(c);
         case '3': case 'x': case 'y': return FallbackBlack3D(c);
+        // 'B'/'I'/'U' (samplerBuffer): MSL là texture_buffer theo phần tử, KHÔNG
+        // có API tạo buffer-texture trong MetalInterface (đã đọc header + bridge:
+        // không newBufferTexture) ⇒ rơi xuống RGBA8 2D như cũ. Đây là fallback
+        // SAI LOẠI (shader đọc sẽ ra dữ liệu đen/undefined) nhưng không fault;
+        // cần bridge thêm API mới — ghi nhận là rủi ro còn lại, không tự chế.
         default: return FallbackBlackTex(c);
     }
 }
-static std::shared_ptr<metal::IBuffer> FallbackZeroBuf(Context& c) {
-    static thread_local std::map<metal::IDevice*, std::shared_ptr<metal::IBuffer>> cache;
-    auto it = cache.find(c.device.get());
+// Zero buffer cho block thiếu/bind thừa: kích thước theo nhu cầu THẬT của block
+// (trueSize từ reflection) — trước đây dùng chung 1 buffer 256B cho MỌI block:
+// block lớn hơn đọc vượt MTLBuffer đã bind = validation fault trên A11.
+// Cache theo (deviceKey, size đã làm tròn lên lũy thừa 2, tối thiểu 256B).
+static std::shared_ptr<metal::IBuffer> FallbackZeroBuf(Context& c, size_t needBytes = 256) {
+    size_t rounded = 256;
+    while (rounded < needBytes) rounded <<= 1;
+    static thread_local std::map<std::pair<uint64_t, size_t>,
+                                  std::shared_ptr<metal::IBuffer>> cache;
+    const auto key = std::make_pair(DeviceKey(c), rounded);
+    auto it = cache.find(key);
     if (it != cache.end() && it->second) return it->second;
-    uint8_t z[256] = {0};
-    auto b = c.device->newBufferWithBytes(z, sizeof(z), metal::StorageMode::Shared);
-    if (b) cache[c.device.get()] = b;
+    std::vector<uint8_t> z(rounded, 0);
+    auto b = c.device->newBufferWithBytes(z.data(), z.size(), metal::StorageMode::Shared);
+    if (b) cache[key] = b;
     return b;
+}
+// Đóng dấu pool slot của buffer bằng gen CB sắp chứa draw này
+// (cbCommitted+1). FlushBufferStaging chỉ tái dùng slot khi CB đó đã
+// complete; đóng dấu lúc flush (trước khi draw encode) lệch tối thiểu 1 CB
+// nên slot có thể bị ghi đè trong khi CB đọc nó vẫn đang bay → texture/
+// hình chớp. MỌI điểm bind bo.gpu vào encoder đang mở đều phải đóng dấu:
+// vertex, index fast-path, SSBO, atomic (trước đây chỉ vertex có).
+static void StampBufferPoolGen(Context& c, BufferObject& bo) {
+    if (!bo.gpu) return;
+    const uint64_t nextGen =
+        c.cbCommitted ? c.cbCommitted->load(std::memory_order_relaxed) + 1 : 1;
+    for (auto& sl : bo.pool)
+        if (sl.buf == bo.gpu) sl.usedGen = nextGen;
 }
 // Zero buffer 4MB cho attribute "fill": Metal BẮT vertex descriptor chứa mọi
 // attribute mà vertex shader đọc (probe: "Vertex attribute ent(2) is missing from
@@ -195,14 +254,62 @@ static std::shared_ptr<metal::IBuffer> FallbackZeroBuf(Context& c) {
 // array tắt). 4MB phủ stride 16B × 262k đỉnh (U16 index trần 65k ⇒ ~1MB; batch
 // non-indexed của MC hiếm khi vượt 262k). Cùng cách MoltenVK (auxiliary zero buffer).
 static std::shared_ptr<metal::IBuffer> VertexFillZeroBuf(Context& c) {
-    static thread_local std::map<metal::IDevice*, std::shared_ptr<metal::IBuffer>> cache;
-    auto it = cache.find(c.device.get());
+    static thread_local std::map<uint64_t, std::shared_ptr<metal::IBuffer>> cache;
+    const uint64_t dk = DeviceKey(c);
+    auto it = cache.find(dk);
     if (it != cache.end() && it->second) return it->second;
     std::vector<uint8_t> z(4u << 20, 0);
     auto b = c.device->newBufferWithBytes(z.data(), z.size(), metal::StorageMode::Shared);
-    if (b) cache[c.device.get()] = b;
+    if (b) cache[dk] = b;
     return b;
 }
+
+// Kích thước block theo tên (cho zero-fallback đúng cỡ, xem FallbackZeroBuf):
+// UBO lấy trueSize (fallback minSize), SSBO lấy size đã reflection. Không thấy
+// tên → 256 (tối thiểu của FallbackZeroBuf).
+static size_t BlockNeedBytes(const ProgramObject& pr, const std::string& name) {
+    for (auto& b : pr.uniformBlocks)
+        if (b.name == name) return b.trueSize ? b.trueSize : b.minSize;
+    for (auto& b : pr.storageBlocks)
+        if (b.name == name) return b.size;
+    return 256;
+}
+
+// Khoá cache sampler: TOÀN BỘ tham số ảnh hưởng MTLSamplerDescriptor + device.
+// Trước đây đóng gói bằng XOR chồng bit vào 1 uint64 (minF<<48, magF<<52,
+// wrap 4 bit, lod dời bit, border hash 16 bit...) ⇒ va chạm THẬT: hai bộ tham
+// số khác nhau (vd wrap khác nhau) cho cùng khoá ⇒ sampler cũ bị tái dùng.
+// Đổi sang struct so sánh đầy đủ + FNV hash trên mọi field (đơn giản, đúng).
+struct SamplerKey {
+    uint64_t device = 0;
+    uint64_t texId = 0;
+    uint64_t sid = 0; // 0 = dùng texture params (không có sampler object)
+    uint32_t minF = 0, magF = 0, sW = 0, tW = 0, rW = 0, cmpFunc = 0;
+    uint32_t anisoBits = 0, lodMinBits = 0, lodMaxBits = 0;
+    uint32_t borderBits[4] = {0, 0, 0, 0};
+    bool cmpOn = false, noMip = false, shadow = false;
+    bool operator==(const SamplerKey& o) const {
+        return device == o.device && texId == o.texId && sid == o.sid &&
+               minF == o.minF && magF == o.magF && sW == o.sW && tW == o.tW &&
+               rW == o.rW && cmpFunc == o.cmpFunc && anisoBits == o.anisoBits &&
+               lodMinBits == o.lodMinBits && lodMaxBits == o.lodMaxBits &&
+               borderBits[0] == o.borderBits[0] && borderBits[1] == o.borderBits[1] &&
+               borderBits[2] == o.borderBits[2] && borderBits[3] == o.borderBits[3] &&
+               cmpOn == o.cmpOn && noMip == o.noMip && shadow == o.shadow;
+    }
+};
+struct SamplerKeyHash {
+    size_t operator()(const SamplerKey& k) const noexcept {
+        uint64_t h = 1469598103934665603ull;
+        auto mix = [&h](uint64_t v) { h ^= v; h *= 1099511628211ull; };
+        mix(k.device); mix(k.texId); mix(k.sid);
+        mix(k.minF); mix(k.magF); mix(k.sW); mix(k.tW); mix(k.rW); mix(k.cmpFunc);
+        mix(k.anisoBits); mix(k.lodMinBits); mix(k.lodMaxBits);
+        for (int i = 0; i < 4; ++i) mix(k.borderBits[i]);
+        mix(k.cmpOn ? 1u : 0u); mix(k.noMip ? 1u : 0u); mix(k.shadow ? 1u : 0u);
+        return (size_t)h;
+    }
+};
 
 // Sampler state cho 1 unit: SamplerObject đã bind, else dựng từ TextureObject.params
 // (glTexParameter), else default LINEAR/REPEAT. Cache theo khóa đơn giản.
@@ -211,11 +318,12 @@ static std::shared_ptr<metal::ISamplerState> SamplerForUnit(Context& c, GLuint u
                                                              bool shadowSampler = false) {
     // unordered_map (hash) + last-key hit: game bind lặp cùng texture/sampler
     // liên tục; std::map cây cũ tốn pointer-chase mỗi draw (samp ~3.6us).
-    static thread_local std::unordered_map<uint64_t, std::shared_ptr<metal::ISamplerState>> cache;
-    static thread_local uint64_t lastKey = 0;
+    static thread_local std::unordered_map<SamplerKey, std::shared_ptr<metal::ISamplerState>,
+                                           SamplerKeyHash> cache;
+    static thread_local SamplerKey lastKey;
     static thread_local std::shared_ptr<metal::ISamplerState> lastVal;
     GLuint sid = c.state.BoundSampler(unit);
-    uint32_t minF = 0x2601, magF = 0x2601, sW = 0x2901, tW = 0x2901;
+    uint32_t minF = 0x2601, magF = 0x2601, sW = 0x2901, tW = 0x2901, rW = 0x2901;
     float aniso = 1.0f, lodMin = 0.0f, lodMax = 1000.0f;
     bool cmpOn = false;
     uint32_t cmpFunc = 0x0203; // GL_LEQUAL mặc định của compare sampler
@@ -226,6 +334,9 @@ static std::shared_ptr<metal::ISamplerState> SamplerForUnit(Context& c, GLuint u
         };
         minF = g(0x2801, minF); magF = g(0x2800, magF);
         sW = g(0x2802, sW); tW = g(0x2803, tW);
+        // GL_TEXTURE_WRAP_R = 0x8072 (gl46_types.h) — LƯU Ý 0x2802 là WRAP_S,
+        // không phải WRAP_R. Bridge set rAddressMode từ SamplerDesc.rWrap.
+        rW = g(0x8072, rW);
         // sampler2DShadow: GL_COMPARE_REF_TO_TEXTURE (0x884E) → Metal
         // compareFunction. Thiếu → sample_compare sai (mất bóng shadowtex*).
         // Chỉ bật compare khi MSL param là depth2d ('S'): cùng GL sampler/texture
@@ -235,13 +346,26 @@ static std::shared_ptr<metal::ISamplerState> SamplerForUnit(Context& c, GLuint u
         if (shadowSampler) cmpOn = true;
         cmpFunc = g(0x884D, cmpFunc);
     };
-    // LOD clamp: GL_TEXTURE_MIN_LOD/MAX_LOD (sampler) + GL_TEXTURE_BASE_LEVEL/
-    // MAX_LEVEL (texture). Minecraft set MAX_LOD=0 cho sampler không mipmap và
+    // LOD clamp: GL_TEXTURE_MIN_LOD (0x813A) / MAX_LOD (0x813B) đọc được cả từ
+    // params int (glTexParameteri/SamplerParameteri) VÀ fparams float
+    // (glTexParameterf cho MIN/MAX_LOD là float theo spec) — sampler object
+    // và texture object đều có thể chứa. + GL_TEXTURE_BASE_LEVEL/MAX_LEVEL
+    // (texture). Minecraft set MAX_LOD=0 cho sampler không mipmap và
     // BASE/MAX_LEVEL=0 cho texture ở MỌI draw → phải tôn trọng, nếu không Metal
     // tự clamp 0..1000 và đọc ngoài atlas.
-    auto lodFrom = [](const std::unordered_map<GLenum, GLint>& p, float def) {
-        auto it = p.find(0x813B); // GL_TEXTURE_MAX_LOD
-        return (it != p.end()) ? (float)it->second : def;
+    auto lodMinFrom = [](const std::unordered_map<GLenum, GLint>& ip,
+                         const std::unordered_map<GLenum, GLfloat>& fp, float def) {
+        auto f = fp.find(0x813A); // GL_TEXTURE_MIN_LOD (float param)
+        if (f != fp.end()) return f->second;
+        auto i = ip.find(0x813A);
+        return (i != ip.end()) ? (float)i->second : def;
+    };
+    auto lodMaxFrom = [](const std::unordered_map<GLenum, GLint>& ip,
+                         const std::unordered_map<GLenum, GLfloat>& fp, float def) {
+        auto f = fp.find(0x813B); // GL_TEXTURE_MAX_LOD (float param)
+        if (f != fp.end()) return f->second;
+        auto i = ip.find(0x813B);
+        return (i != ip.end()) ? (float)i->second : def;
     };
     // GL_ARB_texture_border_clamp: GL_TEXTURE_BORDER_COLOR (0x1004) là float[4].
     // fparams giữ 1 float/pname → 4 thành phần nằm ở 0x1004..0x1007.
@@ -264,39 +388,29 @@ static std::shared_ptr<metal::ISamplerState> SamplerForUnit(Context& c, GLuint u
         return true;
     };
     readBorder(tex.fparams);
-    uint64_t key = 0;
+    bool useSamplerObj = false;
     auto sit = c.samplers.find(sid);
     if (sid && sit != c.samplers.end()) {
+        useSamplerObj = true;
         fromParams(sit->second.iparams);
         auto ff = sit->second.fparams.find(0x84FE); // TEXTURE_MAX_ANISOTROPY
         if (ff != sit->second.fparams.end()) aniso = ff->second;
-        lodMax = lodFrom(sit->second.iparams, 1000.0f);
+        // Sampler object: MIN/MAX_LOD lấy từ sampler (int hoặc float param);
+        // texture BASE/MAX_LEVEL bị bỏ qua khi có sampler object (đúng GL:
+        // sampler thay toàn bộ sampler state của texture).
+        lodMin = lodMinFrom(sit->second.iparams, sit->second.fparams, 0.0f);
+        lodMax = lodMaxFrom(sit->second.iparams, sit->second.fparams, 1000.0f);
         // Sampler object ghi đè texture param (cùng quy tắc với filter/wrap).
         readBorder(sit->second.fparams);
-        // Key PHẢI chứa toàn bộ params (min/mag/wrap/aniso/lod): game đổi filter
-        // runtime (video settings Filtering/anisotropy, resource reload) qua
-        // glSamplerParameteri trên CÙNG sampler id. Key sid-only trả sampler
-        // Metal CŨ (sai filter/wrap → shimmer/đen viền) mà không recompile.
-        uint64_t h = 1469598103934665603ull; // FNV-1a 64
-        auto mix = [&](uint64_t v) { h ^= v; h *= 1099511628211ull; };
-        mix(minF); mix(magF); mix(sW); mix(tW);
-        {
-            uint32_t ab;
-            static_assert(sizeof(ab) == sizeof(aniso), "float bits");
-            memcpy(&ab, &aniso, sizeof(ab));
-            mix(ab);
-        }
-        { uint32_t lb; memcpy(&lb, &lodMax, 4); mix(lb); }
-        // Border color cũng phải trong key: app đổi màu viền giữa runtime thì
-        // cache trả sampler cũ → Metal vẫn dùng viền cũ.
-        for (int i = 0; i < 4; ++i) {
-            uint32_t bb; memcpy(&bb, &border[i], 4); mix(bb);
-        }
-        mix(shadowSampler ? 1u : 0u); mix(cmpOn ? 1u : 0u); mix(cmpFunc);
-        key = h ^ ((uint64_t)sid * 0x9E3779B97F4A7C15ull); // sid + params
+        // Khoá cache chứa TOÀN BỘ params (xem SamplerKey): game đổi filter
+        // runtime qua glSamplerParameteri trên CÙNG sampler id thì vẫn ra
+        // sampler Metal mới (không còn key sid-only trả sampler cũ).
     } else {
         fromParams(tex.params);
-        lodMax = lodFrom(tex.params, 1000.0f);
+        // Texture (không sampler object): MIN_LOD từ texture param (int/float),
+        // BASE_LEVEL (nếu app đặt) vẫn thắng làm lodMin như hành vi cũ.
+        lodMin = lodMinFrom(tex.params, tex.fparams, 0.0f);
+        lodMax = lodMaxFrom(tex.params, tex.fparams, 1000.0f);
         auto bl = tex.params.find(0x813C); // GL_TEXTURE_BASE_LEVEL
         auto xl = tex.params.find(0x813D); // GL_TEXTURE_MAX_LEVEL
         if (bl != tex.params.end()) lodMin = (float)bl->second;
@@ -307,26 +421,6 @@ static std::shared_ptr<metal::ISamplerState> SamplerForUnit(Context& c, GLuint u
         // anisotropy set trên texture KHÔNG BAO GIỜ có tác dụng.
         auto af = tex.fparams.find(0x84FE); // TEXTURE_MAX_ANISOTROPY
         if (af != tex.fparams.end()) aniso = af->second;
-        key = ((uint64_t)tex.id << 32) | 0x54455800u; // 'TEX\0'
-        key ^= ((uint64_t)minF << 48) ^ ((uint64_t)magF << 52);
-        key ^= ((uint64_t)(sW & 0xF) << 56) ^ ((uint64_t)(tW & 0xF) << 60);
-        { uint32_t a1, a2; memcpy(&a1, &lodMin, 4); memcpy(&a2, &lodMax, 4);
-          key ^= ((uint64_t)a1 << 8) ^ ((uint64_t)a2 << 20); }
-        { uint32_t ab; memcpy(&ab, &aniso, 4); key ^= (uint64_t)ab << 40; }
-        // Border color (16 bit hash) vào các bit trống của key (0..7, 16..19,
-        // 28..31) — không đụng bit của tex.id/lod/wrap để tránh bù trừ nhau.
-        {
-            uint64_t bh = 1469598103934665603ull; // FNV-1a 64
-            for (int i = 0; i < 4; ++i) {
-                uint32_t bb; memcpy(&bb, &border[i], 4);
-                bh ^= bb; bh *= 1099511628211ull;
-            }
-            key ^= ((uint64_t)(bh & 0xFFu))
-                 ^ (((uint64_t)((bh >> 8) & 0xFu)) << 16)
-                 ^ (((uint64_t)((bh >> 12) & 0xFu)) << 28);
-        }
-        if (shadowSampler) key ^= 0x5EED000000000000ull;
-        if (cmpOn) key ^= 0xC0FFEE0000000000ull ^ ((uint64_t)cmpFunc << 33);
     }
     // Texture 1 level + minfilter mipmap (logo/widgets/sprite/blur-src UI):
     // tắt lọc mip để A11 không fetch LOD>0 (fault SubmissionsIgnored/đen).
@@ -335,7 +429,18 @@ static std::shared_ptr<metal::ISamplerState> SamplerForUnit(Context& c, GLuint u
     bool mipMin = (minF == 0x2700 || minF == 0x2701 || minF == 0x2702 || minF == 0x2703);
     // Compare sampler: Metal buộc NotMipmapped; compareFunc đặt trong desc.
     bool noMip = singleLevel || cmpOn;
-    if (noMip) key ^= (uint64_t)1 << 62;
+    // Dựng khoá đầy đủ (device + tex/sampler identity + mọi tham số + noMip).
+    SamplerKey key;
+    key.device = DeviceKey(c);
+    key.texId = tex.id;
+    key.sid = useSamplerObj ? sid : 0;
+    key.minF = minF; key.magF = magF; key.sW = sW; key.tW = tW; key.rW = rW;
+    key.cmpFunc = cmpFunc;
+    memcpy(&key.anisoBits, &aniso, 4);
+    memcpy(&key.lodMinBits, &lodMin, 4);
+    memcpy(&key.lodMaxBits, &lodMax, 4);
+    for (int i = 0; i < 4; ++i) memcpy(&key.borderBits[i], &border[i], 4);
+    key.cmpOn = cmpOn; key.noMip = noMip; key.shadow = shadowSampler;
     if (noMip && mipMin) {
         ++c.appleStats.mipBase; // đếm để frame log chứng minh fix có chạy trên máy
         static std::set<uint32_t> loggedMip;
@@ -354,7 +459,8 @@ static std::shared_ptr<metal::ISamplerState> SamplerForUnit(Context& c, GLuint u
         return it->second;
     }
     metal::SamplerDesc d;
-    d.minFilter = minF; d.magFilter = magF; d.sWrap = sW; d.tWrap = tW; d.maxAniso = aniso;
+    d.minFilter = minF; d.magFilter = magF; d.sWrap = sW; d.tWrap = tW; d.rWrap = rW;
+    d.maxAniso = aniso;
     d.noMip = noMip;
     d.lodMin = lodMin; d.lodMax = lodMax;
     d.compareFunc = cmpOn ? cmpFunc : 0;
@@ -904,6 +1010,9 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
             if (tit != c.textures.end() && tit->second.gpu) {
                 txp = &tit->second;
                 gpu = txp->gpu.get();
+                // Đánh dấu texture đang được GPU đọc (guard in-flight write ở
+                // gl_texture: upload replaceRegion phải chờ khi gen này còn).
+                tit->second.lastReadGen = c.waitGen;
                 c.NoteTextureUsed(texId);
             }
         }
@@ -956,6 +1065,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
         if (bit != c.imageBindPoints.end() && bit->second.texture) {
             auto tit = c.textures.find(bit->second.texture);
             if (tit != c.textures.end() && tit->second.gpu) {
+                tit->second.lastReadGen = c.waitGen; // image load đọc texture này
                 c.NoteTextureUsed(bit->second.texture);
                 return tit->second.gpu.get();
             }
@@ -975,7 +1085,6 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
                                   const std::vector<ProgramObject::ImageSlot>& list) {
         for (auto& im : list) if (auto* gpu = resolveImage(im)) enc->setFragmentTexture(gpu, (uint32_t)im.slot);
     };
-    auto zeroBlock = FallbackZeroBuf(c);
     struct TessAtomicBind { metal::IBuffer* buf = nullptr; size_t off = 0; };
     auto resolveAtomic = [&](const ProgramObject::AtomicSlot& as) -> TessAtomicBind {
         TessAtomicBind r;
@@ -993,7 +1102,10 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
         for (auto& as : list) {
             auto r = resolveAtomic(as);
             if (r.buf) ce->setBuffer(r.buf, (uint32_t)as.slot, r.off);
-            else if (zeroBlock) ce->setBuffer(zeroBlock.get(), (uint32_t)as.slot);
+            else {
+                auto zb = FallbackZeroBuf(c, (size_t)as.offset + 4);
+                if (zb) ce->setBuffer(zb.get(), (uint32_t)as.slot);
+            }
         }
     };
     auto bindVertexAtomics = [&](metal::IRenderEncoder* enc,
@@ -1001,7 +1113,10 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
         for (auto& as : list) {
             auto r = resolveAtomic(as);
             if (r.buf) enc->setVertexBuffer(r.buf, r.off, (uint32_t)as.slot);
-            else if (zeroBlock) enc->setVertexBuffer(zeroBlock.get(), 0, (uint32_t)as.slot);
+            else {
+                auto zb = FallbackZeroBuf(c, (size_t)as.offset + 4);
+                if (zb) enc->setVertexBuffer(zb.get(), 0, (uint32_t)as.slot);
+            }
         }
     };
     auto bindFragmentAtomics = [&](metal::IRenderEncoder* enc,
@@ -1009,7 +1124,10 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
         for (auto& as : list) {
             auto r = resolveAtomic(as);
             if (r.buf) enc->setFragmentBuffer(r.buf, r.off, (uint32_t)as.slot);
-            else if (zeroBlock) enc->setFragmentBuffer(zeroBlock.get(), 0, (uint32_t)as.slot);
+            else {
+                auto zb = FallbackZeroBuf(c, (size_t)as.offset + 4);
+                if (zb) enc->setFragmentBuffer(zb.get(), 0, (uint32_t)as.slot);
+            }
         }
     };
     // T4b stage 2b: UBO bind theo GL binding point; thiếu/ngắn hơn block thật →
@@ -1055,28 +1173,52 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
     auto bindComputeBlocks = [&](metal::IComputeEncoder* ce,
                                  const std::vector<ProgramObject::StageBlockSlot>& list) {
         for (auto& sb : list) {
-            if (sb.slot < 0 || sb.slot > 30) continue;
+            if (sb.slot < 0 || sb.slot > 30) {
+                ++c.appleStats.miscFail;
+                c.LogDebug(0, 0, 0, 0,
+                           "AppleDrawTess: block " + sb.name + " slot>30 bo qua (khong bind duoc)");
+                continue;
+            }
             auto r = resolveBlock(sb);
             if (r.buf) ce->setBuffer(r.buf, (uint32_t)sb.slot, r.off);
-            else if (zeroBlock) ce->setBuffer(zeroBlock.get(), (uint32_t)sb.slot);
+            else {
+                auto zb = FallbackZeroBuf(c, BlockNeedBytes(pr, sb.name));
+                if (zb) ce->setBuffer(zb.get(), (uint32_t)sb.slot);
+            }
         }
     };
     auto bindVertexBlocks = [&](metal::IRenderEncoder* enc,
                                 const std::vector<ProgramObject::StageBlockSlot>& list) {
         for (auto& sb : list) {
-            if (sb.slot < 0 || sb.slot > 30) continue;
+            if (sb.slot < 0 || sb.slot > 30) {
+                ++c.appleStats.miscFail;
+                c.LogDebug(0, 0, 0, 0,
+                           "AppleDrawTess: block " + sb.name + " slot>30 bo qua (khong bind duoc)");
+                continue;
+            }
             auto r = resolveBlock(sb);
             if (r.buf) enc->setVertexBuffer(r.buf, r.off, (uint32_t)sb.slot);
-            else if (zeroBlock) enc->setVertexBuffer(zeroBlock.get(), 0, (uint32_t)sb.slot);
+            else {
+                auto zb = FallbackZeroBuf(c, BlockNeedBytes(pr, sb.name));
+                if (zb) enc->setVertexBuffer(zb.get(), 0, (uint32_t)sb.slot);
+            }
         }
     };
     auto bindFragmentBlocks = [&](metal::IRenderEncoder* enc,
                                   const std::vector<ProgramObject::StageBlockSlot>& list) {
         for (auto& sb : list) {
-            if (sb.slot < 0 || sb.slot > 30) continue;
+            if (sb.slot < 0 || sb.slot > 30) {
+                ++c.appleStats.miscFail;
+                c.LogDebug(0, 0, 0, 0,
+                           "AppleDrawTess: block " + sb.name + " slot>30 bo qua (khong bind duoc)");
+                continue;
+            }
             auto r = resolveBlock(sb);
             if (r.buf) enc->setFragmentBuffer(r.buf, r.off, (uint32_t)sb.slot);
-            else if (zeroBlock) enc->setFragmentBuffer(zeroBlock.get(), 0, (uint32_t)sb.slot);
+            else {
+                auto zb = FallbackZeroBuf(c, BlockNeedBytes(pr, sb.name));
+                if (zb) enc->setFragmentBuffer(zb.get(), 0, (uint32_t)sb.slot);
+            }
         }
     };
     for (auto& s : pr.tessSlots) {
@@ -1143,7 +1285,10 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
             pr.vsCaptureDrawSlot < 0 || pr.vsCaptureDescSlot < 0) return false;
         GLuint vao = c.state.BoundVAO();
         auto vaoIt = c.vaos.find(vao);
-        if (vaoIt == c.vaos.end()) { c.appleStats.miscFail++; return false; }
+        if (vaoIt == c.vaos.end()) {
+            c.errors.Record(0x0502); // thiếu VAO (app state) — INVALID_OPERATION
+            c.appleStats.miscFail++; return false;
+        }
         VertexArrayObject& v = vaoIt->second;
         c.FlushAllBufferStaging();
         c.FlushAllTextureStaging();
@@ -1163,6 +1308,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
             if (!a.enabled) continue;
             auto bit = c.buffers.find(a.buffer);
             if (bit == c.buffers.end() || !bit->second.gpu) {
+                c.errors.Record(0x0502); // attrib enabled không có buffer — INVALID_OPERATION
                 c.appleStats.miscFail++; return false;
             }
             uint32_t ts = GLTypeSize(a.type);
@@ -1179,6 +1325,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
                        {0.0f, 0.0f, 0.0f, 1.0f}};
             if (a.binding < 16 && !bindBuf[a.binding]) {
                 bindBuf[a.binding] = bit->second.gpu.get();
+                StampBufferPoolGen(c, bit->second); // tess vertex bind từ pool slot
                 bindOff[a.binding] = base;
             }
         }
@@ -1228,6 +1375,7 @@ static bool AppleDrawTess(Context& c, ProgramObject& pr, metal::IRenderTarget* t
                 auto bit = c.buffers.find(eboId);
                 if (bit == c.buffers.end() || !bit->second.gpu) return false;
                 indexBuf = bit->second.gpu.get();
+                StampBufferPoolGen(c, bit->second); // tess index bind từ pool slot
                 indexOff = indexByteOff;
             } else {
                 if (!indexData) return false;
@@ -1537,6 +1685,7 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
                    {0.0f, 0.0f, 0.0f, 1.0f}};
         if (a.binding < 16 && !bindBuf[a.binding]) {
             bindBuf[a.binding] = bit->second.gpu.get();
+            StampBufferPoolGen(c, bit->second); // tess vertex bind từ pool slot
             bindOff[a.binding] = base;
         }
     }
@@ -1579,6 +1728,7 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
             auto bit = c.buffers.find(eboId);
             if (bit == c.buffers.end() || !bit->second.gpu) return false;
             indexBuf = bit->second.gpu.get();
+            StampBufferPoolGen(c, bit->second); // tess index bind từ pool slot
             indexOff = indexByteOff;
         } else {
             if (!indexData) return false;
@@ -1610,6 +1760,9 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
             if (tit != c.textures.end() && tit->second.gpu) {
                 txp = &tit->second;
                 gpu = txp->gpu.get();
+                // Đánh dấu texture đang được GPU đọc (guard in-flight write ở
+                // gl_texture: upload replaceRegion phải chờ khi gen này còn).
+                tit->second.lastReadGen = c.waitGen;
                 c.NoteTextureUsed(texId);
             }
         }
@@ -1640,6 +1793,7 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
         if (bit != c.imageBindPoints.end() && bit->second.texture) {
             auto tit = c.textures.find(bit->second.texture);
             if (tit != c.textures.end() && tit->second.gpu) {
+                tit->second.lastReadGen = c.waitGen; // image load đọc texture này
                 c.NoteTextureUsed(bit->second.texture);
                 return tit->second.gpu.get();
             }
@@ -1651,7 +1805,6 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
                                  const std::vector<ProgramObject::ImageSlot>& list) {
         for (auto& im : list) if (auto* gpu = resolveImage(im)) ce->setTexture(gpu, (uint32_t)im.slot);
     };
-    auto zeroBlock = FallbackZeroBuf(c);
     struct XfbAtomicBind { metal::IBuffer* buf = nullptr; size_t off = 0; };
     auto resolveAtomic = [&](const ProgramObject::AtomicSlot& as) -> XfbAtomicBind {
         XfbAtomicBind r;
@@ -1669,7 +1822,10 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
         for (auto& as : list) {
             auto r = resolveAtomic(as);
             if (r.buf) ce->setBuffer(r.buf, (uint32_t)as.slot, r.off);
-            else if (zeroBlock) ce->setBuffer(zeroBlock.get(), (uint32_t)as.slot);
+            else {
+                auto zb = FallbackZeroBuf(c, (size_t)as.offset + 4);
+                if (zb) ce->setBuffer(zb.get(), (uint32_t)as.slot);
+            }
         }
     };
     struct XfbBlockBind { metal::IBuffer* buf = nullptr; size_t off = 0; };
@@ -1713,10 +1869,19 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
     auto bindComputeBlocks = [&](metal::IComputeEncoder* ce,
                                  const std::vector<ProgramObject::StageBlockSlot>& list) {
         for (auto& sb : list) {
-            if (sb.slot < 0 || sb.slot > 30) continue;
+            if (sb.slot < 0 || sb.slot > 30) {
+                ++c.appleStats.miscFail;
+                c.LogDebug(0, 0, 0, 0,
+                           "AppleCaptureXFB: block " + sb.name +
+                               " slot>30 bo qua (khong bind duoc)");
+                continue;
+            }
             auto r = resolveBlock(sb);
             if (r.buf) ce->setBuffer(r.buf, (uint32_t)sb.slot, r.off);
-            else if (zeroBlock) ce->setBuffer(zeroBlock.get(), (uint32_t)sb.slot);
+            else {
+                auto zb = FallbackZeroBuf(c, BlockNeedBytes(pr, sb.name));
+                if (zb) ce->setBuffer(zb.get(), (uint32_t)sb.slot);
+            }
         }
     };
     c.FlushAllBufferStaging();
@@ -1805,12 +1970,10 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
                                     (size_t)(p.elemStart + e) * p.srcElem;
                 memcpy(dst + off + (size_t)e * p.glElem, sp, p.glElem);
             }
-            // Capture chạy cùng pipeline Metal: gl_Position đã được đổi z sang
-            // [0,1]. XFB phải trả clip-space gốc của GL, nên đảo phép đổi z.
-            if (p.slot->name == "gl_Position" && p.slot->arraySize == 0 && p.glSize == 16) {
-                float* q = (float*)(dst + off);
-                q[2] = 2.0f * q[2] - q[3];
-            }
+            // KHÔNG đảo z: VS-capture lưu gl_Position NGUYÊN BẢN (đã bỏ phép
+            // đổi z [−1,1]→[0,1] ở capture phía LINK) — giá trị ghi vào XFB
+            // buffer là clip-space GL gốc mà app đọc lại qua glGetBufferSubData.
+            // Đoạn "đảo ngược" cũ (2z−w) nay thành SAI nên đã bỏ.
         }
         if (anyOverflow) break;
         bit->second.gpu->didModifyRange(0, dstLen);
@@ -1821,6 +1984,22 @@ static bool AppleCaptureXFB(Context& c, ProgramObject& pr, XfbObject& xfb, GLenu
     c.pipeStats.xfbPrimsWritten += XfbPrimCount(mode, count) * (uint64_t)inst;
     return true;
 }
+// Kết quả convert của MỘT stage trong program đang vẽ (để đọc các cờ nội bộ
+// SPIRV-Cross: needsDrawIndex/bufferSizes + slot của chúng). Program thường:
+// tìm shader theo type trong pr.shaders. Program pipeline (SSO tổng hợp):
+// pipelineVS/pipelineFS trỏ về program gốc của stage.
+static const GLSLConvertResult* ConvForStage(Context& c, const ProgramObject& pr, bool isVS) {
+    const ProgramObject* po = &pr;
+    if (isVS && pr.pipelineVS) po = pr.pipelineVS;
+    if (!isVS && pr.pipelineFS) po = pr.pipelineFS;
+    const GLenum want = isVS ? 0x8B31 /*VERTEX*/ : 0x8B30 /*FRAGMENT*/;
+    for (GLuint sid : po->shaders) {
+        auto it = c.shaders.find(sid);
+        if (it != c.shaders.end() && it->second.type == want) return &it->second.conv;
+    }
+    return nullptr;
+}
+
 bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* indexData,
                  bool indexed, size_t indexByteOff, GLuint eboId, GLsizei inst,
                  GLint baseVertex, GLuint baseInstance, GLint first) {
@@ -1834,6 +2013,8 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     if (!c.legacy.drawActive) gl::LegacyFlushPendingImmediate(c);
     Context::PhaseTimer pt(c.appleStats, &Context::AppleStats::nsDraw);
     if (count <= 0) return true;   // no-op (EmitDraw đã lọc count==0)
+    // Số thứ tự draw cho gl_DrawID (đường raw): tăng MỖI draw qua AppleDrawGL.
+    const uint32_t drawOrd = (uint32_t)(c.drawOrdinal++);
     // ---- GEOMETRY SHADER (emulation compute kernel, A6) --------------------
     // Program có GS: KHÔNG được vẽ bằng VS trực tiếp — VS chạy trong compute
     // prepass (capture), GS mở rộng primitive ra buffer, rồi passthrough vertex
@@ -2112,7 +2293,10 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     // 2. VAO → descriptor + buffers
     GLuint vao = c.state.BoundVAO();
     auto vaoIt = c.vaos.find(vao);
-    if (vaoIt == c.vaos.end()) { c.appleStats.miscFail++; return false; } // VAO 0
+    if (vaoIt == c.vaos.end()) {
+        c.errors.Record(0x0502); // thiếu VAO (app state) — INVALID_OPERATION
+        c.appleStats.miscFail++; return false;
+    } // VAO 0
     VertexArrayObject& v = vaoIt->second;
     // 2a. PHẢI flush staging TRƯỚC khi chụp con trỏ buffer của draw này.
     // glBufferSubData/glNamedBufferSubData chỉ ghi shadow + stage; GPU copy dồn
@@ -2173,7 +2357,10 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         const VertexAttrib& a = v.attribs[i];
         if (!a.enabled) continue;
         auto bit = c.buffers.find(a.buffer);
-        if (bit == c.buffers.end() || !bit->second.gpu) { c.appleStats.miscFail++; return false; }
+        if (bit == c.buffers.end() || !bit->second.gpu) {
+            c.errors.Record(0x0502); // attrib enabled không có buffer — INVALID_OPERATION
+            c.appleStats.miscFail++; return false;
+        }
         // Địa chỉ effective = bindings[binding].offset (base) + relativeOffset
         // (descriptor) — spec §10.3.1. Trước đây dùng chung a.offset cho cả hai
         // nên base+relative bị nhân đôi / relative bị mất (đen màn hình khi game
@@ -2269,6 +2456,65 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             }
         }
     }
+    // 2c. Stride không phải bội số 4 (vd format interleaved 27B của MC):
+    // Metal trên iOS từ chối `newRenderPipelineState` ("Vertex buffer stride
+    // is not a multiple of 4 bytes") ⇒ draw bị drop mọi lần thử (log thiết bị
+    // 2026-12-11: 740 lần nil, nước chớp/mất). Giãn buffer nguồn thành stride
+    // bội 4 (offset attribute giữ nguyên), cache theo contentGen trong
+    // BufferObject. Chỉ giãn khi mọi attrib cùng bufferIndex dùng chung một
+    // stride; stride hỗn hợp giữ nguyên trạng thái cũ (pipeline fail →
+    // negative-cache ở dưới chặn retry mỗi draw).
+    std::shared_ptr<metal::IBuffer> expandedBufs[16];
+    for (uint32_t bi = 0; bi < 16; ++bi) {
+        if (!(bindMask & (1u << bi))) continue;
+        if (bindMap[bi].id == 0) continue; // slot fill-zero: stride đã bội 4
+        uint32_t stride = 0;
+        bool mixed = false;
+        for (uint32_t k = 0; k < casN; ++k) {
+            if (cas[k].bufferIndex != bi) continue;
+            if (!stride) stride = cas[k].stride;
+            else if (cas[k].stride != stride) mixed = true;
+        }
+        if (!stride || mixed || (stride % 4) == 0) continue;
+        const uint32_t padded = (stride + 3u) & ~3u;
+        auto bit = c.buffers.find(bindMap[bi].id);
+        if (bit == c.buffers.end() || !bit->second.gpu) continue;
+        BufferObject& bo = bit->second;
+        const size_t baseOff = bindMap[bi].off;
+        const size_t srcLen = bo.gpu->length();
+        if (baseOff >= srcLen) continue;
+        const size_t nVerts = (srcLen - baseOff) / stride;
+        if (!nVerts) continue;
+        const bool cacheHit = bo.expandedSrc == bo.gpu.get() &&
+                              bo.expandedGen == bo.contentGen &&
+                              bo.expandedStride == stride;
+        if (cacheHit && bo.expandedGpu) {
+            expandedBufs[bi] = bo.expandedGpu;
+        } else if (!cacheHit) {
+            std::shared_ptr<metal::IBuffer> dst;
+            const uint8_t* srcBytes = (const uint8_t*)bo.gpu->contents();
+            if (srcBytes) {
+                dst = c.device->newBuffer(nVerts * padded, metal::StorageMode::Shared);
+                if (dst) {
+                    uint8_t* d = (uint8_t*)dst->contents();
+                    const uint8_t* s = srcBytes + baseOff;
+                    for (size_t vi = 0; vi < nVerts; ++vi)
+                        memcpy(d + vi * padded, s + vi * stride, stride);
+                    dst->didModifyRange(0, nVerts * padded);
+                }
+            }
+            bo.expandedGpu = dst;
+            bo.expandedSrc = bo.gpu.get();
+            bo.expandedGen = bo.contentGen;
+            bo.expandedStride = stride;
+            expandedBufs[bi] = dst;
+        }
+        if (expandedBufs[bi]) {
+            for (uint32_t k = 0; k < casN; ++k)
+                if (cas[k].bufferIndex == bi) cas[k].stride = padded;
+            ++c.appleStats.strideExpanded;
+        }
+    }
     // 3. Target: FBO 0 → default; khác → wrap các slot glDrawBuffers (+depth nếu có).
     // MRT: mỗi slot = 1 draw buffer (GL_COLOR_ATTACHMENTn | GL_NONE), giữ đúng
     // vị trí để fragment output i → attachment i khớp GL.
@@ -2277,6 +2523,11 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     GLuint drawColorTexId = 0; // texture att0 (so hazard feedback ở dưới)
     metal::ITexture* colPtrs[8] = {};
     GLuint colIds[8] = {};
+    // Depth identity cho reuse-check (xem pendingDepth* trong Context.h):
+    // default FB giữ mặc định (id=0/ptr=nullptr), FBO lấy từ attachment thật.
+    metal::ITexture* depPtr = nullptr;
+    GLuint curDepthTexId = 0;
+    GLint curDepthLevel = 0, curDepthLayer = -1;
     metal::PixelFormat slotFmts[8] = {};
     uint32_t nSlots = 1;
     bool anyColor = false;
@@ -2316,6 +2567,12 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 dep = LevelView(dit->second, fit->second.depthLevel, fit->second.depthLayer);
                 hasDepthTex = dep != nullptr;
             }
+            // Identity kể cả khi LevelView fail (dep=nullptr): id/level/layer
+            // đổi là phải flush pass cũ — so ptr một mình không đủ.
+            curDepthTexId = fit->second.depthTex;
+            curDepthLevel = fit->second.depthLevel;
+            curDepthLayer = fit->second.depthLayer;
+            depPtr = dep;
         }
         anyColor = false;
         for (uint32_t s = 0; s < nSlots; ++s) if (colPtrs[s]) { anyColor = true; break; }
@@ -2396,6 +2653,9 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     // (glEnablei/glBlendFunci) + colorWriteMask (glColorMaski); slot rỗng → Invalid.
     metal::PipelineOpts opts;
     opts.samples = target->sampleCount();
+    // GL_SAMPLE_ALPHA_TO_COVERAGE (0x8010) → PipelineOpts.alphaToCoverageEnabled
+    // (bridge bake vào MTLRenderPipelineDescriptor; PipelineKey cũng mang cờ).
+    opts.alphaToCoverageEnabled = c.state.IsEnabled(0x8010);
     // Depth test bật khi GL_DEPTH_TEST bật VÀ target thật sự có depth buffer.
     // Trước đây nhánh default framebuffer (FBO 0) bị ép `false` → GL_DEPTH_TEST
     // trên default FB im lặng không có tác dụng, dù Renderer đã cấp depth
@@ -2460,6 +2720,13 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         if (c.pendingColorCount != nSlots) return false;
         for (uint32_t s = 0; s < nSlots; ++s)
             if (c.pendingColorIds[s] != colIds[s]) return false;
+        // Depth identity: đổi depthTex/level/layer/samples mà chỉ so color
+        // thì reuse encoder cũ trên pass depth khác ⇒ vẽ sai/fault.
+        if (c.pendingDepthTex != curDepthTexId) return false;
+        if (c.pendingDepthLevel != curDepthLevel) return false;
+        if (c.pendingDepthLayer != curDepthLayer) return false;
+        if (c.pendingDepthPtr != depPtr) return false;
+        if (c.pendingSamples != target->sampleCount()) return false;
         return true;
     };
     metal::PixelFormat pipeFmt = target->pixelFormat();
@@ -2481,6 +2748,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         want.stride = casN ? cas[0].stride : 0;
         want.depth = passHasDepth;
         want.samples = opts.samples;
+        want.alphaToCoverage = opts.alphaToCoverageEnabled;
         want.stencil = opts.stencil;
         want.stencilDesc = opts.stencilDesc;
         want.colorCount = opts.colorCount;
@@ -2491,11 +2759,22 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         want.nAttribs = casN;
         for (uint32_t k = 0; k < casN; ++k) want.attribs[k] = cas[k];
         int hit = -1;
+        bool negHit = false; // entry hợp lệ nhưng pipe==nullptr = lần tạo trước đã fail
         for (size_t k = 0; k < Context::kPipeCacheN; ++k) {
             auto& e = c.pipeCache[k];
-            if (e.valid && e.pipe && want == e.key) { hit = (int)k; break; }
+            if (e.valid && want == e.key) {
+                if (e.pipe) hit = (int)k;
+                else negHit = true;
+                break;
+            }
         }
-        if (hit >= 0) {
+        if (negHit) {
+            // Pipeline đã fail deterministic với key này (vd stride lạ chưa
+            // giãn được): bỏ qua bridge lookup đắt tiền, rơi thẳng xuống
+            // nhánh !pipe. Trước đây mọi draw đều gọi lại bridge, dựng
+            // descriptor + thử PSO fail + ghi log (740 lần trong log thiết bị).
+            c.appleStats.pipelineLookupSkipped++;
+        } else if (hit >= 0) {
             pipe = c.pipeCache[hit].pipe;
             if (hit > 0) { // move-to-front
                 Context::PipeCacheEnt e = std::move(c.pipeCache[hit]);
@@ -2511,7 +2790,11 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                                                 "TGLMT_fs", pipeFmt,
                                                 casN ? cas : nullptr, casN,
                                                 casN ? cas[0].stride : 0, &opts);
-            if (pipe) {
+            {
+                // Cache cả trường hợp fail (pipe==nullptr, negative entry):
+                // kết quả tạo pipeline là hàm xác định của key (lib identity +
+                // format + attrib/stride + opts), fail lại mỗi draw chỉ tốn
+                // dựng descriptor + gọi PSO hỏng + ghi log.
                 for (size_t k = Context::kPipeCacheN - 1; k > 0; --k)
                     c.pipeCache[k] = std::move(c.pipeCache[k - 1]);
                 c.pipeCache[0].key = std::move(want);
@@ -2664,6 +2947,12 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             c.pendingColorCount = (uint8_t)(nSlots > 8 ? 8 : nSlots);
             for (uint32_t s = 0; s < nSlots && s < 8; ++s)
                 c.pendingColorIds[s] = colIds[s];
+            // Depth identity của pass vừa tạo (attachmentsMatch so ở draw sau).
+            c.pendingDepthTex = curDepthTexId;
+            c.pendingDepthLevel = curDepthLevel;
+            c.pendingDepthLayer = curDepthLayer;
+            c.pendingDepthPtr = depPtr;
+            c.pendingSamples = target->sampleCount();
             // Encoder mới đã có pipeline (bridge set ở creation) + chưa có state nào:
             // đánh dấu mọi shadow là invalid để lần set đầu luôn encode.
             c.pendingViewportValid = false;
@@ -2937,8 +3226,18 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             continue;
         }
         auto bit = c.buffers.find(bindMap[bi].id);
-        if (bit == c.buffers.end() || !bit->second.gpu) { c.appleStats.miscFail++; return false; }
-        enc->setVertexBuffer(bit->second.gpu.get(), bindMap[bi].off, (uint32_t)bi);
+        if (bit == c.buffers.end() || !bit->second.gpu) {
+            c.errors.Record(0x0502); // vertex buffer của attrib đã mất — INVALID_OPERATION
+            c.appleStats.miscFail++; return false;
+        }
+        if (expandedBufs[bi]) {
+            // Buffer đã giãn stride: dữ liệu bắt đầu tại baseOff của nguồn nên
+            // offset bind = 0 (offset trong đỉnh do attribute offset đảm nhiệm).
+            enc->setVertexBuffer(expandedBufs[bi].get(), 0, (uint32_t)bi);
+        } else {
+            enc->setVertexBuffer(bit->second.gpu.get(), bindMap[bi].off, (uint32_t)bi);
+            StampBufferPoolGen(c, bit->second);
+        }
         c.NoteBufferUsed(bindMap[bi].id);
     }
     // Uniforms tách VS/FS — IR staging cache + ring upload (0 alloc khi đổi):
@@ -3001,7 +3300,14 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 const size_t tight = (size_t)mcols * (size_t)mrows * sizeof(float);
                 const size_t mslMat = MslMatrixSize(e.glslType);
                 const size_t count = (e.arraySize > 0) ? (size_t)e.arraySize : 1;
-                if (local + mslMat * count > dst->size()) continue;
+                if (local + mslMat * count > dst->size()) {
+                    // Staging tràn: uniform bị bỏ lặng trước đây — đếm + log có tên.
+                    ++c.appleStats.miscFail;
+                    c.LogDebug(0, 0, 0, 0,
+                               "AppleDrawGL: uniform " + e.name +
+                                   " vuot staging buffer, bo qua (matrix)");
+                    continue;
+                }
                 if (uit->second.bytes.size() < tight * count) continue;
                 for (size_t i = 0; i < count; ++i)
                     PackGlslMatrixToMsl(e.glslType,
@@ -3012,7 +3318,15 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 continue;
             }
             size_t n = std::min(e.size, uit->second.bytes.size());
-            if (local + n <= dst->size()) memcpy(dst->data() + local, uit->second.bytes.data(), n);        }
+            if (local + n <= dst->size()) memcpy(dst->data() + local, uit->second.bytes.data(), n);
+            else {
+                // Staging tràn: uniform bị bỏ lặng trước đây — đếm + log có tên.
+                ++c.appleStats.miscFail;
+                c.LogDebug(0, 0, 0, 0,
+                           "AppleDrawGL: uniform " + e.name +
+                               " vuot staging buffer, bo qua");
+            }
+        }
         auto& uc = c.uniformCache;
         bool sameProg = uc.valid && uc.prog == prog;
         bool sameVS = sameProg && uc.vsBytes.size()==vsb.size() &&
@@ -3073,19 +3387,21 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     // (BindBufferBase/Range). Gộp thứ tự vs-trước bind chung cả 2 stage sẽ lệch
     // khi vs/fs khai báo khác nhau (post blur) → đọc nhầm buffer → treo GPU.
     // Block thiếu buffer → bind zero fallback (đúng hơn fault GPU).
-    // zero-fallback buffer là singleton cache → giữ 1 shared_ptr cho cả draw
-    // (trước đây push_back mỗi slot UB thiếu buffer = atomic inc/dec mỗi draw).
-    std::shared_ptr<metal::IBuffer> uboKeepOne;
+    // zero-fallback buffer theo CỠ block thật (FallbackZeroBuf cache theo size
+    // đã làm tròn): trước đây 1 buffer 256B dùng cho mọi block ⇒ block lớn hơn
+    // đọc vượt MTLBuffer đã bind = validation fault. Cache giữ strong ref nên
+    // shared_ptr tạm ở đây chết ngay sau set* vẫn an toàn.
     {
         Context::DiagPhase _dp(c.appleStats, &Context::AppleStats::nsUbo, dgPhase);
-        uboKeepOne = FallbackZeroBuf(c);
-        auto bindZeroV = [&](int s) {
-            if (!uboKeepOne) return;
-            enc->setVertexBuffer(uboKeepOne.get(), 0, (uint32_t)s);
+        auto bindZeroV = [&](int s, size_t needBytes = 256) {
+            auto zb = FallbackZeroBuf(c, needBytes);
+            if (!zb) return;
+            enc->setVertexBuffer(zb.get(), 0, (uint32_t)s);
         };
-        auto bindZeroF = [&](int s) {
-            if (!uboKeepOne) return;
-            enc->setFragmentBuffer(uboKeepOne.get(), 0, (uint32_t)s);
+        auto bindZeroF = [&](int s, size_t needBytes = 256) {
+            auto zb = FallbackZeroBuf(c, needBytes);
+            if (!zb) return;
+            enc->setFragmentBuffer(zb.get(), 0, (uint32_t)s);
         };
         struct UboBind { metal::IBuffer* buf = nullptr; size_t off = 0; std::shared_ptr<metal::IBuffer> keep; };
         auto uploadBlock = [&](const std::string& nm) -> UboBind {
@@ -3213,7 +3529,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 srcPtr = bp + off;
             }
             const void* upPtr = srcPtr;
-            std::vector<uint8_t> padBuf;
+            thread_local std::vector<uint8_t> padBuf; // scratch tái dùng (như vsb/fsb): tránh alloc mỗi UBO lẻ-pad
             size_t upLen = len;
             if (padded != len) {
                 padBuf.assign(padded, 0);
@@ -3242,12 +3558,21 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         if (legacy) {
             int slot = 17;
             for (auto& b : pr.uniformBlocks) {
-                if (slot > 30) break;
+                if (slot > 30) {
+                    // Trước đây `break` bỏ CẢ các block sau: đổi continue + đếm/log
+                    // (slot không tồn tại nên vẫn không bind được — chỉ chẩn đoán).
+                    ++c.appleStats.miscFail;
+                    c.LogDebug(0, 0, 0, 0,
+                               "AppleDrawGL: UBO legacy " + b.name +
+                                   " slot>30 bo qua (khong bind duoc)");
+                    continue;
+                }
                 auto ub = uploadBlock(b.name);
                 if (!ub.buf) {
-                    if (uboKeepOne) {
-                        enc->setVertexBuffer(uboKeepOne.get(), 0, (uint32_t)slot);
-                        enc->setFragmentBuffer(uboKeepOne.get(), 0, (uint32_t)slot);
+                    auto zb = FallbackZeroBuf(c, b.trueSize ? b.trueSize : b.minSize);
+                    if (zb) {
+                        enc->setVertexBuffer(zb.get(), 0, (uint32_t)slot);
+                        enc->setFragmentBuffer(zb.get(), 0, (uint32_t)slot);
                     }
                 } else {
                     enc->setVertexBuffer(ub.buf, ub.off, (uint32_t)slot);
@@ -3273,6 +3598,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                     if (bt != c.buffers.end() && bt->second.gpu) {
                         b = bt->second.gpu.get();
                         off = (size_t)it->second.offset;
+                        StampBufferPoolGen(c, bt->second); // SSBO bind từ pool slot
                         c.NoteComputeWriter(it->second.buffer); // shader có thể ghi
                     }
                 }
@@ -3280,25 +3606,116 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                     if (isVS) enc->setVertexBuffer(b, off, (uint32_t)sb.slot);
                     else enc->setFragmentBuffer(b, off, (uint32_t)sb.slot);
                 } else {
-                    if (isVS) bindZeroV(sb.slot);
-                    else bindZeroF(sb.slot);
+                    const size_t zbNeed = BlockNeedBytes(pr, sb.name);
+                    if (isVS) bindZeroV(sb.slot, zbNeed);
+                    else bindZeroF(sb.slot, zbNeed);
                 }
             };
             for (auto& sb : pr.vsShaderBlocks) {
-                if (sb.slot < 0 || sb.slot > 30) continue;
+                if (sb.slot < 0 || sb.slot > 30) {
+                    ++c.appleStats.miscFail;
+                    c.LogDebug(0, 0, 0, 0,
+                               "AppleDrawGL: block VS " + sb.name +
+                                   " slot>30 bo qua (khong bind duoc)");
+                    continue;
+                }
                 if (sb.isStorage) { bindStorage(sb, true); continue; }
                 auto ub = uploadBlock(sb.name);
                 if (ub.buf) enc->setVertexBuffer(ub.buf, ub.off, (uint32_t)sb.slot);
-                else bindZeroV(sb.slot);
+                else bindZeroV(sb.slot, BlockNeedBytes(pr, sb.name));
             }
             for (auto& sb : pr.fsShaderBlocks) {
-                if (sb.slot < 0 || sb.slot > 30) continue;
+                if (sb.slot < 0 || sb.slot > 30) {
+                    ++c.appleStats.miscFail;
+                    c.LogDebug(0, 0, 0, 0,
+                               "AppleDrawGL: block FS " + sb.name +
+                                   " slot>30 bo qua (khong bind duoc)");
+                    continue;
+                }
                 if (sb.isStorage) { bindStorage(sb, false); continue; }
                 auto ub = uploadBlock(sb.name);
                 if (ub.buf) enc->setFragmentBuffer(ub.buf, ub.off, (uint32_t)sb.slot);
-                else bindZeroF(sb.slot);
+                else bindZeroF(sb.slot, BlockNeedBytes(pr, sb.name));
             }
         }
+    }
+    // SPIRV-Cross internal buffers (program raw): draw index + buffer sizes.
+    // Format theo MSL đường non-argument-buffer (adapter TGLMT đặt
+    // argument_buffers=false, đối chiếu spirv_msl.cpp):
+    //  - spvDrawIndex: `constant uint*` tại [[buffer(drawIndexBufferSlot)]], shader
+    //    đọc `*ptr` ⇒ buffer 4 byte chứa draw ordinal (uint32) ở offset 0.
+    //  - spvBufferSizeConstants: `constant uint*` tại [[buffer(bufferSizeBufferSlot)]],
+    //    OpArrayLength emits (sizes[metalResourceIndex(var)] − offset)/stride ⇒
+    //    mảng uint INDEXED THEO BUFFER SLOT của SSBO, giá trị = số byte còn lại
+    //    của buffer đã bind kể từ binding offset (slot tối đa 31 ⇒ mảng 32).
+    // internalBufferSlots của shader agent không bind trực tiếp tại đây: hai
+    // buffer trên là toàn bộ internal buffer cần dữ liệu ghi bởi CPU ở đường
+    // non-argument; loại internal khác (nếu có) cần phối hợp thêm.
+    {
+        auto bindInternal = [&](bool isVS) {
+            const GLSLConvertResult* conv = ConvForStage(c, pr, isVS);
+            if (!conv) return;
+            if (conv->needsDrawIndex && conv->drawIndexBufferSlot >= 0) {
+                uint32_t ord = drawOrd;
+                metal::IBuffer* raw = nullptr;
+                std::shared_ptr<metal::IBuffer> keep;
+                size_t off = RingUpload(c, &ord, sizeof(ord), raw, keep);
+                if (raw) {
+                    if (isVS)
+                        enc->setVertexBuffer(raw, off, (uint32_t)conv->drawIndexBufferSlot);
+                    else
+                        enc->setFragmentBuffer(raw, off, (uint32_t)conv->drawIndexBufferSlot);
+                } else {
+                    ++c.appleStats.miscFail;
+                    c.LogDebug(0, 0, 0, 0,
+                               "AppleDrawGL: drawIndex buffer upload fail (slot=" +
+                                   std::to_string(conv->drawIndexBufferSlot) + ")");
+                }
+            }
+            if (conv->needsBufferSizes && conv->bufferSizeBufferSlot >= 0) {
+                uint32_t sizes[32] = {};
+                const auto& blocks = isVS ? pr.vsShaderBlocks : pr.fsShaderBlocks;
+                for (auto& sb : blocks) {
+                    if (!sb.isStorage || sb.slot < 0 || sb.slot > 31) continue;
+                    GLuint binding = 0;
+                    bool found = false;
+                    for (auto& b : pr.storageBlocks)
+                        if (b.name == sb.name) {
+                            binding = pr.EffectiveSsboBinding(b.name, b.layoutBinding);
+                            found = true;
+                            break;
+                        }
+                    if (!found) continue;
+                    auto it = c.storageBindPoints.find(binding);
+                    if (it == c.storageBindPoints.end() || !it->second.buffer) continue;
+                    auto bt = c.buffers.find(it->second.buffer);
+                    if (bt == c.buffers.end() || !bt->second.gpu) continue;
+                    size_t boff = (size_t)it->second.offset;
+                    size_t blen = bt->second.gpu->length();
+                    if (boff >= blen) continue;
+                    size_t remain = blen - boff;
+                    if (it->second.size > 0)
+                        remain = std::min(remain, (size_t)it->second.size);
+                    sizes[sb.slot] = (uint32_t)remain;
+                }
+                metal::IBuffer* raw = nullptr;
+                std::shared_ptr<metal::IBuffer> keep;
+                size_t off = RingUpload(c, sizes, sizeof(sizes), raw, keep);
+                if (raw) {
+                    if (isVS)
+                        enc->setVertexBuffer(raw, off, (uint32_t)conv->bufferSizeBufferSlot);
+                    else
+                        enc->setFragmentBuffer(raw, off, (uint32_t)conv->bufferSizeBufferSlot);
+                } else {
+                    ++c.appleStats.miscFail;
+                    c.LogDebug(0, 0, 0, 0,
+                               "AppleDrawGL: bufferSizes upload fail (slot=" +
+                                   std::to_string(conv->bufferSizeBufferSlot) + ")");
+                }
+            }
+        };
+        bindInternal(true);
+        bindInternal(false);
     }
     {
         Context::DiagPhase _dp(c.appleStats, &Context::AppleStats::nsSamp, dgPhase);
@@ -3371,6 +3788,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 kindOk(name, tit->second.target)) {
                 txp = &tit->second;
                 gpu = txp->gpu.get();
+                tit->second.lastReadGen = c.waitGen; // đang sample texture này
                 hazardCheck(texId);
                 c.NoteTextureUsed(texId);
             } else if (tit != c.textures.end()) {
@@ -3489,6 +3907,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 kindOk(name, tit->second.target)) {
                 txp = &tit->second;
                 gpu = txp->gpu.get();
+                tit->second.lastReadGen = c.waitGen; // đang sample texture này
                 hazardCheck(texId);
                 c.NoteTextureUsed(texId);
                 // Soi texture GUI: chỉ khi TGLMT_DIAG=1, và KHÔNG readback GPU
@@ -3601,6 +4020,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             auto tit = c.textures.find(bit->second.texture);
             if (tit != c.textures.end() && tit->second.gpu) {
                 gpu = tit->second.gpu.get();
+                tit->second.lastReadGen = c.waitGen; // image load/store chạm texture này
                 c.NoteTextureUsed(bit->second.texture);
             }
         }
@@ -3614,6 +4034,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             auto tit = c.textures.find(bit->second.texture);
             if (tit != c.textures.end() && tit->second.gpu) {
                 gpu = tit->second.gpu.get();
+                tit->second.lastReadGen = c.waitGen; // image load/store chạm texture này
                 c.NoteTextureUsed(bit->second.texture);
             }
         }
@@ -3628,11 +4049,14 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         auto it = c.atomicBindPoints.find((GLuint)as.binding);
         if (it != c.atomicBindPoints.end() && it->second.buffer) {
             auto bit = c.buffers.find(it->second.buffer);
-            if (bit != c.buffers.end() && bit->second.gpu) b = bit->second.gpu.get();
+            if (bit != c.buffers.end() && bit->second.gpu) {
+                b = bit->second.gpu.get();
+                StampBufferPoolGen(c, bit->second); // atomic bind từ pool slot
+            }
         }
         if (!b) {
-            // Unbound → zero fallback (giống SSBO/UBO).
-            auto zb = FallbackZeroBuf(c);
+            // Unbound → zero fallback đúng cỡ counter tại offset này (giống SSBO/UBO).
+            auto zb = FallbackZeroBuf(c, (size_t)as.offset + 4);
             if (zb) b = zb.get();
             off = 0;
         }
@@ -3649,6 +4073,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             if (!texId) continue;
             auto tit = c.textures.find(texId);
             if (tit == c.textures.end() || !tit->second.gpu) continue;
+            tit->second.lastReadGen = c.waitGen; // đang sample texture này
             c.NoteTextureUsed(texId);
             std::shared_ptr<metal::ITexture> swzKeep; // EXT_texture_swizzle
             auto* s = SwzOrBase(tit->second, swzKeep);
@@ -3687,6 +4112,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             if (bit != c.buffers.end() && bit->second.gpu && srcBytes &&
                 indexByteOff + (size_t)count * elem <= bit->second.gpu->length()) {
                 ibOwned = bit->second.gpu; // fast path: dùng thẳng EBO GPU
+                StampBufferPoolGen(c, bit->second); // index bind cũng đọc từ pool slot
                 ibRaw = ibOwned.get();
                 ioff = indexByteOff;
             } else if (srcBytes) {
@@ -3701,11 +4127,16 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                 ioff = roff;
                 if (!ibGet()) { c.appleStats.miscFail++; return false; }
             } else {
+                // Không EBO/không client index hợp lệ (app thiếu index buffer).
+                c.errors.Record(0x0502); // INVALID_OPERATION
                 c.appleStats.miscFail++;
                 return false;
             }
         } else {
-            if (!srcBytes) { c.appleStats.miscFail++; return false; }
+            if (!srcBytes) {
+                c.errors.Record(0x0502); // thiếu index buffer — INVALID_OPERATION
+                c.appleStats.miscFail++; return false;
+            }
             // p6: cache theo (ebo, off, count, bv, contentGen) → hit = bỏ hẳn
             // vòng decode/encode từng byte; miss = viết vào thread-local scratch
             // (hết malloc mỗi call) rồi copy vào cache.
@@ -4835,6 +5266,9 @@ bool AppleDrawGeometryExpanded(Context& c, GLuint program, const GsProgramInfo& 
     //    draw path thường (AppleDrawGL).
     metal::PipelineOpts opts;
     opts.samples = target->sampleCount();
+    // GL_SAMPLE_ALPHA_TO_COVERAGE (0x8010) → PipelineOpts.alphaToCoverageEnabled
+    // (bridge bake vào MTLRenderPipelineDescriptor; PipelineKey cũng mang cờ).
+    opts.alphaToCoverageEnabled = c.state.IsEnabled(0x8010);
     opts.depth = c.state.IsEnabled(0x0B71) &&
                  (c.state.BoundDrawFBO() == 0 ? target->hasDepth() : hasDepthTex);
     opts.stencil = target->hasStencil();
@@ -4938,6 +5372,7 @@ bool AppleDrawGeometryExpanded(Context& c, GLuint program, const GsProgramInfo& 
             if (tit != c.textures.end() && tit->second.gpu) {
                 txp = &tit->second;
                 gpu = tit->second.gpu.get();
+                tit->second.lastReadGen = c.waitGen; // đang sample texture này
                 c.NoteTextureUsed(texId);
             }
         }

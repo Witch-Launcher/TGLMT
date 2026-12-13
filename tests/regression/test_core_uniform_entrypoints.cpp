@@ -1040,8 +1040,9 @@ struct Case {
 int main() {
     printf("=== core uniform entry points (GL 4.6 §7.6.1 / §7.14) ===\n");
     if (!BuildProgram()) {
-        printf("SKIP: không dựng được program test\n");
-        return 0;
+        // Dựng program test hỏng = lỗi thật, không SKIP (xem test_core_draw).
+        printf("FAIL: không dựng được program test\n");
+        return 1;
     }
     const Case kCases[] = {
         {"glUniform{1..4}{f,i,ui,d}", TestUniformScalars},

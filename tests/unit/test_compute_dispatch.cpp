@@ -19,7 +19,7 @@ int main() {
     Context apple("apple");
     if (apple.device->isNull()) {
         printf("test_compute_dispatch: SKIP (no metal device)\n");
-        return 0;
+        return 77;
     }
     Context::MakeCurrent(&apple);
 

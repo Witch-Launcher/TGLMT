@@ -1,4 +1,5 @@
-cmake_minimum_required(VERSION 3.20)
+# glslang (third_party) đòi CMake >= 3.22.1 — third_party/glslang/CMakeLists.txt:33.
+cmake_minimum_required(VERSION 3.22.1)
 project(TGLMT VERSION 0.1.0 LANGUAGES C CXX)
 
 set(CMAKE_CXX_STANDARD 17)
@@ -53,11 +54,23 @@ file(GLOB TGLMT_CORE CONFIGURE_DEPENDS src/core/*.cpp)
 file(GLOB TGLMT_GL CONFIGURE_DEPENDS src/gl/*.cpp)
 list(FILTER TGLMT_GL EXCLUDE REGEX ".*AppleMetalBridge.*")
 
-# glslang + SPIRV-Cross (D-013): chỉ lấy backend GLSL→SPIR-V→MSL. KHÔNG kéo
-# tầng IR/parser/passes tự viết (không cần cho đường glslang).
+# glslang + SPIRV-Cross (D-013): đường dịch GLSL→SPIR-V→MSL thật nằm ở
+# src/gl/glsl_to_msl_spirv.cpp (đi qua glob src/gl/*.cpp như mọi file src/gl
+# khác). Lớp backend/IR tự viết ở src/compiler/backend/glslang
+# đã bị xoá: 0 caller (chỉ có định nghĩa CreateGlslangCompiler, không ai gọi).
 set(TGLMT_GLSLANG_LIBS "")
-set(TGLMT_COMPILER_BACKEND_GLSLANG "")
-if(TGLMT_GLSLANG_SPIRV_CROSS AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/glslang/CMakeLists.txt)
+if(TGLMT_GLSLANG_SPIRV_CROSS)
+  # FAIL-LOUD: thiếu submodule mà vẫn im lặng rơi về đường handmade là lỗi
+  # nghiêm trọng (test/link chạy nhưng không dùng glslang thật). Muốn build
+  # không-glslang thì tắt hẳn option: -DTGLMT_GLSLANG_SPIRV_CROSS=OFF.
+  if(NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/glslang/CMakeLists.txt OR
+     NOT EXISTS ${CMAKE_SOURCE_DIR}/third_party/SPIRV-Cross/CMakeLists.txt)
+    message(FATAL_ERROR
+      "TGLMT_GLSLANG_SPIRV_CROSS=ON nhưng third_party/glslang hoặc "
+      "third_party/SPIRV-Cross không có (thiếu git submodule). Chạy: "
+      "git clone --recurse-submodules <repo> (hoặc git submodule update "
+      "--init --recursive), hoặc tắt option -DTGLMT_GLSLANG_SPIRV_CROSS=OFF.")
+  endif()
   set(ENABLE_GLSLANG_BINARIES OFF CACHE BOOL "" FORCE)
   set(GLSLANG_TESTS OFF CACHE BOOL "" FORCE)
   set(ENABLE_OPT OFF CACHE BOOL "" FORCE)
@@ -73,7 +86,29 @@ if(TGLMT_GLSLANG_SPIRV_CROSS AND EXISTS ${CMAKE_SOURCE_DIR}/third_party/glslang/
   add_subdirectory(third_party/SPIRV-Cross EXCLUDE_FROM_ALL)
 
   list(APPEND TGLMT_GLSLANG_LIBS glslang glslang-default-resource-limits spirv-cross-msl)
-  file(GLOB TGLMT_COMPILER_BACKEND_GLSLANG CONFIGURE_DEPENDS src/compiler/backend/glslang/*.cpp)
+  # spirv-cross-msl PRIVATE-link spirv-cross-glsl, spirv-cross-glsl PRIVATE-link
+  # spirv-cross-core (third_party/SPIRV-Cross/CMakeLists.txt). CMake tự truyền
+  # các dep PRIVATE của static lib khi link executable/shared, nhưng merge tĩnh
+  # (§ dưới, libtool) cần liệt kê đủ — nên đưa cả hai vào danh sách đầy đủ.
+  foreach(_sc spirv-cross-glsl spirv-cross-core)
+    if(TARGET ${_sc})
+      list(APPEND TGLMT_GLSLANG_LIBS ${_sc})
+    endif()
+  endforeach()
+  # Ẩn symbol glslang/SPIRV-Cross khỏi dylib: nếu không, libtglmt.dylib xuất
+  # hàng nghìn symbol toàn cục của chúng (kể cả yyparse/yylex). Chỉ áp cho các
+  # target third_party; tglmt_shared/tglmt_objs GIỮ visibility mặc định vì cần
+  # export C ABI gl*/tglmt* cho dlsym. Đã kiểm chứng: third_party không tự đặt
+  # visibility khác (glslang chỉ đặt khi BUILD_SHARED_LIBS — xem hàm
+  # glslang_only_export_explicit_symbols; SPIRV-Cross macro không đặt).
+  foreach(_t IN LISTS TGLMT_GLSLANG_LIBS)
+    if(TARGET ${_t})
+      set_target_properties(${_t} PROPERTIES
+        CXX_VISIBILITY_PRESET hidden
+        C_VISIBILITY_PRESET hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+    endif()
+  endforeach()
   add_compile_definitions(TGLMT_GLSLANG_SPIRV_CROSS=1)
 endif()
 
@@ -90,7 +125,7 @@ endif()
 # từng target với cùng danh sách source → MỖI file .cpp biên dịch HAI LẦN
 # (một cho tglmt static, một cho tglmt_shared) → build sạch tốn ~2× thời gian.
 # Giờ biên dịch 1 lần, link ra 2 target.
-add_library(tglmt_objs OBJECT ${TGLMT_CORE} ${TGLMT_GL} ${TGLMT_METAL} ${TGLMT_COMPILER_BACKEND_GLSLANG})
+add_library(tglmt_objs OBJECT ${TGLMT_CORE} ${TGLMT_GL} ${TGLMT_METAL})
 target_include_directories(tglmt_objs PUBLIC include)
 if(TGLMT_GLSLANG_SPIRV_CROSS)
   target_include_directories(tglmt_objs PUBLIC
@@ -107,6 +142,11 @@ set_target_properties(tglmt_objs PROPERTIES POSITION_INDEPENDENT_CODE ON)
 # 0.74ms (-O1) trên shader nặng nhất → +4% ở thời điểm load, đổi lại build
 # nhanh hơn ~6s.
 set_source_files_properties(src/gl/glsl_to_msl.cpp PROPERTIES COMPILE_OPTIONS "-O1")
+# TU này include header của spirv-cross/glslang: template/inline của chúng emit
+# symbol với visibility mặc định của TU → rò vào .dylib dù target third_party đã
+# hidden. Hidden cho riêng TU này (symbol C++ nội bộ vẫn link tĩnh bình thường,
+# chỉ không export khỏi .dylib).
+set_source_files_properties(src/gl/glsl_to_msl_spirv.cpp PROPERTIES COMPILE_OPTIONS "-fvisibility=hidden")
 
 add_library(tglmt STATIC $<TARGET_OBJECTS:tglmt_objs>)
 target_include_directories(tglmt PUBLIC include)
@@ -116,6 +156,22 @@ endif()
 
 if(APPLE AND TGLMT_APPLE_METAL)
   target_link_libraries(tglmt PUBLIC "-framework Metal" "-framework Foundation" "-framework QuartzCore")
+endif()
+
+# STATIC lib TỰ CHỨA (APPLE + glslang): archive tĩnh mặc định chỉ chứa object
+# của tglmt_objs — consumer link file .a sẽ ăn undefined symbols của glslang/
+# SPIRV-Cross. Merge mọi archive trong TGLMT_GLSLANG_LIBS vào libtglmt.a bằng
+# libtool rồi thay file gốc, để file .a dùng độc lập được.
+if(APPLE AND TGLMT_GLSLANG_SPIRV_CROSS AND TGLMT_GLSLANG_LIBS)
+  set(_tglmt_merge_libs "")
+  foreach(_l IN LISTS TGLMT_GLSLANG_LIBS)
+    list(APPEND _tglmt_merge_libs "$<TARGET_FILE:${_l}>")
+  endforeach()
+  add_custom_command(TARGET tglmt POST_BUILD
+    COMMAND libtool -static -o "$<TARGET_FILE:tglmt>.merged"
+            "$<TARGET_FILE:tglmt>" ${_tglmt_merge_libs}
+    COMMAND ${CMAKE_COMMAND} -E rename "$<TARGET_FILE:tglmt>.merged" "$<TARGET_FILE:tglmt>"
+    COMMENT "Merge glslang/SPIRV-Cross vào libtglmt.a tĩnh (libtool)")
 endif()
 
 # Shared dylib cho launcher (dlopen/dlsym lwjgl): cùng sources với static.
@@ -144,12 +200,11 @@ if(TGLMT_BUILD_TESTS)
   file(GLOB TGLMT_TESTS CONFIGURE_DEPENDS
        tests/unit/*.cpp tests/integration/*.cpp tests/regression/*.cpp
        tests/api/*.cpp tests/conformance/*.cpp tests/shaders/*.cpp)
-  # PCH DÙNG CHUNG cho mọi test: 140/167 file đều include "tglmt/gl46.h" +
+  # PCH DÙNG CHUNG cho mọi test: đa số test đều include "tglmt/gl46.h" +
   # "tglmt/Context.h" (Context.h kéo theo MetalInterface.h + GLSLConverter.h).
-  # Không có PCH thì mỗi test parse lại ~4k dòng header → ~1.2s/test →
-  # ~200s CPU cho 167 test.
+  # Không có PCH thì mỗi test parse lại ~4k dòng header → ~1.2s/test.
   # Một PCH cho TẤT CẢ test (REUSE_FROM) — không phải PCH riêng cho từng
-  # target: 167 bản PCH (~30MB mỗi bản) sẽ đầy đĩa.
+  # target: mỗi bản PCH (~30MB) nhân theo số test sẽ đầy đĩa.
   add_library(tglmt_test_pch OBJECT EXCLUDE_FROM_ALL tests/pch_stub.cpp)
   target_precompile_headers(tglmt_test_pch PRIVATE
     <tglmt/gl46.h> <tglmt/Context.h>)
@@ -172,9 +227,13 @@ if(TGLMT_BUILD_TESTS)
       TGLMT_ROOT="${CMAKE_SOURCE_DIR}")
     # WORKING_DIRECTORY = source dir: 10 test dùng đường dẫn tương đối tới
     # fixture (shaders/*.metal, apps/aquarium/shaders/...) nên khi chạy từ
-    # build dir chúng tự SKIP — ctest vẫn báo PASS ⇒ mất ngay các test pixel
-    # mạnh nhất của repo (blend, msaa, raster, rop, spirv chain, tess...).
+    # build dir chúng tự SKIP (exit 77, xem SKIP_RETURN_CODE ở trên) ⇒ mất
+    # ngay các test pixel mạnh nhất của repo (blend, msaa, raster, rop,
+    # spirv chain, tess...).
     add_test(NAME ${NAME} COMMAND ${NAME} WORKING_DIRECTORY ${CMAKE_SOURCE_DIR})
+    # SKIP ≠ PASS: test tự exit 77 khi thiếu điều kiện chạy (device/corpus/tool)
+    # ⇒ CTest báo Skipped thay vì Passed giả.
+    set_tests_properties(${NAME} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
 
   # Diagnostic runtime probe for known static gaps (not a CTest gate).

@@ -206,8 +206,8 @@ bool GLFWShim::SwapBuffers(TGLMT_Window* w, void* metalLayer) {
             // encNew<<draws chứng minh 1 encoder cho N draws; skip/merge >0
             // chứng minh dirty-check + coalesce có chạy trên máy thật.
             Context& cx = st.renderer->context();
-            a.cbCommittedNow = cx.cbCommitted.load();
-            a.cbCompletedNow = cx.cbCompleted.load();
+            a.cbCommittedNow = cx.cbCommitted ? cx.cbCommitted->load() : 0;
+            a.cbCompletedNow = cx.cbCompleted ? cx.cbCompleted->load() : 0;
             a.clearCBs = cx.device ? cx.device->clearBatchCommits() : 0; // p7
             fprintf(stderr,
                     "[TGLMT] ir frame=%llu encNew=%llu encReuse=%llu pipeRe=%llu "
@@ -215,7 +215,8 @@ bool GLFWShim::SwapBuffers(TGLMT_Window* w, void* metalLayer) {
                     "bufCoal=%llu bufFl=%llu texCoal=%llu texFl=%llu "
                     "bufRot=%llu bufCpyMB=%llu bufWait=%llu uboMap=%llu texWasRT=%llu texWait=%llu "
                     "ringAlloc=%llu ringWrap=%llu tempAlloc=%llu thr=%llu "
-                    "cbC=%llu cbD=%llu clrFail=%llu pres=%llu clr=%llu clrCB=%llu\n",
+                    "cbC=%llu cbD=%llu clrFail=%llu pres=%llu clr=%llu clrCB=%llu "
+                    "pipeMs=%llu uniMs=%llu uboMs=%llu sampMs=%llu idxMs=%llu thrMs=%llu strExp=%llu\n",
                     (unsigned long long)nSwap, (unsigned long long)a.encodersCreated,
                     (unsigned long long)a.encoderReused, (unsigned long long)a.pipelineReused,
                     (unsigned long long)a.pipelineLookups,
@@ -232,7 +233,16 @@ bool GLFWShim::SwapBuffers(TGLMT_Window* w, void* metalLayer) {
                     (unsigned long long)a.cbCommittedNow, (unsigned long long)a.cbCompletedNow,
                     (unsigned long long)a.clearRegionFails,
                     (unsigned long long)a.presentPasses,
-                    (unsigned long long)a.clears, (unsigned long long)a.clearCBs);
+                    (unsigned long long)a.clears, (unsigned long long)a.clearCBs,
+                    // Chia pha tích luỹ (ms): pipe/uni/ubo/samp/idx chỉ cộng khi
+                    // DiagOn; thr luôn đo. Người đọc log delta theo cửa sổ.
+                    (unsigned long long)(a.nsPipe / 1000000ull),
+                    (unsigned long long)(a.nsUniform / 1000000ull),
+                    (unsigned long long)(a.nsUbo / 1000000ull),
+                    (unsigned long long)(a.nsSamp / 1000000ull),
+                    (unsigned long long)(a.nsIdx / 1000000ull),
+                    (unsigned long long)(a.nsThrottle / 1000000ull),
+                    (unsigned long long)a.strideExpanded);
             // P0 memory accounting: shadow CPU (cắt được ở P1) vs GPU resource.
             // Quét toàn bộ textures/buffers — chỉ chạy 1 lần / 600 frame.
             cx.RefreshMemStats();

@@ -40,7 +40,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_mc_gettex_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
     auto target = ctx.device->makeRenderTarget(64, 64, metal::PixelFormat::RGBA8Unorm);
     if (!target) {

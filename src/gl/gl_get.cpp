@@ -26,6 +26,8 @@ static GLint MaxShaderCompilerThreads(const Context& c) {
     return c.maxShaderCompilerThreads > 0 ? (GLint)c.maxShaderCompilerThreads : 1;
 }
 
+static bool StaticLimit(GLenum p, GLint* v); // định nghĩa dưới (bảng limits tĩnh)
+
 // Trạng thái blend của draw buffer `idx` (clamp về phạm vi hợp lệ).
 static const tglmt::BlendState& BlendAt(Context& c, GLuint idx) {
     const auto& B = c.state.Blend();
@@ -59,7 +61,6 @@ static void OutI(Context& c, GLenum p, GLint* v, GLuint idx = 0) {
     }
     if (c.state.GetShadow(p, &t, 4, idx)) { *v = t; return; }
     switch (p) {
-        case 0x0D33: *v = 4; break; // MAX_TEXTURE_SIZE default expose
         case 0x0B70: *v = 0; break;
         case 0x8E7D: *v = 32; break; // MAX_PATCH_VERTICES (GL 4.6 minimum)
         case 0x8E7E: *v = (GLint)(c.device ? c.device->maxTessellationFactor() : 16); break;
@@ -139,7 +140,10 @@ static void OutI(Context& c, GLenum p, GLint* v, GLuint idx = 0) {
         }
         // GL_SAMPLE_ALPHA_TO_COVERAGE không indexed; nhưng glGetBooleani_v
         // cũng đi qua đây cho các pname indexed khác.
-        default: *v = 0; break;
+        // Fallback cuối: bảng limits tĩnh (vd MAX_TEXTURE_SIZE=8192) — trước
+        // đây mọi pname không có shadow/case riêng đều trả 0 ở đường indexed
+        // dù đường không-indexed trả đúng limit qua StaticLimit.
+        default: { GLint sl = 0; *v = StaticLimit(p, &sl) ? sl : 0; break; }
     }
 }
 
@@ -258,6 +262,11 @@ static bool LegacyPnameI(Context& c, GLenum p, GLint* v) {
         // Registry (docs/khronos/gl.xml): 0x0D37 = MAX_NAME_STACK_DEPTH,
         // 0x0D38 = MAX_PROJECTION_STACK_DEPTH, 0x0D39 = MAX_TEXTURE_STACK_DEPTH.
         case 0x0D37: *v = (GLint)kNameStackDepth; return true;                // MAX_NAME_STACK_DEPTH
+        // MAX_ATTRIB_STACK_DEPTH / MAX_CLIENT_ATTRIB_STACK_DEPTH: hằng tối
+        // thiểu spec 16 (gl_legacy_attribstack.cpp dùng đúng 16) — trước lần
+        // push đầu tiên shadow chưa đặt ⇒ query trả 0 (sai).
+        case 0x0D35: *v = 16; return true;                                    // MAX_ATTRIB_STACK_DEPTH
+        case 0x0D3B: *v = 16; return true;                                    // MAX_CLIENT_ATTRIB_STACK_DEPTH
         case 0x0D38: *v = (GLint)kMatrixStackDepth; return true;             // MAX_PROJECTION_STACK_DEPTH
         case 0x0D39: *v = (GLint)kMatrixStackDepth; return true;             // MAX_TEXTURE_STACK_DEPTH
         case 0x0B01: *v = (GLint)c.legacy.currentIndex; return true;         // CURRENT_INDEX
@@ -315,14 +324,22 @@ static bool LegacyPnameF(Context& c, GLenum p, GLfloat* v) {
         case 0x0B02:  // CURRENT_NORMAL
             for (int i = 0; i < 3; ++i) v[i] = c.legacy.currentNormal[i];
             return true;
-        case 0x0B03:  // CURRENT_SECONDARY_COLOR
+        // Trị thật theo registry (gl_legacy_types.h, sinh từ gl.xml):
+        // CURRENT_TEXTURE_COORDS=0x0B03, CURRENT_RASTER_COLOR=0x0B04,
+        // CURRENT_SECONDARY_COLOR=0x8459. Bản cũ hoán đổi 0x0B03/0x0B04 và
+        // gán nhãn 0x0B03 là SECONDARY_COLOR — test cũ dùng cùng hằng sai
+        // nên xanh giả (xem PROGRESS phiên 2026-12-10 (2)).
+        case 0x8459:  // CURRENT_SECONDARY_COLOR
             for (int i = 0; i < 3; ++i) v[i] = c.legacy.currentSecondaryColor[i];
             return true;
-        case 0x0B04: {  // CURRENT_TEXTURE_COORDS
+        case 0x0B03: {  // CURRENT_TEXTURE_COORDS
             const float* tc = c.legacy.currentTexCoord[c.legacy.activeTextureUnit & 7u];
             for (int i = 0; i < 4; ++i) v[i] = tc[i];
             return true;
         }
+        case 0x0B04:  // CURRENT_RASTER_COLOR
+            for (int i = 0; i < 4; ++i) v[i] = c.legacy.raster.color[i];
+            return true;
         // --- Lighting model ambient (spec 4.2C bảng state 6.17) ---
         case 0x0B53:  // LIGHT_MODEL_AMBIENT
             for (int i = 0; i < 4; ++i) v[i] = c.legacy.lightModel.ambient[i];
@@ -397,7 +414,7 @@ void glGetIntegerv(GLenum p, GLint* v) {
         case 0x8894: *v = (GLint)c.state.BoundBuffer(0x8892 /*ARRAY_BUFFER*/); return;
         case 0x8895: *v = (GLint)c.state.BoundBuffer(0x8893 /*ELEMENT_ARRAY_BUFFER*/); return;
         case 0x88ED: *v = (GLint)c.state.BoundBuffer(0x88EB /*PIXEL_PACK_BUFFER*/); return;
-        case 0x88EF: *v = (GLint)c.state.BoundBuffer(0x88EE /*PIXEL_UNPACK_BUFFER*/); return;
+        case 0x88EF: *v = (GLint)c.state.BoundBuffer(0x88EC /*GL_PIXEL_UNPACK_BUFFER*/); return;
         case 0x90EF: *v = (GLint)c.state.BoundBuffer(0x90EE /*DISPATCH_INDIRECT_BUFFER*/); return;
         // GL_VIEWPORT (0x0BA2) — 4 giá trị từ viewport index 0.
         case 0x0BA2: { const auto vp = c.state.GetViewport(0);
@@ -416,6 +433,9 @@ void glGetIntegerv(GLenum p, GLint* v) {
         // GL_BLEND_COLOR (0x8005) — 4 float.
         case 0x8005: { float bc[4]; c.state.GetBlendColor(bc);
                        for (int i = 0; i < 4; ++i) v[i] = (GLint)bc[i]; return; }
+        // GL_COLOR_CLEAR_VALUE (0x0C22) — 4 float (đường Floatv đã có; đường
+        // Integerv thiếu ⇒ rơi về shadow 0). Chuyển đổi như BLEND_COLOR.
+        case 0x0C22: { for (int i = 0; i < 4; ++i) v[i] = (GLint)c.clearColor[i]; return; }
         // GL_BLEND_SRC_RGB/DST_RGB/SRC_ALPHA/DST_ALPHA + SRC/DST (legacy).
         // §17.3.2: trạng thái blend là PER DRAW BUFFER → phải đọc theo `idx`
         // (glGetIntegeri_v). Trước đây luôn đọc buffer 0 ⇒ đọc sai khi app
@@ -658,8 +678,39 @@ void glGetInteger64i_v(GLenum p, GLuint i, GLint64* v) {
     *v = t;
     if (!IsAcceptedPname(p)) c.errors.Record(0x0500);
 }
-void glGetBooleanv(GLenum p, GLboolean* v) { GLint t=0; glGetIntegerv(p,&t); *v=t?1:0; }
-void glGetBooleani_v(GLenum p, GLuint i, GLboolean* v) { GLint t=0; glGetIntegeri_v(p,i,&t); *v=t?1:0; }
+// Số giá trị một pname ghi qua glGetFloatv/glGetIntegerv (để các wrapper
+// Boolean/Double không tràn buffer tạm 4-byte khi pname là vector — và
+// không ghi thừa ra buffer của app với pname vô hướng). Chỉ liệt kê các
+// pname vector mà hai đường trên thực sự ghi >1 giá trị (đối chiếu code
+// ở glGetIntegerv/glGetFloatv/LegacyPnameF trong file này).
+static int GetValueCount(GLenum p) {
+    switch (p) {
+        case 0x0BA6: case 0x0BA7: case 0x0BA8: case 0x8849: return 16; // *_MATRIX (LegacyPnameF)
+        case 0x0BA2: case 0x0C10: case 0x0C22: case 0x8005:             // VIEWPORT/SCISSOR_BOX/
+        case 0x0C23: case 0x8E74: case 0x0B00: case 0x0B04:             // COLOR_CLEAR/BLEND_COLOR/
+        case 0x0B53: case 0x0B66: return 4;                             // WRITEMASK/PATCH_OUTER/CURRENT_*
+        case 0x0B03: return 4;                                           // CURRENT_TEXTURE_COORDS (vec4)
+        case 0x0B02: case 0x8459: return 3;                              // CURRENT_NORMAL/SECONDARY_COLOR
+        case 0x0B70: case 0x846E: case 0x0B22: case 0x0B12:             // DEPTH_RANGE/ranges
+        case 0x825D: case 0x8E73: case 0x0B40: case 0x0D3A: return 2;   // BOUNDS_RANGE/PATCH_INNER/POLYGON_MODE/MAX_VIEWPORT_DIMS
+        default: return 1;
+    }
+}
+void glGetBooleanv(GLenum p, GLboolean* v) {
+    // Buffer tạm đủ lớn cho mọi pname vector mà glGetIntegerv ghi được
+    // (kể cả COMPRESSED_TEXTURE_FORMATS ~35 phần tử) — trước đây GLint t
+    // đơn lẻ bị tràn bởi glGetIntegerv ghi 2–4 giá trị (DEPTH_RANGE/...).
+    GLint tmp[64] = {};
+    glGetIntegerv(p, tmp);
+    int n = GetValueCount(p);
+    for (int i = 0; i < n; ++i) v[i] = tmp[i] ? 1 : 0;
+}
+void glGetBooleani_v(GLenum p, GLuint i, GLboolean* v) {
+    GLint tmp[16] = {};
+    glGetIntegeri_v(p, i, tmp);
+    int n = GetValueCount(p);
+    for (int k = 0; k < n; ++k) v[k] = tmp[k] ? 1 : 0;
+}
 void glGetFloatv(GLenum p, GLfloat* v) {
     Context& c = Context::Current();
     if (PnameTooNewForContext(c, p)) { c.errors.Record(0x0500); return; }
@@ -744,6 +795,14 @@ void glGetFloatv(GLenum p, GLfloat* v) {
         *v = pft; return;
     }
     if (p == 0x846E) { v[0] = 1; v[1] = 1; return; } // ALIASED_LINE_WIDTH_RANGE
+    if (p == 0x0D3A) { v[0] = 8192; v[1] = 8192; return; } // MAX_VIEWPORT_DIMS (đường Integerv đã có)
+    if (p == 0x825D) { v[0] = 0; v[1] = 8192; return; }    // VIEWPORT_BOUNDS_RANGE: 2 giá trị như Integerv
+    if (p == 0x0B40) {                                    // POLYGON_MODE: 2 giá trị như Integerv
+        v[0] = (GLfloat)c.state.PolygonMode();
+        v[1] = (GLfloat)c.state.PolygonMode();
+        return;
+    }
+    if (p == 0x0B91) { *v = (GLfloat)c.clearStencil; return; } // STENCIL_CLEAR_VALUE (như Integerv)
     if (c.state.GetShadow(p, &t, 4)) { *v = t; return; }
     *v = 0;
     if (!IsAcceptedPname(p)) c.errors.Record(0x0500);
@@ -767,11 +826,26 @@ void glGetFloati_v(GLenum p, GLuint i, GLfloat* v) {
         v[0] = vp.x; v[1] = vp.y; v[2] = vp.w; v[3] = vp.h;
         return;
     }
+    if (p == 0x0C10) { // SCISSOR_BOX indexed (như OutI đường Integeri_v)
+        const auto sb = c.state.GetScissor();
+        v[0] = (GLfloat)sb.x; v[1] = (GLfloat)sb.y;
+        v[2] = (GLfloat)sb.w; v[3] = (GLfloat)sb.h;
+        return;
+    }
     GLfloat t=0;
     if (c.state.GetShadow(p,&t,4,i)) *v=t; else *v=0;
     if (!IsAcceptedPname(p)) c.errors.Record(0x0500);
 }
-void glGetDoublev(GLenum p, GLdouble* v) { GLfloat t=0; glGetFloatv(p,&t); *v=t; }
+void glGetDoublev(GLenum p, GLdouble* v) {
+    // Trước đây: GLfloat t đơn lẻ → glGetFloatv ghi 2/4 float (DEPTH_RANGE/
+    // VIEWPORT/...) đè lên stack ngay tại lời gọi hợp lệ. Buffer tạm 16
+    // float đủ cho mọi pname (16 = ma trận legacy), chuyển đổi đúng số
+    // phần tử của pname (GetValueCount) để không ghi thừa double.
+    GLfloat tmp[16] = {};
+    glGetFloatv(p, tmp);
+    int n = GetValueCount(p);
+    for (int i = 0; i < n; ++i) v[i] = (GLdouble)tmp[i];
+}
 void glGetDoublei_v(GLenum p, GLuint i, GLdouble* v) {
     Context& c = Context::Current();
     if (p == 0x0B70) {  // GL_DEPTH_RANGE: 2 double theo viewport index
@@ -781,7 +855,10 @@ void glGetDoublei_v(GLenum p, GLuint i, GLdouble* v) {
         v[1] = dr[1];
         return;
     }
-    GLfloat t=0; glGetFloati_v(p,i,&t); *v=t;
+    GLfloat tmp[16] = {};
+    glGetFloati_v(p, i, tmp);
+    int n = GetValueCount(p);
+    for (int k = 0; k < n; ++k) v[k] = (GLdouble)tmp[k];
 }
 void glGetBufferParameteriv(GLenum t, GLenum p, GLint* v) {
     Context& c = Context::Current();

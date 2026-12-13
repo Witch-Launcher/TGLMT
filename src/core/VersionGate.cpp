@@ -61,11 +61,22 @@ int FindVersionGateIndex(const char* name) {
 
 bool GateCheck(int entryIndex) {
     Context* c = Context::CurrentPtr();
-    if (!c) return true;            // chưa có context → để hàm thật báo lỗi
+    // Không có context thật trên thread này ⇒ lời gọi KHÔNG được thực thi
+    // (spec §2.3: entry point chỉ tồn tại trong một context). Wrapper sinh
+    // tự động sẽ bỏ qua lời gọi; không có context để ghi lỗi vào queue.
+    if (!c) return false;
     if (entryIndex < 0 || entryIndex >= kVersionGateCount) return true;
     if ((c->glGateMask[entryIndex >> 6] >> (entryIndex & 63)) & 1ULL) return true;
     c->errors.Record(0x0502);        // GL_INVALID_OPERATION
     return false;
+}
+
+bool CoreFnAvailable(const char* fn) {
+    Context* c = Context::CurrentPtr();
+    if (!c) return false;
+    int idx = FindVersionGateIndex(fn);
+    if (idx < 0) return false; // không phải entry point lõi trong bảng
+    return (c->glGateMask[idx >> 6] >> (idx & 63)) & 1ULL;
 }
 
 }  // namespace tglmt

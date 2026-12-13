@@ -88,14 +88,14 @@ int main() {
 
     // ===== KHR_debug: labels round-trip =====
     {
-        glObjectLabel(0x82E1 /*TEXTURE*/, 5, -1, "my-tex");
+        glObjectLabel(0x1702 /*GL_TEXTURE (bản cũ ghi 0x82E1=GL_SHADER)*/, 5, -1, "my-tex");
         Check(glGetError() == 0, "ObjectLabel lỗi");
         char buf[64] = {0}; GLsizei len = 0;
-        glGetObjectLabel(0x82E1, 5, sizeof(buf), &len, buf);
+        glGetObjectLabel(0x1702 /*GL_TEXTURE*/, 5, sizeof(buf), &len, buf);
         Check(len == 6 && strcmp(buf, "my-tex") == 0, "GetObjectLabel round-trip sai");
         // Xoá label (empty string).
-        glObjectLabel(0x82E1, 5, 0, "");
-        glGetObjectLabel(0x82E1, 5, sizeof(buf), &len, buf);
+        glObjectLabel(0x1702 /*GL_TEXTURE*/, 5, 0, "");
+        glGetObjectLabel(0x1702 /*GL_TEXTURE*/, 5, sizeof(buf), &len, buf);
         Check(len == 0, "ObjectLabel xoá sai");
         // Ptr label.
         int dummy = 0;

@@ -18,7 +18,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (!ctx.device || ctx.device->isNull()) {
         printf("test_get_texture_mip_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
     GLuint fbo = 0, tex = 0;
     glGenFramebuffers(1, &fbo);

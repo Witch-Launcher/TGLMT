@@ -31,9 +31,16 @@ int main() {
     for (const GLSLProbeCase& c : kBuiltins) all.push_back(c);
     for (const GLSLProbeCase& c : kFnCases) all.push_back(c);
 
+    // Ngưỡng chống cổng rỗng: xoá hàng âm thầm trong bảng case không được PASS.
+    TGLMT_CHECK(all.size() >= 328, "bảng GLSL coverage phải có tối thiểu 328 case (112+61+155)");
+
     std::vector<std::string> msl, log;
     std::vector<bool> convOk, metalOk;
     int bad = GLSLProbeRunAll(all, msl, convOk, metalOk, log);
+    if (bad < 0) {
+        printf("test_glsl_coverage SKIP: thiếu Metal toolchain (metal-compile chưa kiểm chứng được)\n");
+        return 77;
+    }
 
     int ok = 0, na = 0;
     for (size_t i = 0; i < all.size(); ++i) {

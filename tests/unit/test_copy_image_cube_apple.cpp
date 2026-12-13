@@ -25,7 +25,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (!ctx.device || ctx.device->isNull()) {
         printf("test_copy_image_cube_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
     GLuint src = 0, dst = 0;
     glGenTextures(1, &src);

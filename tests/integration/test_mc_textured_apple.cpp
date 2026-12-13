@@ -58,12 +58,12 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_mc_textured_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
     fs::path root = TGLMT_CORPUS_DIR;
     if (!fs::exists(root)) {
         printf("test_mc_textured_apple SKIP: thieu corpus\n");
-        return 0;
+        return 77;
     }
     // Target CÓ depth như máy thật (CreateWindow depth=true) + clear cả
     // COLOR|DEPTH như game boot. Từng không có test nào bao phủ combo này.

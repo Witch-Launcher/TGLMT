@@ -382,7 +382,4 @@ struct Compiler {
     virtual ProgramLinkResult linkProgram(const ProgramLinkRequest& request) = 0;
 };
 
-
-std::unique_ptr<Compiler> CreateCompiler();
-
 }

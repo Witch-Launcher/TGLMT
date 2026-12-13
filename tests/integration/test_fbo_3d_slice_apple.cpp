@@ -38,7 +38,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_fbo_3d_slice_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
     while (glGetError() != GL_NO_ERROR) {}
 

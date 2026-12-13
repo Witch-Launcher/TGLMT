@@ -17,7 +17,7 @@ int main() {
     auto dev = metal::CreateDevice("apple");
     if (!dev || dev->isNull()) {
         printf("SKIP present_flip: khong co Metal device\n");
-        return 0;
+        return 77;
     }
     const uint32_t W = 64, H = 8;
     // GL-order: hàng 0 (đáy) = xanh dương, hàng H-1 (trên) = đỏ.

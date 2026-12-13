@@ -31,7 +31,7 @@ static GLuint Make(const char* vs, const char* fs) {
 }
 int main() {
     Context ctx("apple"); Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_msaa_depth_apple SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_msaa_depth_apple SKIP: no MTL device\n"); return 77; }
     while (glGetError() != GL_NO_ERROR) {}
     GLuint pr = Make(kVSRed, kFSRed), pg = Make(kVSGreen, kFSGreen);
     GLuint vao=0,vbo=0; glGenVertexArrays(1,&vao); glBindVertexArray(vao);

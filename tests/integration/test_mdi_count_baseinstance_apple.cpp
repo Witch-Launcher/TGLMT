@@ -70,7 +70,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_mdi_count_baseinstance_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
 
     GLuint tex = 0, fbo = 0;
@@ -81,8 +81,8 @@ int main() {
     glBindFramebuffer(0x8D40, fbo);
     glFramebufferTexture2D(0x8D40, 0x8CE0, 0x0DE1, tex, 0);
     if (glCheckFramebufferStatus(0x8D40) != 0x8CD5) {
-        printf("test_mdi_count_baseinstance_apple SKIP: FBO incomplete\n");
-        return 0;
+        printf("test_mdi_count_baseinstance_apple FAIL: FBO tự dựng incomplete\n");
+        return 1;
     }
 
     GLuint prog = Program(kVS, kFS);

@@ -500,8 +500,8 @@ int main() {
         // Target texture không hợp lệ ⇒ lỗi giống hệt biến thể float.
         DrainErrors();
         glMultiTexCoord2i(0x84C0 + 99, 1, 2);
-        TGLMT_CHECK(glGetError() == GL_INVALID_VALUE,
-                    "T9b: glMultiTexCoord2i target sai ⇒ GL_INVALID_VALUE");
+        TGLMT_CHECK(glGetError() == GL_INVALID_ENUM,
+                    "T9b: glMultiTexCoord2i target sai ⇒ GL_INVALID_ENUM [spec §2.8]");
     }
     {
         // Con trỏ NULL: cùng mã lỗi với biến thể float (xem ghi chú trong

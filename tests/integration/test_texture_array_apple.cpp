@@ -63,7 +63,7 @@ int main() {
     Context::MakeCurrent(&apple);
     if (apple.device->isNull()) {
         printf("test_texture_array_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
 
     // Array 4x4 x 3 layer: R = layer*80, G = 64 (layer count marker không dùng).

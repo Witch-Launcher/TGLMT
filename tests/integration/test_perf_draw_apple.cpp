@@ -49,7 +49,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_perf_draw_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
     auto target =
         ctx.device->makeRenderTargetWithDepth(256, 256, metal::PixelFormat::RGBA8Unorm);

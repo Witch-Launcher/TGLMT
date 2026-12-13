@@ -133,6 +133,17 @@ static void UploadTexRect(Context& c, TextureObject& tx, GLuint texId, uint32_t 
 }
 
 namespace tglmt {
+// In-flight guard: texture này vừa được sample bởi encoder ĐÃ commit mà GPU
+// chưa execute (lastReadGen == waitGen) → replaceRegion lúc này đổi nội dung
+// draw cũ đang đọc → vỡ texture/đốm/chớp. Đợi GPU trước (hiếm).
+void Context::WaitTextureInflightRead(TextureObject& tx) {
+    if (device && tx.lastReadGen == waitGen) {
+        FlushPendingEncoder();
+        CommitAndWait();
+        ++appleStats.texWaitStall;
+    }
+}
+
 // Flush 1 texture: gộp regions cùng format thành bbox duy nhất. Nguồn: shadow
 // nếu còn, ngược lại payload carry (P1) chép vào bbox trung gian — vẫn 1 upload.
 void Context::FlushTextureStaging(GLuint texId) {
@@ -144,14 +155,9 @@ void Context::FlushTextureStaging(GLuint texId) {
         return;
     }
     TextureObject& tx = tit->second;
-    // In-flight guard: texture này vừa được sample bởi encoder ĐÃ commit mà GPU
-    // chưa execute (lastReadGen == waitGen) → replaceRegion lúc này đổi nội dung
-    // draw cũ đang đọc → vỡ texture/đốm. Đợi GPU trước (hiếm, ~4 lần/600 frame).
-    if (device && tx.lastReadGen == waitGen) {
-        FlushPendingEncoder();
-        CommitAndWait();
-        ++appleStats.texWaitStall;
-    }
+    // In-flight guard tại WaitTextureInflightRead (dùng chung với các đường
+    // ghi tức thì level>0/cube — trước đây chỉ đường staged này có guard).
+    WaitTextureInflightRead(tx);
     // Nhóm theo (format,type): vanilla dùng 1 format nên thường chỉ 1 nhóm → 1 bbox.
     // Sắp xếp để nhóm cùng format kề nhau.
     auto& regs = pit->second;
@@ -333,40 +339,42 @@ static metal::PixelFormat ToMetalFormat(GLenum internalFormat) {
     }
 }
 static size_t Bpp(GLenum format, GLenum type) {
-    (void)type;
+    // Bytes/pixel ĐÚNG spec: components(format) × bytes/component(type).
+    // Trước đây type bị bỏ qua ⇒ upload FLOAT/INT/USHORT tính sai bpp
+    // (thiếu dữ liệu/tràn). Packed type: 1 texel = 4 byte nguyên cục.
+    // Format lạ (kể cả format nén — mọi caller hiện tại đều truyền format
+    // texel thường) và type lạ: giữ mặc định cũ (4 / components) để không
+    // phá caller lạ; các cặp hợp lệ theo spec phải đúng.
+    switch (type) {
+        case 0x8035: case 0x8367: case 0x8368: case 0x8036: // 8_8_8_8(_REV)/2_10_10_10_REV/10_10_10_2
+        case 0x8C3B: case 0x8C3E:             // 10F_11F_11F_REV / 5_9_9_9_REV
+        case 0x84FA: case 0x8DAD:             // UNSIGNED_INT_24_8 / FLOAT_32_UNSIGNED_INT_24_8_REV
+            return 4;
+        default: break;
+    }
+    size_t comps;
     switch (format) {
-        case 0x1907: return 3; // RGB
-        case 0x1908: return 4; // RGBA
-        case 0x1902: return 1; // DEPTH
-        case 0x1901: return 1; // STENCIL
-        case 0x1909: return 1; // LUMINANCE-ish
-        case 0x1903: return 1; // RED (font RED8 — LUMINANCE upload của game)
-        case 0x1906: return 1; // ALPHA
-        case 0x1904: return 1; // GREEN (legacy)
-        case 0x1905: return 1; // BLUE (legacy)
-        case 0x8227: return 2; // RG (LUMINANCE_ALPHA upload của game)
-        default: return 4;
+        case 0x1907: comps = 3; break;                    // RGB
+        case 0x1908: case 0x80E1: comps = 4; break;       // RGBA / BGRA
+        case 0x8227: case 0x190A: comps = 2; break;       // RG / LUMINANCE_ALPHA
+        case 0x84F9: comps = 2; break;                    // DEPTH_STENCIL
+        case 0x1902: case 0x1901: case 0x1909: case 0x1903: // DEPTH_COMPONENT/STENCIL_INDEX/LUMINANCE/RED
+        case 0x1906: case 0x1904: case 0x1905: comps = 1; break; // ALPHA/GREEN/BLUE
+        default: return 4; // lạ/nén: mặc định cũ
+    }
+    switch (type) {
+        case 0x1400: case 0x1401: return comps;       // BYTE / UNSIGNED_BYTE
+        case 0x1402: case 0x1403: case 0x140B: return comps * 2; // SHORT/USHORT/HALF_FLOAT
+        case 0x1404: case 0x1405: case 0x1406: return comps * 4; // INT/UINT/FLOAT
+        case 0x140A: return comps * 8;                // DOUBLE
+        default: return comps; // type lạ: như UNSIGNED_BYTE (hành vi cũ)
     }
 }
 // P3: bytes/pixel có xét type cho texture 3D (FLOAT/INT/UINT 4 byte/element).
-// Bpp() cũ bỏ qua type (đúng cho UBYTE union formats của path 2D) — không dùng
-// cho 3D float (R32F...) được.
+// Bpp() nay cũng xét type (xem trên) ⇒ bản 3D chỉ là alias, giữ tên để
+// các call-site 3D không phải đổi.
 static size_t BppTyped3D(GLenum format, GLenum type) {
-    size_t b = Bpp(format, type);
-    switch (type) {
-        // packed 32-bit types: 1 phần tử 4 byte bất kể format component.
-        case 0x8035: case 0x8367: case 0x8368: // 8_8_8_8(_REV) / 2_10_10_10_REV
-        case 0x8C3B: case 0x8C3E:             // 10F_11F_11F_REV / 5_9_9_9_REV
-        case 0x84FA:                           // UNSIGNED_INT_24_8
-            return 4;
-        case 0x1400: case 0x1401: return b;      // BYTE / UNSIGNED_BYTE
-        case 0x1402: case 0x1403: return b * 2;  // SHORT / UNSIGNED_SHORT
-        case 0x140B: return b * 2;               // HALF_FLOAT
-        case 0x1404: case 0x1405: case 0x1406: return b * 4; // INT/UINT/FLOAT
-        case 0x140A: return b * 8;               // DOUBLE
-        default: break;
-    }
-    return b;
+    return Bpp(format, type);
 }
 // Pitch unpack đúng spec §8.5: ROW_LENGTH (pixel, 0 = width) rồi align.
 // Game 26.x set ROW_LENGTH = image width qua GlCommandEncoder.writeToTexture
@@ -473,17 +481,23 @@ namespace tglmt::gl {
 bool IsCompressedInternalFormat(GLenum ifmt);
 void glGenTextures(GLsizei n, GLuint* t) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !t) { c.errors.Record(0x0501); return; }
     c.registry.Gen(ObjectKind::Texture, n, t);
     for (GLsizei i = 0; i < n; ++i) c.textures[t[i]] = TextureObject{t[i]};
     for (GLsizei i = 0; i < n && i < 4; ++i) c.RecordTexBind('G', 0, t[i], 0);
 }
 void glCreateTextures(GLenum target, GLsizei n, GLuint* t) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !t) { c.errors.Record(0x0501); return; }
     c.registry.Create(ObjectKind::Texture, n, t);
     for (GLsizei i = 0; i < n; ++i) { c.textures[t[i]] = TextureObject{t[i]}; c.textures[t[i]].target = target; }
 }
 void glDeleteTextures(GLsizei n, const GLuint* t) {
     Context& c = Context::Current();
+    if (n < 0) { c.errors.Record(0x0501); return; }
+    if (n > 0 && !t) { c.errors.Record(0x0501); return; }
     c.registry.Delete(ObjectKind::Texture, n, t);
     ++c.objectGen; // cache wrap-target: texture có thể bị giải phóng/ID tái dùng
     // P1b: entry cũ giữ shared_ptr<IRenderTarget> → AppleTarget giữ id<MTLTexture>
@@ -528,11 +542,8 @@ static bool IsValidTextureTarget(GLenum tgt) {
         case 0x84F5: // GL_TEXTURE_RECTANGLE
         case 0x8513: // GL_TEXTURE_CUBE_MAP
         case 0x8C2A: // GL_TEXTURE_BUFFER
-        case 0x8514: case 0x8515: case 0x8516: // CUBE_MAP_POSITIVE_X..Z
-        case 0x8517: case 0x8518: case 0x8519: // CUBE_MAP_NEGATIVE_X..Z
-        case 0x8C60: // GL_TEXTURE_CUBE_MAP_POSITIVE_X (ARB_direct_state_access)
-        case 0x8C61: case 0x8C62: case 0x8C63:
-        case 0x8C64: case 0x8C65: case 0x8C66:
+        case 0x8515: case 0x8516: case 0x8517: // CUBE_MAP_POSITIVE_X/Y/Z (registry)
+        case 0x8518: case 0x8519: case 0x851A: // CUBE_MAP_NEGATIVE_X/Y/Z (registry)
         case 0x9100: // GL_TEXTURE_2D_MULTISAMPLE (GL 3.2)
         case 0x9102: // GL_TEXTURE_2D_MULTISAMPLE_ARRAY (GL 3.2)
             return true;
@@ -571,6 +582,10 @@ void glBindTexture(GLenum target, GLuint t) {
 }
 void glBindTextureUnit(GLuint u, GLuint t) {
     Context& c = Context::Current();
+    // DSA spec §8.1: unit vượt giới hạn hoặc texture chưa tồn tại (t != 0
+    // không phải tên do Gen/Create cấp) ⇒ INVALID_OPERATION.
+    if (u >= 32) { c.errors.Record(0x0502); return; }
+    if (t && !c.textures.count(t)) { c.errors.Record(0x0502); return; }
     // DSA: binding point theo target CỦA OBJECT (spec §8.1 glBindTextureUnit).
     GLenum tgt = 0x0DE1;
     if (t) {
@@ -690,6 +705,8 @@ static bool PromoteGpuMipChainCube(Context& c, TextureObject& t, uint32_t want) 
 void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void* pixels) {
     Context& c = Context::Current();
     if (w < 0 || h < 0) { c.errors.Record(0x0501); return; }
+    if (border != 0 && border != 1) { c.errors.Record(0x0501); return; } // spec §8.5
+    if (level < 0) { c.errors.Record(0x0501); return; }
     // internalformat NÉN phải nạp bằng CompressedTexImage2D (spec §8.5: cột
     // "Copyable" của format nén trong Table 8.14 để trống) → INVALID_OPERATION.
     if (IsCompressedInternalFormat((GLenum)internalformat)) { c.errors.Record(0x0502); return; }
@@ -784,10 +801,12 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, G
                 (format == 0x1908 || format == 0x1903 || format == 0x8227)) {
                 auto& ml = tx.faceMips[face][level];
                 size_t bpp = Bpp(format, type);
-                if (!ml.pixels.empty())
+                if (!ml.pixels.empty()) {
+                    c.WaitTextureInflightRead(tx); // ghi tức thì: cùng guard như staged
                     c.device->updateCubeFaceLevel(tx.gpu.get(), (uint32_t)level,
                                                   (uint32_t)face, ml.pixels.data(),
                                                   (size_t)w * bpp);
+                }
             }
             (void)border;
             return;
@@ -838,6 +857,8 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, G
                 hasData && type == 0x1401 &&
                 (format == 0x1908 || format == 0x1903 || format == 0x8227)) {
                 size_t bpp = Bpp(format, type);
+                if (bpp && unpacked.size() >= (size_t)w * h * bpp)
+                    c.WaitTextureInflightRead(tx); // ghi tức thì level>0: cùng guard
                 bool upOk = bpp && unpacked.size() >= (size_t)w * h * bpp &&
                             c.device->updateTextureLevel(tx.gpu.get(), (uint32_t)level,
                                                          0, 0, (uint32_t)w, (uint32_t)h,
@@ -1089,10 +1110,11 @@ void glTexImage3D(GLenum target, GLint level, GLint inf, GLsizei w, GLsizei h, G
         return; // PROXY_3D/PROXY_2D_ARRAY/PROXY_CUBE_MAP_ARRAY: probe, no-op
     Context& c = Context::Current();
     if (target != 0x806F && target != 0x8C1A) { // 3D hoặc 2D_ARRAY; CUBE_MAP_ARRAY chưa hỗ trợ
-        c.LogDebug(0,0,0,0,"glTexImage3D: target chưa hỗ trợ (chỉ 3D/2D_ARRAY)");
-        return;
+        c.errors.Record(0x0500); return; // INVALID_ENUM (target lạ — trước đây chỉ LogDebug câm)
     }
     if (w < 0 || h < 0 || d < 0) { c.errors.Record(0x0501); return; }
+    if (b != 0 && b != 1) { c.errors.Record(0x0501); return; }
+    if (level < 0) { c.errors.Record(0x0501); return; }
     // internalformat NÉN phải nạp bằng CompressedTexImage3D (spec §8.5).
     if (IsCompressedInternalFormat((GLenum)inf)) { c.errors.Record(0x0502); return; }
     TextureObject* tp = BoundTex(c, target);
@@ -1265,7 +1287,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei
             GLsizei lw = std::max(1, (GLsizei)t.w >> level);
             GLsizei lh = std::max(1, (GLsizei)t.h >> level);
             if (xoff < 0 || yoff < 0 || w < 0 || h < 0 ||
-                xoff + w > lw || yoff + h > lh) { c.errors.Record(0x0501); return; }
+                (int64_t)xoff + w > lw || (int64_t)yoff + h > lh) { c.errors.Record(0x0501); return; }
             if (level + 1 > t.levels) t.levels = level + 1;
             auto& ml = t.faceMips[face][level];
             ml.w = lw; ml.h = lh; ml.d = 0;
@@ -1311,7 +1333,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei
         if (it == t.mipData.end()) { c.errors.Record(0x0501); return; }
         auto& ml = it->second;
         if (xoff < 0 || yoff < 0 || w < 0 || h < 0 ||
-            (size_t)(xoff + w) > (size_t)ml.w || (size_t)(yoff + h) > (size_t)ml.h) {
+            (int64_t)xoff + w > (int64_t)ml.w || (int64_t)yoff + h > (int64_t)ml.h) {
             c.errors.Record(0x0501); return;
         }
         size_t bpp = Bpp(format, type);
@@ -1349,11 +1371,13 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei
         bool upOk = false;
         if (c.device && !c.device->isNull() && t.gpu) {
             PromoteGpuMipChain(c, t, (uint32_t)t.levels);
-            if (t.gpu->levelCount() > (uint32_t)level)
+            if (t.gpu->levelCount() > (uint32_t)level) {
+                c.WaitTextureInflightRead(t); // ghi tức thì level>0 (Voxy/mip): cùng guard
                 upOk = c.device->updateTextureLevel(t.gpu.get(), (uint32_t)level,
                                                     (uint32_t)xoff, (uint32_t)yoff,
                                                     (uint32_t)w, (uint32_t)h, tight.data(),
                                                     (size_t)w * bpp);
+            }
         }
         if (!keepShadow) {
             if (upOk) {
@@ -1382,7 +1406,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei
     size_t bpp = Bpp(format, type);
     // Copy đúng vùng (xoff,yoff), kẹp biên theo spec §8.5 (lệch biên → INVALID_VALUE)
     if (xoff < 0 || yoff < 0 || w < 0 || h < 0 ||
-        (size_t)(xoff + w) > t.w || (size_t)(yoff + h) > t.h) {
+        (int64_t)xoff + w > (int64_t)t.w || (int64_t)yoff + h > (int64_t)t.h) {
         c.errors.Record(0x0501); return;
     }
     size_t rowLen = UnpackRowLen(c, (size_t)w, bpp);
@@ -1418,6 +1442,7 @@ void glTexSubImage2D(GLenum target, GLint level, GLint xoff, GLint yoff, GLsizei
             for (uint32_t r = 0; r < t.h; ++r)
                 memcpy(tight.data() + (size_t)r * t.w * bpp,
                        dstPix->data() + (size_t)r * t.w * bpp, (size_t)t.w * bpp);
+            c.WaitTextureInflightRead(t); // cube-face tức thì: cùng guard
             if (!c.device->updateCubeFace(t.gpu.get(), (uint32_t)cubeFace, tight.data(), bpr))
                 c.LogDebug(0, 0, 0, 0, "glTexSubImage2D: cube face GPU sync fail");
         }
@@ -1535,7 +1560,41 @@ void glTexSubImage3D(GLenum target, GLint level, GLint xoff, GLint yoff, GLint z
 // Ghi texture param — dùng chung cho bản bound (glTexParameter*) và bản DSA
 // (glTextureParameter*). Trước đây bản DSA ép float về int và KHÔNG ghi vào
 // fparams ⇒ mất độ chính xác (vd GL_TEXTURE_LOD_BIAS 0.5 → 0) và mất swizzle.
+// Tập pname texture/sampler được đọc thật ở đường draw (gl_apple_draw
+// SamplerForUnit: MIN/MAG_FILTER, WRAP_S/T, COMPARE_*, MAX_LOD,
+// BASE/MAX_LEVEL, BORDER_COLOR, MAX_ANISOTROPY) + các pname chuẩn còn lại
+// của Table 8.2. Lạ ⇒ INVALID_ENUM (trước đây lưu thẳng vào map rồi bỏ qua).
+static bool TexParamKnown(GLenum p) {
+    switch (p) {
+        case 0x2800: case 0x2801: case 0x2802: case 0x2803: case 0x2804: // MAG/MIN_FILTER, WRAP_S/T/R
+        case 0x813A: case 0x813B: case 0x813C: case 0x813D: // MIN_LOD/MAX_LOD/BASE_LEVEL/MAX_LEVEL
+        case 0x8501: // LOD_BIAS
+        case 0x84FE: // MAX_ANISOTROPY
+        case 0x884C: case 0x884D: case 0x884E: case 0x884B: // COMPARE_MODE/FUNC/REF_TO_TEXTURE/DEPTH_TEXTURE_MODE
+        case 0x1004: // BORDER_COLOR
+        case 0x8191: // GENERATE_MIPMAP (compat pname)
+        case 0x8066: // PRIORITY (compat, lưu trữ không dùng)
+        case 0x8E42: case 0x8E43: case 0x8E44: case 0x8E45: case 0x8E46: // SWIZZLE_*
+            return true;
+        default: return false;
+    }
+}
+static bool TexParamValueOk(GLenum p, GLint v) {
+    switch (p) {
+        case 0x2802: case 0x2803: case 0x2804: // WRAP_*: REPEAT/CLAMP(legacy)/CLAMP_TO_EDGE/CLAMP_TO_BORDER/MIRRORED_REPEAT/MIRROR_CLAMP_TO_EDGE
+            return v == 0x2901 || v == 0x2900 || v == 0x812F || v == 0x812D || v == 0x8370 || v == 0x8743;
+        case 0x2800: return v == 0x2600 || v == 0x2601; // MAG_FILTER: NEAREST/LINEAR
+        case 0x2801: // MIN_FILTER: NEAREST/LINEAR + 4 mipmap filter
+            return v == 0x2600 || v == 0x2601 || (v >= 0x2700 && v <= 0x2703);
+        case 0x884C: return v == 0 || v == 0x884E; // COMPARE_MODE: NONE / COMPARE_REF_TO_TEXTURE
+        case 0x884D: return v >= 0x0200 && v <= 0x0207; // COMPARE_FUNC: NEVER..ALWAYS
+        case 0x8E42: case 0x8E43: case 0x8E44: case 0x8E45: // SWIZZLE_*: RED/GREEN/BLUE/ALPHA/ZERO/ONE
+            return v == 0x1903 || v == 0x1904 || v == 0x1905 || v == 0x1906 || v == 0 || v == 1;
+        default: return true;
+    }
+}
 static void SetTexParamF(TextureObject& tp, GLenum p, GLfloat v) {
+    if (!TexParamKnown(p)) { Context::Current().errors.Record(0x0500); return; }
     // Float-valued params phải giữ nguyên độ chính xác (vd
     // GL_TEXTURE_MAX_ANISOTROPY = 16.0). Trước đây ép về int.
     tp.fparams[p] = v;
@@ -1556,6 +1615,10 @@ static uint8_t SwzCode(GLint v) {
     }
 }
 static void SetTexParamI(TextureObject& tp, GLenum pname, GLint param) {
+    if (!TexParamKnown(pname) || !TexParamValueOk(pname, param)) {
+        Context::Current().errors.Record(0x0500);
+        return;
+    }
     tp.params[pname] = param;
     switch (pname) { // decode cho bind swizzled view (gl_apple_draw)
         case 0x8E42: tp.swz[0] = SwzCode(param); break; // SWIZZLE_R
@@ -1693,6 +1756,19 @@ void glGenerateTextureMipmap(GLuint t) {
 void glPixelStoref(GLenum p, GLfloat v) { glPixelStorei(p, (GLint)v); }
 void glPixelStorei(GLenum pname, GLint param) {
     Context& c = Context::Current();
+    // Spec §8.1: ALIGNMENT chỉ {1,2,4,8}; các pname số học âm ⇒ INVALID_VALUE.
+    if (pname == 0x0D05 /*PACK_ALIGNMENT*/ || pname == 0x0CF5 /*UNPACK_ALIGNMENT*/) {
+        if (!(param == 1 || param == 2 || param == 4 || param == 8)) {
+            c.errors.Record(0x0501); return;
+        }
+    } else if (param < 0) {
+        switch (pname) {
+            case 0x0CF2: case 0x0CF3: case 0x0CF4: case 0x806E: case 0x806D:
+            case 0x0D02: case 0x0D03: case 0x0D04: case 0x806B: case 0x806C:
+                c.errors.Record(0x0501); return;
+            default: break;
+        }
+    }
     auto& ps = c.state.PixelStore();
     // Enum đúng spec Table 8.x (đã đối chiếu client.jar 26.1.2:
     // GlCommandEncoder.writeToTexture set ROW_LENGTH/ALIGNMENT/SKIPs).
@@ -2944,6 +3020,7 @@ static void ClearTexLevel(Context& c, TextureObject& t, GLint level, GLint xoff,
         for (GLsizei r = 0; r < h; ++r)
             for (GLsizei x = 0; x < w; ++x)
                 memcpy(tight.data() + ((size_t)r * w + x) * srcBpp, texel, srcBpp);
+        c.WaitTextureInflightRead(t); // ClearTex tức thì level>0: cùng guard
         if (c.device->updateTextureLevel(t.gpu.get(), (uint32_t)level,
                                          (uint32_t)xoff, (uint32_t)yoff,
                                          (uint32_t)w, (uint32_t)h, tight.data(),
@@ -3427,10 +3504,12 @@ void glTextureSubImage2D(GLuint t, GLint l, GLint x, GLint y, GLsizei w, GLsizei
         if (l + 1 > tx0.levels) tx0.levels = l + 1;
         if (tx0.gpu && c.device && !c.device->isNull()) {
             PromoteGpuMipChain(c, tx0, (uint32_t)tx0.levels);
-            if (tx0.gpu->levelCount() > (uint32_t)l)
+            if (tx0.gpu->levelCount() > (uint32_t)l) {
+                c.WaitTextureInflightRead(tx0); // DSA tức thì level>0: cùng guard
                 c.device->updateTextureLevel(tx0.gpu.get(), (uint32_t)l, (uint32_t)x,
                                              (uint32_t)y, (uint32_t)w, (uint32_t)h,
                                              tight0.data(), (size_t)w * bpp0);
+            }
         }
         ++c.appleStats.mipStaged;
         return;

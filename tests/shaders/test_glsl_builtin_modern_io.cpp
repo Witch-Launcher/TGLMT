@@ -118,8 +118,13 @@ std::string StructBody(const std::string& msl, const char* name) {
 
 // Biên dịch MSL NGUYÊN (chưa remap location tạm) bằng compiler Metal thật.
 // user(locn900) phải được chấp nhận (đo thật: pipeline tạo OK, draw OK).
+static bool gMetalToolMissing = false;
+
 bool MetalCompilesRaw(const std::string& msl, std::string* err) {
-    if (std::system("xcrun -sdk macosx metal --version >/dev/null 2>&1") != 0) return true;  // không có compiler ⇒ bỏ qua
+    if (std::system("xcrun -sdk macosx metal --version >/dev/null 2>&1") != 0) {
+        gMetalToolMissing = true; // caller phải SKIP (77), không PASS trá hình
+        return true;
+    }
     const std::string path = "/tmp/tglmt_modern_io_raw-" +
                              std::to_string((long)getpid()) + ".metal";
     FILE* f = fopen(path.c_str(), "wb");
@@ -510,13 +515,17 @@ int main() {
         std::vector<std::string> msl, log;
         std::vector<bool> convOk, metalOk;
         int bad = GLSLProbeRunAll(cases, msl, convOk, metalOk, log);
-        for (size_t i = 0; i < cases.size(); ++i) {
-            if (convOk[i] && metalOk[i]) continue;
-            fprintf(stderr, "  FAIL [%s] %-24s %s\n", cases[i].group, cases[i].name,
-                    log[i].c_str());
+        if (bad < 0) {
+            gMetalToolMissing = true; // RunAll không có Metal toolchain → SKIP ở cuối
+        } else {
+            for (size_t i = 0; i < cases.size(); ++i) {
+                if (convOk[i] && metalOk[i]) continue;
+                fprintf(stderr, "  FAIL [%s] %-24s %s\n", cases[i].group, cases[i].name,
+                        log[i].c_str());
+            }
+            TGLMT_CHECK(bad == 0,
+                        "moi shader cua nhom modern_io phai convert + Metal-compile duoc");
         }
-        TGLMT_CHECK(bad == 0,
-                    "moi shader cua nhom modern_io phai convert + Metal-compile duoc");
     }
 
     // =====================================================================
@@ -544,5 +553,9 @@ int main() {
         }
     }
 
+    if (gMetalToolMissing && tglmt_test::Failures() == 0) {
+        printf("test_glsl_builtin_modern_io SKIP: thiếu Metal toolchain\n");
+        return 77;
+    }
     return TGLMT_RESULT;
 }

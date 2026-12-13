@@ -10692,7 +10692,12 @@ GLSLConvertResult ConvertGLSLtoMSL(const std::string& glsl, uint32_t stage,
     // NDC-z convert: GL clip z [-w,w] → Metal [0,w] (mặc định NEGATIVE_ONE_TO_ONE).
     // Chèn ` _out.position.z = _out.position.z*0.5 + _out.position.w*0.5;`
     // trước mọi return vertex (kể cả return sớm). ZERO_TO_ONE cần recompile (log ở link).
+    // NGOẠI LỆ vertexCapture: capture ghi gl_Position NGUYÊN BẢN GL clip-space
+    // (TCS/GS đọc lại theo ngữ nghĩa GLSL; điểm đổi z duy nhất nằm ở TES cuối
+    // / GS passthrough / raw TES phía adapter). Đổi ở capture khiến TCS/GS
+    // đọc [0,w] thay vì [-w,w] và TES đổi lần hai.
     const std::string kZConv = " _out.tglmt_position.z = _out.tglmt_position.z * 0.5 + _out.tglmt_position.w * 0.5;";
+    const std::string kZConvCapture = R.vertexCapture ? std::string() : kZConv;
     // MRT = fragment output phải ghi vào draw buffer XÁC ĐỊNH (khác color(0)).
     // Điều kiện: nhiều output (>1) HOẶC có output nào khai layout tường minh
     // ở location/index khác 0 (single output ở location=1 vẫn phải vào
@@ -11469,6 +11474,99 @@ GLSLConvertResult ConvertGLSLtoMSL(const std::string& glsl, uint32_t stage,
             if (st->ret != "void") dbody += "  return " + mslRet + "(0);\n";
             dbody += "}\n";
             rest += dbody;
+            // Helper cũng có thể gọi subroutine uniform. Ở giai đoạn này
+            // helpers trong `rest` còn GLSL (chưa RewriteIdents) nên call
+            // dạng trần `var(`. Thay bằng dispatch + literal `tglmt_u.var`
+            // (RewriteIdents sau đó giữ nguyên thành viên sau '.', và
+            // ThreadHelpersMSL thread tham số tglmt_u vào helper nhờ token
+            // này). Guard: token đúng tên biến subroutine, theo sau là '(',
+            // không phải khai báo (nằm trong header của helper def), không
+            // phải member (`x.var(`), và không nằm trong helper có PARAM
+            // trùng tên biến (khi đó call là của param chứ không phải
+            // uniform). Helper gọi dispatch định nghĩa SAU nó trong rest
+            // nên chèn prototype (tham số không tên) ở đầu rest khi có hit.
+            {
+                auto hdefs = ParseHelperDefs(rest, true);
+                std::vector<std::pair<size_t, size_t>> shadowRanges;
+                for (auto& h : hdefs) {
+                    if (!h.hasBody) continue;
+                    bool shadows = false;
+                    size_t ps = 0;
+                    while (ps <= h.params.size()) {
+                        size_t pe = h.params.find(',', ps);
+                        std::string seg = Trim(h.params.substr(
+                            ps, pe == std::string::npos ? std::string::npos : pe - ps));
+                        if (!seg.empty()) {
+                            size_t br = seg.find('[');
+                            if (br != std::string::npos) seg = seg.substr(0, br);
+                            size_t q2 = seg.size();
+                            while (q2 > 0 && !IsIdentChar(seg[q2 - 1], false)) --q2;
+                            size_t q1 = q2;
+                            while (q1 > 0 && IsIdentChar(seg[q1 - 1], false)) --q1;
+                            if (seg.substr(q1, q2 - q1) == sv.var) shadows = true;
+                        }
+                        if (pe == std::string::npos) break;
+                        ps = pe + 1;
+                    }
+                    if (shadows) shadowRanges.emplace_back(h.bodyStart, h.bodyEnd + 1);
+                }
+                auto inRanges = [&](size_t pos, const std::vector<std::pair<size_t, size_t>>& rs) {
+                    for (auto& r : rs)
+                        if (pos >= r.first && pos < r.second) return true;
+                    return false;
+                };
+                std::string nbRest;
+                size_t i3 = 0;
+                int helperHits = 0;
+                while (i3 < rest.size()) {
+                    size_t p = rest.find(sv.var, i3);
+                    if (p == std::string::npos) { nbRest += rest.substr(i3); break; }
+                    size_t e = p + sv.var.size();
+                    size_t q = e;
+                    while (q < rest.size() && isspace((unsigned char)rest[q])) ++q;
+                    bool member = false;
+                    {
+                        size_t pb = p;
+                        while (pb > 0 && isspace((unsigned char)rest[pb - 1])) --pb;
+                        member = pb > 0 && rest[pb - 1] == '.';
+                    }
+                    bool inHeader = false;
+                    for (auto& h : hdefs)
+                        if (p >= h.defStart && p < h.lp) { inHeader = true; break; }
+                    bool isCall = (p == 0 || !IsIdentChar(rest[p - 1], false)) &&
+                                  (e >= rest.size() || !IsIdentChar(rest[e], false)) &&
+                                  q < rest.size() && rest[q] == '(' && !member &&
+                                  !inHeader && !inRanges(p, shadowRanges);
+                    if (!isCall) {
+                        nbRest += rest.substr(i3, p - i3 + sv.var.size());
+                        i3 = e;
+                        continue;
+                    }
+                    int dd = 0;
+                    size_t m = q;
+                    for (; m < rest.size(); ++m) {
+                        if (rest[m] == '(') ++dd;
+                        else if (rest[m] == ')') { if (--dd == 0) break; }
+                    }
+                    if (m >= rest.size()) return fail("subroutine call ngoặc lỗi: " + sv.var);
+                    std::string args = rest.substr(q + 1, m - q - 1);
+                    nbRest += rest.substr(i3, p - i3);
+                    nbRest += dfn + "(" + args;
+                    if (!Trim(args).empty()) nbRest += ", ";
+                    nbRest += "tglmt_u." + sv.var + ")";
+                    ++helperHits;
+                    i3 = m + 1;
+                }
+                rest = nbRest;
+                if (helperHits > 0) {
+                    std::string proto = (st->ret == "void" ? "void" : mslRet) + " " + dfn + "(";
+                    for (size_t k = 0; k < mparams.size(); ++k)
+                        proto += (k ? ", " : "") + mparams[k].first;
+                    if (!mparams.empty()) proto += ", ";
+                    proto += "int);\n";
+                    rest.insert(0, proto);
+                }
+            }
             // Rewrite call trong body: `tglmt_u.var(` → `tglmt_sub_var(args, tglmt_u.var)`.
             std::string target = "tglmt_u." + sv.var + "(";
             std::string nb2;
@@ -11713,10 +11811,18 @@ GLSLConvertResult ConvertGLSLtoMSL(const std::string& glsl, uint32_t stage,
     // `return;` trần trong main → vertex `z-convert + return _out;`, fragment MRT/single.
     {
         std::string out;
-        std::string retV = matVaryOutCopy + kZConv + " return _out;";
+        std::string retV = matVaryOutCopy + kZConvCapture + " return _out;";
         std::string retF = isMRT ? (fragArrayOutCopy + "return _out;")
                                  : "return tglmt_fragColor;";
-        std::string ret = R.isVertex ? retV : ((R.isCompute || R.isTessControl) ? "return;" : retF);
+        // TES cũng là vertex stage (TGLMT_VOut): `return;` trần phải chèn
+        // kZConv + `return _out;` như VS (một lần duy nhất ở stage này,
+        // kể cả early return) thay vì rơi vào retF của fragment.
+        std::string retTES = fragArrayOutCopy + kZConv + " return _out;";
+        std::string ret = R.isVertex ? retV
+                                     : (R.isTessEval ? retTES
+                                                     : ((R.isCompute || R.isTessControl)
+                                                            ? "return;"
+                                                            : retF));
         size_t i = 0;
         while (i < body.size()) {
             if (LitEq(body, i, 6, "return") &&
@@ -12794,7 +12900,7 @@ inline uint4 tglmt_ldu(TGLMTAttrDesc d, uint vid, uint iid,
             capBody.replace(rp, retTok.size(), capWrites + "  return;\n");
             rp += capWrites.size() + std::string("  return;\n").size();
         }
-        msl_out << capBody << "\n" << matVaryOutCopy << kZConv << "\n" << capWrites << "}\n";
+        msl_out << capBody << "\n" << matVaryOutCopy << kZConvCapture << "\n" << capWrites << "}\n";
     } else if (R.isVertex) {
         msl_out << "vertex TGLMT_VOut TGLMT_vs(TGLMT_VIn _in [[stage_in]],\n"
                    "    constant TGLMTUniforms& tglmt_u [[buffer(16)]]";

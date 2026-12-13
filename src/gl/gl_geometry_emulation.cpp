@@ -1120,8 +1120,13 @@ std::string BuildGeometryPassthroughMsl(const GsTranslation& gs,
         msl += ",\n                                 device const " + f.mslType + "* " +
                GsOutVar(f.name) + " [[buffer(" + std::to_string(slot++) + ")]]";
     }
+    // Buffer GS output giữ gl_Position ở GL clip-space [-w,w] (VS capture
+    // không đổi z nữa; GS gán/rời theo ngữ nghĩa GLSL). Đổi z sang Metal
+    // [0,w] ĐÚNG MỘT LẦN tại output cuối này, trước khi ra FS.
     msl += ") {\n  TGLMT_GsVOut tglmt_o = {};\n"
-           "  tglmt_o.gl_Position = tglmt_out_pos[tglmt_vid];\n";
+           "  float4 tglmt_pos = tglmt_out_pos[tglmt_vid];\n"
+           "  tglmt_pos.z = tglmt_pos.z * 0.5 + tglmt_pos.w * 0.5;\n"
+           "  tglmt_o.gl_Position = tglmt_pos;\n";
     for (const auto& f : fsFields) {
         msl += "  tglmt_o." + f.name + " = " + GsOutVar(f.name) + "[tglmt_vid];\n";
     }

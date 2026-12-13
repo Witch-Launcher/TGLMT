@@ -711,13 +711,13 @@ void InstallUniforms(ProgramObject& pr, const std::vector<USlot>& vs,
         e.size = 16;
         e.loc = loc;
         e.isVS = true;
-        e.glType = 0x8B50;  // GL_FLOAT_VEC4
+        e.glType = 0x8B52;  // GL_FLOAT_VEC4 (0x8B50 là GL_FLOAT_VEC2)
         e.glslType = "vec4";
         e.arraySize = 0;
         pr.uniformLayout.push_back(e);
         ProgramObject::UniformSlot& us = pr.uniforms[loc];
         us.bytes.assign((const uint8_t*)s.v, (const uint8_t*)s.v + 16);
-        us.spec.type = 0x8B50;
+        us.spec.type = 0x8B52;
         us.spec.arraySize = 1;
         us.spec.storeType = 0x1406;
         off += 16;
@@ -731,13 +731,13 @@ void InstallUniforms(ProgramObject& pr, const std::vector<USlot>& vs,
         e.size = 16;
         e.loc = loc;
         e.isVS = false;
-        e.glType = 0x8B50;
+        e.glType = 0x8B52; // GL_FLOAT_VEC4
         e.glslType = "vec4";
         e.arraySize = 0;
         pr.uniformLayout.push_back(e);
         ProgramObject::UniformSlot& us = pr.uniforms[loc];
         us.bytes.assign((const uint8_t*)s.v, (const uint8_t*)s.v + 16);
-        us.spec.type = 0x8B50;
+        us.spec.type = 0x8B52;
         us.spec.arraySize = 1;
         us.spec.storeType = 0x1406;
         off += 16;

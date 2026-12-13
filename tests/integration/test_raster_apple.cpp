@@ -26,10 +26,10 @@ static void Readback(tglmt::metal::IRenderTarget* t, unsigned char* px) {
 int main() {
     using namespace tglmt::metal;
     auto dev = CreateDevice("apple");
-    if (!dev || dev->isNull()) { printf("test_raster_apple SKIP: no MTL device\n"); return 0; }
+    if (!dev || dev->isNull()) { printf("test_raster_apple SKIP: no MTL device\n"); return 77; }
     std::string msl = FindMSL("triangle.metal");
     std::string rmsl = FindMSL("raster.metal");
-    if (msl.empty() || rmsl.empty()) { printf("test_raster_apple SKIP: shader not found\n"); return 0; }
+    if (msl.empty() || rmsl.empty()) { printf("test_raster_apple SKIP: shader not found\n"); return 77; }
     std::string err;
     auto lib = dev->compileLibrary(msl, err);
     auto rlib = dev->compileLibrary(rmsl, err);

@@ -74,7 +74,7 @@ int main() {
     Context::MakeCurrent(&apple);
     if (apple.device->isNull()) {
         printf("test_3d_texture_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
 
     // --- 3D texture 4x4x4: R của slice z = z*64 (0/64/128/192) ---

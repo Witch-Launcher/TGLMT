@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unistd.h>
 
 static int gFails = 0;
 #define CHECK(c, m) do { if (!(c)) { printf("FAIL: %s\n", m); ++gFails; } } while (0)
@@ -81,20 +82,30 @@ void main() {
     }
 
     // 5) Biên dịch MSL thật nếu toolchain sẵn (probe như test_converter_aquarium).
+    bool metalSkipped = false;
     if (r.ok && Run("xcrun --sdk macosx --find metal >/dev/null 2>&1")) {
-        { FILE* f = fopen("/tmp/tglmt-fragout-probe.metal", "w");
+        const std::string pid = std::to_string((long)getpid());
+        const std::string probeMetal = "/tmp/tglmt-fragout-probe-" + pid + ".metal";
+        const std::string probeAir = "/tmp/tglmt-fragout-probe-" + pid + ".air";
+        { FILE* f = fopen(probeMetal.c_str(), "w");
           if (f) { fputs("#include <metal_stdlib>\nusing namespace metal;\nkernel void probe(){}\n", f); fclose(f); } }
-        if (Run("xcrun -sdk macosx metal -c /tmp/tglmt-fragout-probe.metal -o /tmp/tglmt-fragout-probe.air >/dev/null 2>&1")) {
-            FILE* f = fopen("/tmp/tglmt-fragout-center.metal", "w");
+        if (Run("xcrun -sdk macosx metal -c " + probeMetal + " -o " + probeAir + " >/dev/null 2>&1")) {
+            const std::string metal = "/tmp/tglmt-fragout-center-" + pid + ".metal";
+            const std::string air = "/tmp/tglmt-fragout-center-" + pid + ".air";
+            FILE* f = fopen(metal.c_str(), "w");
             if (f) { fputs(r.msl.c_str(), f); fclose(f); }
-            CHECK(Run("xcrun -sdk macosx metal -c /tmp/tglmt-fragout-center.metal -o /tmp/tglmt-fragout-center.air >/dev/null 2>&1"),
+            CHECK(Run("xcrun -sdk macosx metal -c " + metal + " -o " + air + " >/dev/null 2>&1"),
                   "MSL centerDepth biên dịch được (metal -c)");
         } else {
             printf("SKIP: metal toolchain thiếu component\n");
+            metalSkipped = true;
         }
+    } else if (r.ok) {
+        metalSkipped = true; // xcrun thiếu → metal-compile chưa kiểm chứng được
     }
 
     if (gFails) { printf("test_frag_out_scalar FAIL (%d)\n", gFails); return 1; }
+    if (metalSkipped) { printf("test_frag_out_scalar SKIP: thiếu Metal toolchain\n"); return 77; }
     printf("test_frag_out_scalar PASS\n");
     return 0;
 }

@@ -86,8 +86,10 @@ int main() {
         glFramebufferTextureFace(0x8D40, 0x8CE0, tex, 0, 0x8515);
         Check(glGetError() == 0, "FramebufferTextureFace lỗi");
         GLenum st = glCheckFramebufferStatus(0x8D40);
-        // Status có thể COMPLETE hoặc không (tùy FBO impl) — chỉ check không crash.
-        (void)st;
+        // Spec: texture 4x4 RGBA8 attach hợp lệ (dù face attach như 2D như
+        // ghi chú trên) ⇒ phải COMPLETE. Trước đây bỏ qua giá trị này.
+        Check(st == 0x8CD5 /*GL_FRAMEBUFFER_COMPLETE*/,
+              "FBO sau FramebufferTextureFace phải COMPLETE");
         glBindFramebuffer(0x8D40, 0);
         glDeleteFramebuffers(1, &fb);
         glDeleteTextures(1, &tex);

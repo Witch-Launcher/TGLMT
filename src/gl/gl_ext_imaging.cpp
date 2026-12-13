@@ -229,11 +229,11 @@ void glGetConvolutionParameterfv(GLenum target, GLenum pname, GLfloat* params) {
     auto ii=c.ext.imagingI.find(Key(target,pname));
     if(ii!=c.ext.imagingI.end()){
         params[0]=(GLfloat)ii->second[0];
-        if(pname==0x8010) params[1]=(GLfloat)ii->second[1];  // GL_FILTER: 2 giá trị
+        if(pname==0x829A) params[1]=(GLfloat)ii->second[1];  // GL_FILTER=0x829A: 2 giá trị
         return;
     }
     params[0]=0;
-    if(pname==0x8010) params[1]=0;
+    if(pname==0x829A) params[1]=0; // GL_FILTER
 }
 void glGetConvolutionParameteriv(GLenum target, GLenum pname, GLint* params) {
     // Spec (GL 1.1 §6.3.3 / ARB_imaging): GetConvolutionParameter ghi TỐI ĐA
@@ -243,9 +243,9 @@ void glGetConvolutionParameteriv(GLenum target, GLenum pname, GLint* params) {
     GLfloat f[4] = {};
     glGetConvolutionParameterfv(target, pname, f);
     params[0] = (GLint)f[0];
-    // Chỉ pname = GL_FILTER (0x8010) mới trả 2 giá trị (filter + MIME type);
+    // Chỉ pname = GL_FILTER (0x829A) mới trả 2 giá trị (filter + MIME type);
     // các pname khác trả 1 → ghi thêm sẽ vượt buffer của app.
-    if (pname == 0x8010) params[1] = (GLint)f[1];
+    if (pname == 0x829A) params[1] = (GLint)f[1];
 }
 void glGetSeparableFilter(GLenum target, GLenum format, GLenum type, void* row, void* column, void* span) {
     (void)format;(void)type;(void)row;(void)column;(void)span;

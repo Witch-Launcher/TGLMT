@@ -76,6 +76,7 @@ int main() {
     }
 
     // 4) Biên dịch MSL thật nếu toolchain sẵn (probe như test_frag_out_scalar).
+    bool metalSkipped = false;
     if (r1.ok && Run("xcrun --sdk macosx --find metal >/dev/null 2>&1")) {
         // Per-process paths: ctest -j runs several metal compiles at once. Fixed
         // /tmp names made this test fail sporadically under parallel load.
@@ -96,12 +97,16 @@ int main() {
             CHECK(Run(pow2Cmd), "MSL pow2 overloads biên dịch được (metal -c)");
         } else {
             printf("SKIP: metal toolchain thiếu component\n");
+            metalSkipped = true;
         }
         std::remove(probeMsl.c_str()); std::remove(probeAir.c_str());
         std::remove(pow2Msl.c_str()); std::remove(pow2Air.c_str());
+    } else if (r1.ok) {
+        metalSkipped = true; // xcrun thiếu → metal-compile chưa kiểm chứng được
     }
 
     if (gFails) { printf("test_helper_overloads FAIL (%d)\n", gFails); return 1; }
+    if (metalSkipped) { printf("test_helper_overloads SKIP: thiếu Metal toolchain\n"); return 77; }
     printf("test_helper_overloads PASS\n");
     return 0;
 }

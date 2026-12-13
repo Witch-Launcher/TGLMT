@@ -39,7 +39,7 @@ fragment float4 probeFS(VOut in [[stage_in]],
 int main() {
     using namespace tglmt::metal;
     auto dev = CreateDevice("apple");
-    if (!dev || dev->isNull()) { printf("test_shadow_compare_apple SKIP: no MTL device\n"); return 0; }
+    if (!dev || dev->isNull()) { printf("test_shadow_compare_apple SKIP: no MTL device\n"); return 77; }
     std::string err;
     auto lib = dev->compileLibrary(kMSL, err);
     if (!lib) { printf("test_shadow_compare_apple FAIL: compile: %s\n", err.c_str()); return 1; }

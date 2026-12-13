@@ -86,7 +86,7 @@ int main() {
     Context::MakeCurrent(&apple);
     if (apple.device->isNull()) {
         printf("test_mrt_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
 
     GLuint t0 = MakeTex(), t1 = MakeTex(), t2 = MakeTex();

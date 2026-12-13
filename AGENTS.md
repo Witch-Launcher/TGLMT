@@ -82,9 +82,13 @@ Chi tiết + bằng chứng: `docs/DECISIONS.md`.
 | `src/gl/gl_stubs_gen.cpp` | `tools/gen_stubs.py` |
 | `src/gl/gl_version_gate_gen.cpp` | `tools/gen_version_gate.py` |
 | `data/version_inventory.json`, `docs/OPENGL_VERSION_MATRIX.md`, `docs/GLSL_VERSION_MATRIX.md` | `tools/gen_version_inventory.py` |
+| `include/tglmt/gl46_pnames.h` | `tools/gen_state_pnames.py` |
+| `src/gl/gl_compat_tables_gen.cpp` | `tools/gen_compat_tables.py` |
+| `src/gl/gl_ext_aliases_gen.cpp` | `tools/gen_ext_aliases.py` |
 
 Thứ tự regenerate: `gen_gl_headers.py` → `gen_version_inventory.py` →
-`gen_version_gate.py` → `gen_c_exports.py` → `gen_stubs.py` → build.
+`gen_version_gate.py` → `gen_ext_aliases.py` → `gen_c_exports.py` →
+`gen_stubs.py` → build.
 
 **Nguồn chân lý duy nhất cho API/enum:** `docs/khronos/gl.xml` (Khronos
 OpenGL-Registry, vendored). Không hardcode prototype/enum trong tay.

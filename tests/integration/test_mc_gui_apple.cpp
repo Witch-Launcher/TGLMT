@@ -65,12 +65,12 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_mc_gui_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
     fs::path root = TGLMT_CORPUS_DIR;
     if (!fs::exists(root)) {
         printf("test_mc_gui_apple SKIP: thieu corpus %s\n", root.string().c_str());
-        return 0;
+        return 77;
     }
     fs::path core = root / "core", incDir = root / "include";
 

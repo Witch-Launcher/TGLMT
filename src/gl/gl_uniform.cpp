@@ -515,7 +515,7 @@ void glShaderStorageBlockBinding(GLuint p, GLuint storageBlockIndex, GLuint stor
 }
 void glUniformSubroutinesuiv(GLenum a, GLsizei b, const GLuint* c_) {
     Context& c = Context::Current();
-    if (!(a == 0x8B31 || a == 0x8B30 || a == 0x8DD9 || a == 0x8E88 || a == 0x8E87)) {
+    if (!(a == 0x8B31 || a == 0x8B30 || a == 0x8DD9 || a == 0x8E88 || a == 0x8E87 || a == 0x91B9 /*GL_COMPUTE_SHADER*/)) {
         c.errors.Record(0x0500); return; // INVALID_ENUM
     }
     ProgramObject* pr = CurProg(c);

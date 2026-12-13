@@ -11,6 +11,7 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <unistd.h>
 
 static std::string ShaderDir() {
     const char* cands[] = {"apps/aquarium/shaders", "../apps/aquarium/shaders",
@@ -62,7 +63,7 @@ int main() {
     using namespace tglmt;
     using namespace tglmt::metal;
     std::string dir = ShaderDir();
-    if (dir.empty()) { printf("test_converter_proof SKIP: shaders not found\n"); return 0; }
+    if (dir.empty()) { printf("test_converter_proof SKIP: shaders not found\n"); return 77; }
     bool haveTools = (system("command -v glslangValidator >/dev/null 2>&1") == 0 &&
                       system("command -v spirv-cross >/dev/null 2>&1") == 0);
     std::string vsGLSL = Read(dir + "/fish.vert"), fsGLSL = Read(dir + "/fish.frag");
@@ -70,10 +71,10 @@ int main() {
     GLSLConvertResult fr = ConvertGLSLtoMSL(fsGLSL, 0x8B30);
     if (!vr.ok || !fr.ok) { printf("FAIL converter: %s %s\n", vr.log.c_str(), fr.log.c_str()); return 1; }
     auto dev = CreateDevice("apple");
-    if (!dev || dev->isNull()) { printf("test_converter_proof SKIP: no MTL device\n"); return 0; }
-    if (!haveTools) { printf("test_converter_proof SKIP: missing glslang/spirv-cross\n"); return 0; }
+    if (!dev || dev->isNull()) { printf("test_converter_proof SKIP: no MTL device\n"); return 77; }
+    if (!haveTools) { printf("test_converter_proof SKIP: missing glslang/spirv-cross\n"); return 77; }
 
-    std::string tmp = "/tmp/tglmt-proof";
+    std::string tmp = "/tmp/tglmt-proof-" + std::to_string((long)getpid());
     std::string log;
     if (!Run("mkdir -p " + tmp, log) ||
         !Run("glslangValidator -G " + dir + "/fish.vert -o " + tmp + "/f.vert.spv", log) ||

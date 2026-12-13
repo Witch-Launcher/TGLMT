@@ -71,7 +71,7 @@ static const char* kFS =
 int main() {
     Context ctx("apple");
     Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_mc_world_entry SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_mc_world_entry SKIP: no MTL device\n"); return 77; }
 
     const int W = 256, H = 128;
     // Default target cho overlay; FBO riêng cho chunk (đúng MC: world vào FBO).
@@ -193,7 +193,7 @@ int main() {
     fs::path root = TGLMT_CORPUS_DIR;
     if (!fs::exists(root)) {
         printf("test_mc_world_entry SKIP: thieu corpus\n");
-        return 0;
+        return 77;
     }
     GLuint vs2 = glCreateShader(0x8B31), fs2 = glCreateShader(0x8B30);
     std::string vsSrc = InlineImports(Read(root / "core" / "position_tex.vsh"), root / "include");

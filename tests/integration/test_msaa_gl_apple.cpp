@@ -28,7 +28,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_msaa_gl_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
     while (glGetError() != GL_NO_ERROR) {}
 

@@ -1,8 +1,14 @@
 // GLSLToMSLSpirv — đường dịch GLSL → MSL bằng glslang + SPIRV-Cross (D-013).
 //
-// Triết lý: KHÔNG tự parse GLSL, KHÔNG tự dịch biểu thức. glslang sinh SPIR-V
-// (đúng ngữ nghĩa GLSL), SPIRV-Cross sinh MSL (đúng layout Metal). Phần duy
-// nhất TGLMT làm là *chuẩn hoá ABI* để link/draw path hiện có không phải đổi:
+// Phần dịch chính do glslang (GLSL → SPIR-V) và SPIRV-Cross (SPIR-V → MSL)
+// làm; adapter KHÔNG tự dịch biểu thức/hàm GLSL. Adapter CÓ text-scan phụ
+// trợ quanh bước dịch (không thay thế parser): NormalizeVersion (đưa
+// #version lên đầu), DedupeIdenticalUniformBlocks/Functions (include trùng
+// của Blaze3D/Iris), ScanExplicitLocations (layout(location/binding) từ
+// source), DetectGlslSourceEnv (#version/profile/subroutine cho routing ở
+// gl_shader.cpp), vài rewrite trên text MSL đã sinh (inject [[flat]] cho
+// integer varying, atomic entry param, clip z) và quét gl_ClipDistance.
+// Phần còn lại là *chuẩn hoá ABI* để link/draw path hiện có không phải đổi:
 //   • gộp các uniform toàn cục thành `constant TGLMTUniforms& tglmt_u
 //     [[buffer(16)]]` (đúng layout MSL mà makeUniformBuffer upload);
 //   • đổi tên entry/struct: `main0` → `TGLMT_vs`/`TGLMT_fs`,
@@ -28,6 +34,9 @@
 #include <SPIRV/GlslangToSpv.h>
 #include <spirv_msl.hpp>
 #define TGLMT_HAS_SPIRV_PATH 1
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#endif
 #else
 #define TGLMT_HAS_SPIRV_PATH 0
 #endif
@@ -116,6 +125,115 @@ size_t FindKeywordOutsideComments(const std::string& s, const char* kw, size_t f
     return std::string::npos;
 }
 
+// Xoá comment (// và /* */) và string literal (GLSL không có string literal
+// trong code thường, MSL có thể) bằng cách thay bằng khoảng trắng — giữ
+// nguyên độ dài + newline để vị trí tra cứu vẫn nhất quán trong bản đã strip.
+// Dùng cho token scan (subroutine, atomic offset, clip distance) để không
+// bắt token nằm trong comment/string.
+std::string StripCommentsAndStrings(const std::string& s) {
+    std::string out = s;
+    size_t i = 0;
+    while (i < s.size()) {
+        if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+            while (i < s.size() && s[i] != '\n') { out[i] = ' '; ++i; }
+            continue;
+        }
+        if (s[i] == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+            out[i] = out[i + 1] = ' ';
+            i += 2;
+            while (i < s.size()) {
+                if (s[i] == '*' && i + 1 < s.size() && s[i + 1] == '/') {
+                    out[i] = out[i + 1] = ' ';
+                    i += 2;
+                    break;
+                }
+                if (s[i] != '\n') out[i] = ' ';
+                ++i;
+            }
+            continue;
+        }
+        if (s[i] == '"') {
+            out[i] = ' ';
+            ++i;
+            while (i < s.size() && s[i] != '"') {
+                if (s[i] == '\\' && i + 1 < s.size()) { out[i] = ' '; out[i + 1] = ' '; i += 2; continue; }
+                if (s[i] != '\n') out[i] = ' ';
+                ++i;
+            }
+            if (i < s.size()) { out[i] = ' '; ++i; }
+            continue;
+        }
+        ++i;
+    }
+    return out;
+}
+
+// Tìm '}' khớp với '{' tại `open`, bỏ qua comment // /* */ và string literal
+// (brace trong comment/string không được đếm).
+size_t MatchBrace(const std::string& s, size_t open) {
+    int d = 0;
+    for (size_t i = open; i < s.size();) {
+        char c = s[i];
+        if (c == '/' && i + 1 < s.size() && s[i + 1] == '/') {
+            while (i < s.size() && s[i] != '\n') ++i;
+            continue;
+        }
+        if (c == '/' && i + 1 < s.size() && s[i + 1] == '*') {
+            size_t e = s.find("*/", i + 2);
+            i = (e == std::string::npos) ? s.size() : e + 2;
+            continue;
+        }
+        if (c == '"') {
+            ++i;
+            while (i < s.size() && s[i] != '"') {
+                if (s[i] == '\\' && i + 1 < s.size()) ++i;
+                ++i;
+            }
+            if (i < s.size()) ++i;
+            continue;
+        }
+        if (c == '\'') {
+            ++i;
+            while (i < s.size() && s[i] != '\'') {
+                if (s[i] == '\\' && i + 1 < s.size()) ++i;
+                ++i;
+            }
+            if (i < s.size()) ++i;
+            continue;
+        }
+        if (c == '{') ++d;
+        else if (c == '}') {
+            if (--d == 0) return i;
+        }
+        ++i;
+    }
+    return std::string::npos;
+}
+
+// Tên entry-param nội bộ do SPIRV-Cross tự phát (buffer 17..30 theo mặc định
+// CompilerMSL::Options trong spirv_msl.hpp:310-323; tên thật trong
+// spirv_msl.cpp + spirv_msl.hpp:1344-1349). Các param này phải giữ nguyên
+// trong entry signature và KHÔNG được xếp thành plain uniform.
+bool IsSpirvInternalParam(const std::string& name) {
+    static const std::set<std::string> kNames = {
+        "spvDrawIndex",                    // 19 draw_id_buffer_index
+        "spvDynamicOffsets",               // 23 dynamic_offsets_buffer_index
+        "spvViewMask",                     // 24 view_mask_buffer_index
+        "spvBufferSizeConstants",          // 25 buffer_size_buffer_index
+        "spvSwizzleConstants",             // 30 swizzle_buffer_index
+        "spvDepthClipState",               // 17 depth_clip_state_buffer_index
+        "spvEmulatedReversedDepthViewportMask", // 18 reversed_depth_viewport_buffer_index
+        "spvIndirectParams",               // 29 indirect_params_buffer_index (tess)
+        "spvOut",                          // 28 shader_output_buffer_index (tess)
+        "spvPatchOut",                     // 27 shader_patch_output_buffer_index (tess)
+        "spvTessLevel",                    // 26 shader_tess_factor_buffer_index (tess)
+        "spvIn",                           // 22 shader_input_buffer_index (tess)
+        "spvIndices",                      // 21 shader_index_buffer_index (VS-for-tess)
+        "spvPatchIn",                      // 20 shader_patch_input_buffer_index (tess)
+    };
+    return kNames.count(name) != 0;
+}
+
 // GLSL cho phép khai báo lại y hệt một uniform block (Minecraft #moj_import
 // cùng include 2 lần); glslang lại từ chối. Bỏ bản trùng y hệt.
 std::string DedupeIdenticalUniformBlocks(const std::string& src) {
@@ -135,14 +253,10 @@ std::string DedupeIdenticalUniformBlocks(const std::string& src) {
         if (name.empty()) { p = nb; continue; }
         while (q < src.size() && std::isspace((unsigned char)src[q])) ++q;
         if (q >= src.size() || src[q] != '{') { p = q; continue; }
-        size_t open = q, close = q + 1;
-        int d = 1;
-        while (close < src.size() && d > 0) {
-            if (src[close] == '{') ++d;
-            else if (src[close] == '}') --d;
-            ++close;
-        }
-        if (d != 0) break;
+        size_t open = q;
+        size_t close0 = MatchBrace(src, open);
+        if (close0 == std::string::npos) break;
+        size_t close = close0 + 1;
         size_t r = close;
         while (r < src.size() && std::isspace((unsigned char)src[r])) ++r;
         if (r < src.size() && IsIdentChar(src[r], true)) {
@@ -150,7 +264,6 @@ std::string DedupeIdenticalUniformBlocks(const std::string& src) {
             while (r < src.size() && std::isspace((unsigned char)src[r])) ++r;
         }
         if (r >= src.size() || src[r] != ';') { p = close; continue; }
-        std::string key = name + "|" + src.substr(open, close - open);
         size_t begin = p;
         size_t b = p;
         while (b > 0 && std::isspace((unsigned char)src[b - 1])) --b;
@@ -168,6 +281,11 @@ std::string DedupeIdenticalUniformBlocks(const std::string& src) {
             while (w > 0 && IsIdentChar(src[w - 1], false)) --w;
             if (src.compare(w, we - w, "layout") == 0) begin = w;
         }
+        // Khoá = TOÀN BỘ text khai báo (layout(...) + tên block + thân +
+        // tên instance + ';'): hai block chỉ khác binding/layout hoặc khác
+        // instance name không được coi là trùng.
+        std::string key = src.substr(begin, r + 1 - begin);
+        (void)name;
         if (!seen.insert(key).second) drop.push_back({begin, r + 1});
         p = r + 1;
     }
@@ -232,10 +350,34 @@ std::string DedupeIdenticalFunctions(const std::string& src) {
                                 if (name != "if" && name != "for" && name != "while" &&
                                     name != "switch") {
                                     // Bắt đầu từ đầu dòng chứa tên hàm để key không
-                                    // nuốt #line của include (hai bản trùng vẫn khớp).
+                                    // nuốt #line của include (hai bản trùng vẫn khớp),
+                                    // rồi lùi tiếp qua các dòng ký tên liên tiếp
+                                    // (return type / qualifier / layout nằm ở dòng
+                                    // trước) cho tới khi gặp ';' hoặc '}' kết thúc
+                                    // khai báo trước — nếu không, hai overload chỉ
+                                    // khác return type ở dòng trước sẽ bị dedupe nhầm.
                                     size_t s = src.rfind('\n', nb);
                                     s = (s == std::string::npos) ? 0 : s + 1;
                                     while (s < nb && std::isspace((unsigned char)src[s])) ++s;
+                                    for (;;) {
+                                        size_t ls = s;
+                                        while (ls > 0 && src[ls - 1] != '\n') --ls;
+                                        if (ls == 0) break;
+                                        size_t pe = ls - 1; // ký tự cuối dòng trước (trước '\n')
+                                        while (pe > ls && std::isspace((unsigned char)src[pe - 1])) --pe;
+                                        if (pe <= ls) break; // dòng trống: dừng
+                                        char pc = src[pe - 1];
+                                        if (pc == ';' || pc == '}' || pc == '{') break;
+                                        size_t prevStart = ls - 1;
+                                        while (prevStart > 0 && src[prevStart - 1] != '\n') --prevStart;
+                                        size_t ps = prevStart;
+                                        while (ps < pe && std::isspace((unsigned char)src[ps])) ++ps;
+                                        if (ps >= pe) break;
+                                        // Dòng trước có thể bắt đầu bằng #directive
+                                        // (#line của include) — không nuốt nó vào key.
+                                        if (src[ps] == '#') break;
+                                        s = ps;
+                                    }
                                     defs.push_back({s, close + 1, src.substr(s, close + 1 - s)});
                                 }
                             }
@@ -265,6 +407,7 @@ std::string DedupeIdenticalFunctions(const std::string& src) {
 using spirv_cross::CompilerMSL;
 using spirv_cross::Resource;
 using spirv_cross::ShaderResources;
+using spirv_cross::SPIRFunction;
 using spirv_cross::SPIRType;
 using spirv_cross::SPIRVariable;
 
@@ -304,31 +447,14 @@ struct GlslEnv {
 };
 
 GlslEnv DetectGlslEnv(const std::string& src) {
+    // Dùng parser dùng chung với routing (DetectGlslSourceEnv ở cuối file):
+    // strip comment/string trước khi tìm #version để #version trong comment
+    // không bị tính nhầm.
     GlslEnv e;
-    size_t p = 0;
-    while ((p = src.find("#version", p)) != std::string::npos) {
-        bool lineStart = true;
-        for (size_t i = p; i > 0; --i) {
-            char c = src[i - 1];
-            if (c == '\n') break;
-            if (!std::isspace((unsigned char)c)) { lineStart = false; break; }
-        }
-        if (!lineStart) { p += 8; continue; }
-        size_t q = p + 8;
-        while (q < src.size() && (src[q] == ' ' || src[q] == '\t')) ++q;
-        int v = 0;
-        while (q < src.size() && std::isdigit((unsigned char)src[q])) {
-            v = v * 10 + (src[q] - '0');
-            ++q;
-        }
-        if (v <= 0) { p += 8; continue; }
-        e.version = v;
-        e.hasVersion = true;
-        size_t eol = src.find('\n', q);
-        std::string tail = src.substr(q, eol == std::string::npos ? std::string::npos : eol - q);
-        e.core = tail.find("core") != std::string::npos;
-        return e;
-    }
+    GlslSourceEnv se = DetectGlslSourceEnv(src);
+    e.version = se.version;
+    e.hasVersion = se.hasVersion;
+    e.core = se.isCore;
     return e;
 }
 
@@ -347,6 +473,37 @@ struct SizeAlign {
 
 size_t AlignUp(size_t v, size_t a) { return a ? ((v + a - 1) / a) * a : v; }
 
+SizeAlign LayoutOf(CompilerMSL& msl, const SPIRType& t);
+
+// Layout của MỘT member trong struct block: ưu tiên DecorationArrayStride /
+// DecorationMatrixStride từ SPIR-V (compiler.has/get_member_decoration —
+// spirv_cross.hpp) khi có; không có thì fallback LayoutOf tự tính.
+SizeAlign MemberLayout(CompilerMSL& msl, const SPIRType& structType, uint32_t mi,
+                       const SPIRType& mt) {
+    SizeAlign base = LayoutOf(msl, mt);
+    if (!base.ok) return base;
+    if (mt.array.size() == 1 && mt.array[0] > 0 &&
+        msl.has_member_decoration(structType.self, mi, spv::DecorationArrayStride)) {
+        uint32_t stride = msl.get_member_decoration(structType.self, mi,
+                                                    spv::DecorationArrayStride);
+        SPIRType elem = mt;
+        elem.array.clear();
+        SizeAlign e = LayoutOf(msl, elem);
+        if (e.ok && stride > 0)
+            return {(size_t)stride * (mt.array[0] - 1) + e.size, e.align, true};
+    }
+    if (mt.array.empty() && mt.columns > 1 &&
+        msl.has_member_decoration(structType.self, mi, spv::DecorationMatrixStride)) {
+        uint32_t stride = msl.get_member_decoration(structType.self, mi,
+                                                    spv::DecorationMatrixStride);
+        if (stride > 0 && base.size >= mt.columns) {
+            size_t colSize = base.size / mt.columns;
+            return {(size_t)stride * (mt.columns - 1) + colSize, base.align, true};
+        }
+    }
+    return base;
+}
+
 SizeAlign LayoutOf(CompilerMSL& msl, const SPIRType& t) {
     if (!t.array.empty()) {
         SPIRType elem = t;
@@ -360,10 +517,13 @@ SizeAlign LayoutOf(CompilerMSL& msl, const SPIRType& t) {
     }
     if (t.basetype == SPIRType::Struct) {
         size_t off = 0, al = 1;
-        for (auto mid : t.member_types) {
-            SizeAlign m = LayoutOf(msl, msl.get_type(mid));
+        for (uint32_t mi = 0; mi < t.member_types.size(); ++mi) {
+            SizeAlign m = MemberLayout(msl, t, mi, msl.get_type(t.member_types[mi]));
             if (!m.ok) return m;
-            off = AlignUp(off, m.align);
+            if (msl.has_member_decoration(t.self, mi, spv::DecorationOffset))
+                off = msl.get_member_decoration(t.self, mi, spv::DecorationOffset);
+            else
+                off = AlignUp(off, m.align);
             off += m.size;
             al = std::max(al, m.align);
         }
@@ -379,6 +539,16 @@ SizeAlign LayoutOf(CompilerMSL& msl, const SPIRType& t) {
         return {16, 16, true}; // vec3/vec4
     }
     switch (t.basetype) {
+        // LƯU Ý (chưa sửa): nằm ngoài phạm vi chứng minh được trong lần sửa
+        // này — bool trả 4B (như std140/SPIR-V offset; SPIRV-Cross phát
+        // member bool trong MSL struct) và half vector dùng luật float ở
+        // nhánh vecsize phía trên. Muốn đổi theo kích thước MSL thật
+        // (bool 1B/comp, half 2B/comp) phải chứng minh được layout struct
+        // TGLMTUniforms tự sinh khớp với MSL đã phát bằng cách compile Metal
+        // thật — để main agent/kiểm chứng runtime làm, không đoán ở đây.
+        // Riêng block member đã dùng DecorationOffset của SPIR-V khi có
+        // (MemberLayout/LayoutOf ở trên) nên offset reflection không phụ
+        // thuộc các kích thước fallback này.
         case SPIRType::Boolean: return {4, 4, true}; // emit thành int
         case SPIRType::Half: return {2, 2, true};
         case SPIRType::Double: return {8, 8, true};
@@ -623,6 +793,32 @@ bool TypeFromMslText(CompilerMSL& msl, const SPIRType& t, std::string* glsl,
     return true;
 }
 
+// Số location (slot vec4) một interface var chiếm: ma trận = số cột
+// (mỗi cột 1 location), mảng nhân theo số phần tử, struct cộng dồn member.
+// Dùng khi seed location tạm 900+ để biến sau không đè cột của biến trước.
+int LocationSlotCount(CompilerMSL& msl, spirv_cross::TypeID tid, int depth = 0) {
+    if (depth > 16) return 1;
+    const SPIRType& t = msl.get_type(tid);
+    int arrProd = 1;
+    for (auto a : t.array) arrProd *= (a > 0) ? (int)a : 1;
+    if (t.basetype == SPIRType::Struct) {
+        int s = 0;
+        for (auto mid : t.member_types) s += LocationSlotCount(msl, mid, depth + 1);
+        return std::max(1, s) * arrProd;
+    }
+    if (t.columns > 1) return (int)t.columns * arrProd;
+    return std::max(1, arrProd);
+}
+
+// Số phần tử mảng của một resource (sampler/image array): tích các chiều
+// trong type_id đầy đủ (base_type_id đã bóc mảng). Không mảng => 1.
+int ResourceArrayCount(CompilerMSL& msl, const Resource& r) {
+    const SPIRType& t = msl.get_type(r.type_id);
+    int n = 1;
+    for (auto a : t.array) n *= (a > 0) ? (int)a : 1;
+    return std::max(1, n);
+}
+
 // ---------- đọc location explicit từ source GLSL ----------
 
 struct SrcLoc {
@@ -857,7 +1053,12 @@ std::string RewriteLocn(std::string s, const char* fmt, int from, int to) {
         size_t q = p + prefix.size();
         size_t qe = q;
         while (qe < s.size() && std::isdigit((unsigned char)s[qe])) ++qe;
-        if (qe == q || s.compare(qe, suffix.size(), suffix) != 0) { p = q; continue; }
+        // Chấp nhận cả dạng gộp qualifier: "[[user(locn6), flat]]" — sau số
+        // là `),` chứ không phải đủ suffix `)]]`. (Bản cũ đòi khớp đủ
+        // suffix nên dạng gộp bị bỏ qua im lặng, đúng ngược comment trên.)
+        const bool grouped = !suffix.empty() && suffix[0] == ')' && qe < s.size() &&
+                             s[qe] == ')' && qe + 1 < s.size() && s[qe + 1] == ',';
+        if (qe == q || (s.compare(qe, suffix.size(), suffix) != 0 && !grouped)) { p = q; continue; }
         int cur = 0;
         for (size_t k = q; k < qe; ++k) cur = cur * 10 + (s[k] - '0');
         if (cur != from) { p = qe; continue; }
@@ -923,16 +1124,60 @@ std::vector<Param> SplitParams(const std::string& text) {
     return out;
 }
 
-size_t MatchBrace(const std::string& s, size_t open) {
-    int d = 0;
-    for (size_t i = open; i < s.size(); ++i) {
-        if (s[i] == '{') ++d;
-        else if (s[i] == '}') {
-            if (--d == 0) return i;
+// Vá tham số helper `thread const T&` → by-value `T` (trả về số chỗ vá).
+// SPIRV-Cross phát `thread const T&` cho tham số chỉ-đọc của helper (write_count=0).
+// Sau khi adapter gom plain uniform vào `constant TGLMTUniforms& tglmt_u`, lời gọi
+// truyền `tglmt_u.<field>` (lvalue constant) vào `thread const T&` ⇒ Metal báo
+// "address space mismatch" (ca BSL deferred: AmbientOcclusion(..., tglmt_u.frameCounter, ...)).
+// By-value an toàn vì callee không bao giờ ghi qua const-ref (SPIRV-Cross tự đảm bảo
+// điều kiện phát const-ref là write_count==0); tham số mutable (`thread T&`, inout)
+// không bị đụng. Giới hạn đã biết: tham số mảng const-ref dạng `thread const T (&a)[N]`
+// không khớp mẫu → giữ nguyên (vẫn có thể lỗi như cũ, không âm thầm tệ hơn).
+static int PatchConstRefParams(std::string& text) {
+    const std::string kNeedle = "thread const ";
+    std::string out;
+    out.reserve(text.size());
+    size_t i = 0;
+    int patched = 0;
+    while (i < text.size()) {
+        size_t p = text.find(kNeedle, i);
+        if (p == std::string::npos) { out += text.substr(i); break; }
+        // Chỉ trong danh sách tham số: ký tự không-trắng trước `thread` là '(' hoặc ','.
+        size_t prev = p;
+        while (prev > 0 && std::isspace((unsigned char)text[prev - 1])) --prev;
+        bool inParams = prev > 0 && (text[prev - 1] == '(' || text[prev - 1] == ',');
+        size_t q = p + kNeedle.size();
+        size_t t0 = q;
+        while (q < text.size() && IsIdentChar(text[q], false)) ++q;
+        size_t t1 = q;
+        while (q < text.size() && std::isspace((unsigned char)text[q])) ++q;
+        bool matched = inParams && t1 > t0 && q < text.size() && text[q] == '&';
+        size_t n0 = 0, n1 = 0;
+        if (matched) {
+            ++q;
+            while (q < text.size() && std::isspace((unsigned char)text[q])) ++q;
+            n0 = q;
+            while (q < text.size() && IsIdentChar(text[q], false)) ++q;
+            n1 = q;
+            matched = n1 > n0;
         }
+        if (!matched) {
+            out += text.substr(i, p + kNeedle.size() - i);
+            i = p + kNeedle.size();
+            continue;
+        }
+        out += text.substr(i, p - i);
+        out += text.substr(t0, t1 - t0);
+        out += ' ';
+        out += text.substr(n0, n1 - n0);
+        i = q;
+        ++patched;
     }
-    return std::string::npos;
+    text.swap(out);
+    return patched;
 }
+
+// MatchBrace: định nghĩa ở đầu file (bản bỏ qua comment/string).
 
 bool Catches(const std::string& attr, const char* needle) {
     return attr.find(needle) != std::string::npos;
@@ -954,15 +1199,67 @@ bool GLSLSpirvPathAvailable() {
 #endif
 }
 
+GlslSourceEnv DetectGlslSourceEnv(const std::string& src) {
+    GlslSourceEnv env;
+    const std::string clean = StripCommentsAndStrings(src);
+    // subroutine: token độc lập ngoài comment/string (không kiểm tra sâu vị
+    // trí khai báo — routing chỉ cần lệch về phía handmade là an toàn).
+    for (size_t p = 0; (p = clean.find("subroutine", p)) != std::string::npos;) {
+        if (WordAt(clean, p, "subroutine")) { env.hasSubroutine = true; break; }
+        p += strlen("subroutine");
+    }
+    // #version đầu tiên ở đầu dòng (trên bản đã strip).
+    size_t p = 0;
+    while ((p = clean.find("#version", p)) != std::string::npos) {
+        bool lineStart = true;
+        for (size_t i = p; i > 0; --i) {
+            char c = clean[i - 1];
+            if (c == '\n') break;
+            if (!std::isspace((unsigned char)c)) { lineStart = false; break; }
+        }
+        if (!lineStart) { p += 8; continue; }
+        size_t q = p + 8;
+        if (q < clean.size() && IsIdentChar(clean[q], false)) { p += 8; continue; }
+        while (q < clean.size() && (clean[q] == ' ' || clean[q] == '\t')) ++q;
+        int v = 0;
+        bool anyDigit = false;
+        while (q < clean.size() && std::isdigit((unsigned char)clean[q])) {
+            v = v * 10 + (clean[q] - '0');
+            ++q;
+            anyDigit = true;
+        }
+        if (!anyDigit) { p += 8; continue; }
+        env.version = v;
+        env.hasVersion = true;
+        size_t eol = clean.find('\n', q);
+        std::string tail = clean.substr(q, eol == std::string::npos ? std::string::npos : eol - q);
+        // Token profile theo từ hoàn chỉnh (tránh "core" trong từ khác).
+        size_t tp = 0;
+        while (tp < tail.size()) {
+            while (tp < tail.size() && !IsIdentChar(tail[tp], true)) ++tp;
+            size_t ts = tp;
+            while (tp < tail.size() && IsIdentChar(tail[tp], false)) ++tp;
+            std::string w = tail.substr(ts, tp - ts);
+            if (w == "core") env.isCore = true;
+            else if (w == "compatibility") env.isCompatibility = true;
+            else if (w == "es") env.isES = true;
+        }
+        return env;
+    }
+    return env;
+}
+
 static bool ConvertImpl(const std::string& glsl, uint32_t stage,
                         const std::vector<uint32_t>* prebuiltSpirv,
                         const GLSLConvertResult* finalLocs,
+                        const std::vector<std::pair<uint32_t, uint32_t>>* specValues,
                         GLSLConvertResult* out, std::string* error) {
 #if !TGLMT_HAS_SPIRV_PATH
     (void)glsl;
     (void)stage;
     (void)prebuiltSpirv;
     (void)finalLocs;
+    (void)specValues;
     (void)out;
     if (error) *error = "TGLMT build không có glslang/SPIRV-Cross";
     return false;
@@ -1016,7 +1313,13 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         shader.setAutoMapBindings(true);
         shader.setAutoMapLocations(true);
         const int defaultVersion = env.hasVersion ? env.version : 110;
-        shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientOpenGL, defaultVersion);
+        // setEnvInput(..., version): tham số này là PHIÊN BẢN NGỮ NGHĨA của
+        // client OpenGL (ARB_gl_spirv), KHÔNG phải #version GLSL — docs
+        // glslang (ShaderLang.h, ví dụ README mẫu) cho OpenGL luôn là 100.
+        // Truyền 330..460 vào đây làm tiền tố `#define GL_SPIRV 460` sai
+        // ngữ nghĩa (shader nào `#if GL_SPIRV == 100` sẽ rớt). GLSL version
+        // vẫn đi vào parse() qua defaultVersion ở dưới.
+        shader.setEnvInput(glslang::EShSourceGlsl, lang, glslang::EShClientOpenGL, 100);
         shader.setEnvClient(glslang::EShClientOpenGL, glslang::EShTargetOpenGL_450);
         shader.setEnvTarget(glslang::EShTargetSpv, glslang::EShTargetSpv_1_0);
 
@@ -1045,15 +1348,102 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         return false;
     }
 
+    // ---- Vòng compile tối đa 2 lần (internal buffer của SPIRV-Cross) ----
+    // SPIRV-Cross tự phát entry-param nội bộ ở buffer 17..30 theo mặc định
+    // Options (spirv_msl.hpp:310-323), vd spvDrawIndex(19). Lần 1 cấp slot
+    // user (block/atomic từ 17) như cũ rồi đọc slot nội bộ thật từ MSL đã
+    // phát; nếu slot nội bộ đụng slot user đã cấp thì lần 2 bỏ qua các index
+    // reserved đó khi cấp slot. Compiler được dựng lại từ SPIR-V mỗi lần
+    // (compile() biến đổi IR nên không gọi lại trên cùng instance).
+    struct BlockOut {
+        std::string name;
+        std::string mslType;
+        int binding = -1;      // layout(binding=N) trong source (-1 = không có)
+        int spirvBinding = 0;  // decoration (glslang autoMapBindings)
+        int slot = -1;
+        bool isStorage = false;
+        size_t size = 0;
+        const Resource* res = nullptr;
+    };
+    struct InternalInfo {
+        std::vector<int> slots;
+        bool needsDrawIndex = false;
+        int drawIndexSlot = -1;
+        bool needsBufferSizes = false;
+        int bufferSizeSlot = -1;
+        bool needsSwizzle = false;
+        int swizzleSlot = -1;
+        bool needsViewMask = false;
+        int viewMaskSlot = -1;
+        bool needsDynamicOffsets = false;
+        int dynamicOffsetsSlot = -1;
+    };
+    auto bufferIndexOf = [](const std::string& attr) -> int {
+        size_t p = attr.find("buffer(");
+        if (p == std::string::npos) return -1;
+        p += 7;
+        int v = 0;
+        bool any = false;
+        while (p < attr.size() && std::isdigit((unsigned char)attr[p])) {
+            v = v * 10 + (attr[p] - '0');
+            p++;
+            any = true;
+        }
+        return any ? v : -1;
+    };
+    const std::vector<std::pair<uint32_t, uint32_t>>* effSpec = specValues;
+    if (!effSpec && finalLocs && !finalLocs->specializationValues.empty())
+        effSpec = &finalLocs->specializationValues;
     CompilerMSL msl(spirv);
+    ShaderResources res;
+    std::vector<BlockOut> blocks;
+    std::set<std::string> blockParamNames;
+    const std::map<std::string, SrcLoc> explicitLocs = ScanExplicitLocations(text);
+    std::vector<Resource> imageRes;
+    std::vector<int> atomicAssignedSlots;
+    std::map<std::string, int> tempLocOf;
+    std::string mslText;
+    std::vector<Param> params;
+    InternalInfo internalInfo;
+    std::set<int> reservedInternalSlots;
+    int sampledTextureCount = 0;
+    int sampledSamplerCount = 0;
+    int nextTexture = 0;
+    for (int passAttempt = 0; passAttempt < 2; ++passAttempt) {
+    blocks.clear();
+    blockParamNames.clear();
+    atomicAssignedSlots.clear();
+    tempLocOf.clear();
+    imageRes.clear();
+    sampledTextureCount = 0;
+    sampledSamplerCount = 0;
+    if (passAttempt > 0) {
+        msl.~CompilerMSL();
+        new (&msl) CompilerMSL(spirv);
+    }
     CompilerMSL::Options mo;
-    // MSL 2.2: tối thiểu để SPIRV-Cross phát calculate_unclamped_lod cho
-    // textureQueryLod (MSL 2.0 bị từ chối "only supported on MSL 2.2 and up").
-    // iOS 16 trên A11 hỗ trợ MSL 3.x nên 2.2 luôn khả dụng; tính năng 2.2-only
-    // khác (textureQueryLod…) nằm trong đường dịch chính từ giờ.
+    // MSL 2.2 là FLOOR đã test: tối thiểu để SPIRV-Cross phát
+    // calculate_unclamped_lod cho textureQueryLod (MSL 2.0 bị từ chối
+    // "only supported on MSL 2.2 and up"). Không có capability query runtime
+    // nên không khẳng định 2.2 khả dụng trên mọi thiết bị — platform được
+    // gate theo build target (iOS/macOS) và MSL 2.2 giữ nguyên như floor.
+#if defined(__APPLE__)
+#if TARGET_OS_IPHONE
+    mo.platform = CompilerMSL::Options::iOS;
+#else
+    mo.platform = CompilerMSL::Options::macOS;
+#endif
+#else
+    mo.platform = CompilerMSL::Options::macOS;
+#endif
     mo.msl_version = CompilerMSL::Options::make_msl_version(2, 2);
     mo.argument_buffers = false;
     mo.enable_point_size_builtin = true;
+    // sampler1D: reflection của adapter luôn khai texture2d (approx như
+    // converter cũ, xem phần reflection is1D) nên MSL cũng phải phát
+    // texture2d; mặc định false của SPIRV-Cross phát texture1d thật →
+    // type trong MSL lệch với MTLTexture 2D mà draw bind vào.
+    mo.texture_1D_as_2D = true;
     // D-014 Phase 3: TCS chạy như compute kernel. multi_patch_workgroup loại
     // stage_in và dùng spvIn/spvOut/spvIndirectParams/spvTessLevel (buffer
     // 22/28/29/26). TES dùng raw buffer input (spvIn 22, spvPatchIn 20) thay
@@ -1061,8 +1451,93 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     if (isTessControl) mo.multi_patch_workgroup = true;
     if (isTessEval) mo.raw_buffer_tese_input = true;
     msl.set_msl_options(mo);
+    // Clip-space GL [-w,w] → Metal [0,w] bằng cơ chế chuẩn của SPIRV-Cross
+    // (emit_fixup chèn ở cuối entry; áp dụng cho VS + TES vì cả hai đều là
+    // vertex-like có stage-out chưa capture-to-buffer, TCS bị guard bỏ qua).
+    // Thay text-patch tự chèn trước `return out;` trước đây (README
+    // SPIRV-Cross, mục "Clip-space conventions": với target MSL, bật
+    // fixup_clipspace để chuyển [-w,w] của OpenGL thành [0,w]).
+    {
+        spirv_cross::CompilerGLSL::Options co;
+        co.vertex.fixup_clipspace = true;
+        msl.set_common_options(co);
+    }
+    // Đổi tên identifier trùng keyword Metal/C++ ở tầng SPIR-V (chỉ local
+    // Function-storage + tham số/hàm phụ; KHÔNG đụng global/interface vì
+    // reflection phải giữ tên GLSL gốc). SPIRV-Cross giữ nguyên tên local
+    // từ OpName và danh sách cấm của nó thiếu các C++ keyword → biến GLSL
+    // tên `new`/`delete`/... phát thẳng vào MSL làm Metal compile fail
+    // (ca BSL deferred: "bool new = ..."). Đổi trước mọi compile trong
+    // vòng passAttempt (compiler dựng lại ở pass 2).
+    {
+        static const std::set<std::string> kMetalKeywords = {
+            "new", "delete", "operator", "class", "template", "typename", "this",
+            "namespace", "public", "private", "protected", "friend", "virtual",
+            "throw", "try", "catch", "mutable", "explicit", "export", "register",
+            "static_cast", "const_cast", "dynamic_cast", "reinterpret_cast",
+            "typeid", "and", "or", "and_eq", "or_eq", "xor_eq", "not_eq",
+            "bitand", "bitor", "compl", "xor", "concept", "requires", "noexcept",
+            "co_await", "co_return", "co_yield", "alignas", "alignof",
+            "wchar_t", "char8_t", "char16_t", "char32_t",
+            "float2", "float3", "float4", "int2", "int3", "int4",
+            "uint2", "uint3", "uint4", "half2", "half3", "half4",
+            "bool2", "bool3", "bool4",
+        };
+        auto isKeyword = [&](const std::string& n) { return kMetalKeywords.count(n) != 0; };
+        std::set<std::string> allNames;
+        std::vector<uint32_t> renameIds;
+        msl.get_ir().for_each_typed_id<SPIRVariable>(
+            [&](uint32_t id, const SPIRVariable& var) {
+                std::string nm = msl.get_name(id);
+                if (!nm.empty()) allNames.insert(nm);
+                if (var.storage == spv::StorageClassFunction && isKeyword(nm))
+                    renameIds.push_back(id);
+            });
+        std::vector<uint32_t> renameFuncs;
+        msl.get_ir().for_each_typed_id<SPIRFunction>(
+            [&](uint32_t fid, const SPIRFunction& fn) {
+                std::string nm = msl.get_name(fid);
+                if (!nm.empty()) allNames.insert(nm);
+                if (isKeyword(nm)) renameFuncs.push_back(fid);
+                for (auto& a : fn.arguments) {
+                    std::string an = msl.get_name(a.id);
+                    if (!an.empty()) allNames.insert(an);
+                }
+            });
+        auto freshName = [&](const std::string& base) {
+            std::string cand = base;
+            while (allNames.count(cand)) cand += "0";
+            allNames.insert(cand);
+            return cand;
+        };
+        for (uint32_t id : renameIds)
+            msl.set_name(id, freshName(msl.get_name(id)));
+        for (uint32_t fid : renameFuncs)
+            msl.set_name(fid, freshName(msl.get_name(fid)));
+    }
+    // glSpecializeShader: áp specialization constants qua SPIRV-Cross
+    // (get_constant theo SpecId/constant_id — spirv_cross.hpp) trước compile.
+    if (effSpec && !effSpec->empty()) {
+        auto specConsts = msl.get_specialization_constants();
+        for (auto& want : *effSpec) {
+            bool found = false;
+            for (auto& sc : specConsts) {
+                if (sc.constant_id != want.first) continue;
+                auto& cst = msl.get_constant(sc.id);
+                cst.m.c[0].r[0].u32 = want.second;
+                found = true;
+                break;
+            }
+            if (!found) {
+                if (error) *error = "glSpecializeShader: specialization constant " +
+                                     std::to_string(want.first) +
+                                     " không tồn tại trong SPIR-V";
+                return false;
+            }
+        }
+    }
 
-    ShaderResources res = msl.get_shader_resources();
+    res = msl.get_shader_resources();
     // Interface variables không dùng bị compiler prune (sampler khai nhưng không
     // sample → không ACTIVE, GL reflection phải trả -1). get_shader_resources()
     // không lọc active → lọc tay theo get_active_interface_variables().
@@ -1081,6 +1556,17 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     keepActive(res.uniform_buffers);
     keepActive(res.storage_buffers);
     keepActive(res.atomic_counters);
+    // Stage IO cũng phải lọc active như trên. Thiếu lọc này, FS input khai
+    // báo nhưng không đọc (inactive theo GLSL — vd 1.21.11
+    // rendertype_text_background.fsh khai `in vec2 texCoord0` không dùng,
+    // VS không output) vẫn lọt vào reflection `inputs` dù SPIRV-Cross đã
+    // prune khỏi MSL ⇒ gl_program varying-matching từ chối link oan
+    // ("fragment input not written by vertex", crash khởi động 1.21.11).
+    // SPIRV-Cross tự force-enable mọi Output của VS/TES (output chỉ khai
+    // báo vẫn có thể được stage sau đọc) nên lọc outputs về cơ bản là
+    // no-op cho VS, và đúng ngữ nghĩa cho FS output không ghi.
+    keepActive(res.stage_inputs);
+    keepActive(res.stage_outputs);
     auto sortByName = [](auto& v) {
         std::sort(v.begin(), v.end(),
                   [](const Resource& a, const Resource& b) { return a.name < b.name; });
@@ -1102,24 +1588,15 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     // đã dùng buffer/attribute do SPIRV-Cross sinh.
 
     // D-013b: path SPIR-V là duy nhất — SSBO/atomic/image KHÔNG bị từ chối
-    // nữa. SPIRV-Cross phát MSL đầy đủ cho cả ba (device T* / device
-    // atomic_uint* / texture2d<..., access::RW>); reflection điền ở CUỐI hàm
-    // (sau khi out->msl có text) theo hợp đồng blockSlots / atomicSlots /
-    // images mà link path đã dùng.
+    // nữa. SPIRV-Cross phát MSL cho SSBO/image (device T* /
+    // texture2d<..., access::RW>) và reflection điền ở CUỐI hàm (sau khi
+    // out->msl có text) theo hợp đồng blockSlots / atomicSlots / images mà
+    // link path đã dùng. Riêng atomic counter SPIRV-Cross KHÔNG phát entry
+    // param (MSL không có StorageClassAtomicCounter) — adapter bổ sung param
+    // `device atomic_uint&` ở cuối hàm (xem đoạn atomic reflection).
 
-    struct BlockOut {
-        std::string name;
-        std::string mslType;
-        int binding = -1;      // layout(binding=N) trong source (-1 = không có)
-        int spirvBinding = 0;  // decoration (glslang autoMapBindings)
-        int slot = -1;
-        bool isStorage = false;
-        size_t size = 0;
-        const Resource* res = nullptr;
-    };
-    std::vector<BlockOut> blocks;
-    std::set<std::string> blockParamNames;
-    const std::map<std::string, SrcLoc> explicitLocs = ScanExplicitLocations(text);
+    // BlockOut/blocks/blockParamNames/explicitLocs đã khai báo trước vòng
+    // compile (ở trên) để dùng lại sau vòng lặp.
     // Interface var không có layout(location): đặt location TẠM 900+ (như
     // converter cũ) TRƯỚC khi compile. glslang auto-map gán 0 cho attribute
     // không layout → trùng `[[attribute(0)]]` của attribute explicit → Metal
@@ -1148,11 +1625,17 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         }
     } else {
         auto seedTempLocations = [&](const auto& vars) {
+            // Đếm slot THẬT từ SPIRType (ma trận = số cột, mảng nhân phần tử):
+            // seed theo ordinal cũ làm biến sau đè lên cột của biến trước
+            // (vd mat4 không layout chiếm 4 location nhưng chỉ tiến 1).
+            int cursor = kTempLocBase;
             for (size_t i = 0; i < vars.size(); ++i) {
                 auto el = explicitLocs.find(vars[i].name);
                 int loc = (el != explicitLocs.end() && el->second.location >= 0)
                               ? el->second.location
-                              : kTempLocBase + (int)i;
+                              : cursor;
+                tempLocOf[vars[i].name] = loc;
+                cursor += LocationSlotCount(msl, vars[i].type_id);
                 msl.set_decoration(vars[i].id, spv::DecorationLocation, (uint32_t)loc);
             }
         };
@@ -1228,14 +1711,18 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         if (isTessControl || isTessEval) {
             while (slot >= 20 && slot <= 30) ++slot;
         }
+        while (reservedInternalSlots.count(slot)) ++slot;
         nextSlot = slot + 1;
         return slot;
     };
     for (auto& r : res.uniform_buffers) addBlock(r, false, nextBufferSlot());
     for (auto& r : res.storage_buffers) addBlock(r, true, nextBufferSlot());
-    if (nextSlot > 31) {
-        if (error) *error = "SPIR-V adapter: quá nhiều buffer block (>30)";
-        return false;
+    // Buffer slot user hợp lệ tối đa 30 (31 buffer entries/stage: 0..30).
+    for (auto& b : blocks) {
+        if (b.slot > 30) {
+            if (error) *error = "SPIR-V adapter: quá nhiều buffer block (buffer slot >30)";
+            return false;
+        }
     }
     for (auto& b : blocks) {
         spirv_cross::MSLResourceBinding rb;
@@ -1256,56 +1743,75 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         : isTessControl ? spv::ExecutionModelTessellationControl
         : isTessEval ? spv::ExecutionModelTessellationEvaluation
                     : spv::ExecutionModelFragment;
-    for (size_t k = 0; k < res.sampled_images.size(); ++k) {
-        auto& r = res.sampled_images[k];
-        spirv_cross::MSLResourceBinding rb;
-        rb.stage = stageModel;
-        rb.basetype = SPIRType::Image;
-        rb.desc_set = 0;
-        // Synthetic binding: sampler2D và image2D đều có thể layout(binding=0)
-        // (namespace GL khác nhau) → cùng khoá MSLResourceBinding.
-        rb.binding = (uint32_t)(200000 + k);
-        msl.set_decoration(r.id, spv::DecorationBinding, rb.binding);
-        rb.count = 1;
-        rb.msl_texture = (uint32_t)k;
-        rb.msl_sampler = (uint32_t)k;
-        msl.add_msl_resource_binding(rb);
+    {
+        int texCursor = 0;
+        for (size_t k = 0; k < res.sampled_images.size(); ++k) {
+            auto& r = res.sampled_images[k];
+            spirv_cross::MSLResourceBinding rb;
+            rb.stage = stageModel;
+            rb.basetype = SPIRType::Image;
+            rb.desc_set = 0;
+            // Synthetic binding: sampler2D và image2D đều có thể layout(binding=0)
+            // (namespace GL khác nhau) → cùng khoá MSLResourceBinding.
+            rb.binding = (uint32_t)(200000 + k);
+            msl.set_decoration(r.id, spv::DecorationBinding, rb.binding);
+            // Sampler array (sampler2D texs[N]): binding cấp theo count thật
+            // và slot texture/sampler chạy liên tiếp — resource sau không đè
+            // phần tử của mảng trước.
+            int cnt = ResourceArrayCount(msl, r);
+            rb.count = (uint32_t)cnt;
+            rb.msl_texture = (uint32_t)texCursor;
+            rb.msl_sampler = (uint32_t)texCursor;
+            texCursor += cnt;
+            msl.add_msl_resource_binding(rb);
+        }
+        sampledTextureCount = texCursor;
+        sampledSamplerCount = texCursor;
     }
     // D-014: image/sampler tách/atomic slot tường minh — không phụ thuộc thứ tự
     // text MSL và không đụng internal buffer index của SPIRV-Cross (22..30).
-    int nextTexture = (int)res.sampled_images.size();
-    std::vector<Resource> imageRes(res.storage_images.begin(), res.storage_images.end());
+    nextTexture = sampledTextureCount;
+    imageRes.assign(res.storage_images.begin(), res.storage_images.end());
     imageRes.insert(imageRes.end(), res.separate_images.begin(), res.separate_images.end());
-    for (size_t k = 0; k < imageRes.size(); ++k) {
-        auto& r = imageRes[k];
-        // D-014: image tách dùng binding synthetic (300000+k) — layout(binding)
-        // GL chỉ dùng cho image unit, không dùng làm khoá MSL.
-        uint32_t binding = (uint32_t)(300000 + k);
-        msl.set_decoration(r.id, spv::DecorationBinding, binding);
-        spirv_cross::MSLResourceBinding rb;
-        rb.stage = stageModel;
-        rb.basetype = SPIRType::Image;
-        rb.desc_set = 0;
-        rb.binding = binding;
-        rb.count = 1;
-        rb.msl_texture = (uint32_t)(nextTexture + (int)k);
-        rb.msl_sampler = 0;
-        msl.add_msl_resource_binding(rb);
+    {
+        int texCursor = nextTexture;
+        for (size_t k = 0; k < imageRes.size(); ++k) {
+            auto& r = imageRes[k];
+            // D-014: image tách dùng binding synthetic (300000+k) — layout(binding)
+            // GL chỉ dùng cho image unit, không dùng làm khoá MSL.
+            uint32_t binding = (uint32_t)(300000 + k);
+            msl.set_decoration(r.id, spv::DecorationBinding, binding);
+            spirv_cross::MSLResourceBinding rb;
+            rb.stage = stageModel;
+            rb.basetype = SPIRType::Image;
+            rb.desc_set = 0;
+            rb.binding = binding;
+            int cnt = ResourceArrayCount(msl, r);
+            rb.count = (uint32_t)cnt;
+            rb.msl_texture = (uint32_t)texCursor;
+            texCursor += cnt;
+            rb.msl_sampler = 0;
+            msl.add_msl_resource_binding(rb);
+        }
     }
-    int nextSampler = (int)res.sampled_images.size();
-    for (size_t k = 0; k < res.separate_samplers.size(); ++k) {
-        auto& r = res.separate_samplers[k];
-        uint32_t binding = (uint32_t)(310000 + k);
-        msl.set_decoration(r.id, spv::DecorationBinding, binding);
-        spirv_cross::MSLResourceBinding rb;
-        rb.stage = stageModel;
-        rb.basetype = SPIRType::Sampler;
-        rb.desc_set = 0;
-        rb.binding = binding;
-        rb.count = 1;
-        rb.msl_texture = 0;
-        rb.msl_sampler = (uint32_t)(nextSampler + (int)k);
-        msl.add_msl_resource_binding(rb);
+    {
+        int sampCursor = sampledSamplerCount;
+        for (size_t k = 0; k < res.separate_samplers.size(); ++k) {
+            auto& r = res.separate_samplers[k];
+            uint32_t binding = (uint32_t)(310000 + k);
+            msl.set_decoration(r.id, spv::DecorationBinding, binding);
+            spirv_cross::MSLResourceBinding rb;
+            rb.stage = stageModel;
+            rb.basetype = SPIRType::Sampler;
+            rb.desc_set = 0;
+            rb.binding = binding;
+            int cnt = ResourceArrayCount(msl, r);
+            rb.count = (uint32_t)cnt;
+            rb.msl_texture = 0;
+            rb.msl_sampler = (uint32_t)sampCursor;
+            sampCursor += cnt;
+            msl.add_msl_resource_binding(rb);
+        }
     }
     int nextAtomicSlot = nextSlot;
     for (size_t k = 0; k < res.atomic_counters.size(); ++k) {
@@ -1320,30 +1826,29 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         rb.desc_set = 0;
         rb.binding = binding;
         rb.count = 1;
+        // Bộ cấp thống nhất mọi stage: bỏ qua dải tess 20..30 và các slot
+        // internal đã reserve (vòng 2). Không reserved thì chạy liên tiếp
+        // như công thức cũ (test raw ABI: block 17, atomic 18).
+        int slot = nextAtomicSlot;
         if (isTessControl || isTessEval) {
-            int slot = nextAtomicSlot;
             while (slot >= 20 && slot <= 30) ++slot;
-            nextAtomicSlot = slot + 1;
-            rb.msl_buffer = (uint32_t)slot;
-        } else {
-            // Giữ nguyên công thức cũ cho VS/FS/compute (test raw ABI 17/18).
-            rb.msl_buffer = (uint32_t)(nextAtomicSlot + (int)k);
         }
+        while (reservedInternalSlots.count(slot)) ++slot;
+        nextAtomicSlot = slot + 1;
+        atomicAssignedSlots.push_back(slot);
+        rb.msl_buffer = (uint32_t)slot;
         rb.msl_texture = 0;
         rb.msl_sampler = 0;
         msl.add_msl_resource_binding(rb);
     }
-    if (isTessControl || isTessEval) {
-        if (nextAtomicSlot > 31) {
-            if (error) *error = "SPIR-V adapter: quá nhiều buffer (block+atomic >31)";
+    for (int s : atomicAssignedSlots) {
+        if (s > 30) {
+            if (error) *error = "SPIR-V adapter: quá nhiều buffer (block+atomic buffer slot >30)";
             return false;
         }
-    } else if (nextAtomicSlot + (int)res.atomic_counters.size() > 31) {
-        if (error) *error = "SPIR-V adapter: quá nhiều buffer (block+atomic >31)";
-        return false;
     }
 
-    std::string mslText;
+    mslText.clear();
     try {
         mslText = msl.compile();
     } catch (const std::exception& e) {
@@ -1354,6 +1859,10 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         if (error) *error = "SPIRV-Cross sinh MSL rỗng";
         return false;
     }
+    // Helper const-ref -> by-value (xem PatchConstRefParams): phải vá ngay
+    // sau compile, trước mọi text-patch khác, ở cả đường compile lần đầu
+    // lẫn re-emit lúc link (cùng đi qua ConvertImpl).
+    PatchConstRefParams(mslText);
 
     // ---- entry + params ----
     size_t ep = mslText.find(" main0(");
@@ -1375,7 +1884,73 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         }
         --close;
     }
-    std::vector<Param> params = SplitParams(mslText.substr(open + 1, close - open - 1));
+    params = SplitParams(mslText.substr(open + 1, close - open - 1));
+
+    // ---- internal params của SPIRV-Cross: slot thật từ MSL đã phát ----
+    internalInfo = InternalInfo{};
+    for (auto& p : params) {
+        if (!IsSpirvInternalParam(p.name)) continue;
+        int bi = bufferIndexOf(p.attr);
+        if (bi >= 0) internalInfo.slots.push_back(bi);
+        if (p.name == "spvDrawIndex") {
+            internalInfo.needsDrawIndex = true;
+            internalInfo.drawIndexSlot = bi;
+        } else if (p.name == "spvBufferSizeConstants") {
+            internalInfo.needsBufferSizes = true;
+            internalInfo.bufferSizeSlot = bi;
+        } else if (p.name == "spvSwizzleConstants") {
+            internalInfo.needsSwizzle = true;
+            internalInfo.swizzleSlot = bi;
+        } else if (p.name == "spvViewMask") {
+            internalInfo.needsViewMask = true;
+            internalInfo.viewMaskSlot = bi;
+        } else if (p.name == "spvDynamicOffsets") {
+            internalInfo.needsDynamicOffsets = true;
+            internalInfo.dynamicOffsetsSlot = bi;
+        }
+    }
+    std::sort(internalInfo.slots.begin(), internalInfo.slots.end());
+    internalInfo.slots.erase(std::unique(internalInfo.slots.begin(), internalInfo.slots.end()),
+                             internalInfo.slots.end());
+    // Ba loại này draw path chưa bind được slot nào ⇒ fail rõ thay vì phát
+    // MSL sai (entry thiếu buffer bắt buộc).
+    if (internalInfo.needsSwizzle) {
+        if (error) *error = "SPIRV-Cross internal buffer spvSwizzleConstants (buffer " +
+                            std::to_string(internalInfo.swizzleSlot) +
+                            ") chưa được draw path bind";
+        return false;
+    }
+    if (internalInfo.needsViewMask) {
+        if (error) *error = "SPIRV-Cross internal buffer spvViewMask (buffer " +
+                            std::to_string(internalInfo.viewMaskSlot) +
+                            ") chưa được draw path bind";
+        return false;
+    }
+    if (internalInfo.needsDynamicOffsets) {
+        if (error) *error = "SPIRV-Cross internal buffer spvDynamicOffsets (buffer " +
+                            std::to_string(internalInfo.dynamicOffsetsSlot) +
+                            ") chưa được draw path bind";
+        return false;
+    }
+    {
+        std::set<int> userSlots;
+        for (auto& b : blocks) userSlots.insert(b.slot);
+        for (int s : atomicAssignedSlots) userSlots.insert(s);
+        bool collide = false;
+        for (int s : internalInfo.slots)
+            if (userSlots.count(s)) collide = true;
+        if (collide) {
+            if (passAttempt == 0) {
+                reservedInternalSlots.insert(internalInfo.slots.begin(),
+                                             internalInfo.slots.end());
+                continue; // lần 2: bỏ qua reserved khi cấp slot block/atomic
+            }
+            if (error) *error = "SPIRV-Cross internal buffer đụng slot user cả sau recompile";
+            return false;
+        }
+    }
+    break;
+    } // for passAttempt
 
     // ---- plain uniforms ----
     struct UniformMember {
@@ -1392,41 +1967,30 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     std::vector<UniformMember> members;
     std::set<std::string> uniformNames;
     std::vector<std::string> kept;
-    auto bufferIndex = [](const std::string& attr) -> int {
-        size_t p = attr.find("buffer(");
-        if (p == std::string::npos) return -1;
-        p += 7;
-        int v = 0;
-        bool any = false;
-        while (p < attr.size() && std::isdigit((unsigned char)attr[p])) {
-            v = v * 10 + (attr[p] - '0');
-            p++;
-            any = true;
-        }
-        return any ? v : -1;
-    };
+    // bufferIndexOf đã khai báo trước vòng compile.
     auto typeIsBlock = [&](const std::string& typeText) {
         for (auto& b : blocks)
             if (!b.name.empty() && typeText == b.name) return true;
         return false;
     };
     for (auto& p : params) {
-        // D-014 Phase 3: buffer I/O nội bộ do SPIRV-Cross sinh cho tess không
-        // phải uniform rời; giữ nguyên param và slot.
-        if ((isTessControl || isTessEval) &&
-            (p.name == "spvOut" || p.name == "spvIn" ||
-             p.name == "spvPatchOut" || p.name == "spvPatchIn" ||
-             p.name == "spvTessLevel" || p.name == "spvIndirectParams")) {
+        // Mọi entry-param NỘI BỘ của SPIRV-Cross (spvDrawIndex,
+        // spvBufferSizeConstants, spvSwizzleConstants, tess spvIn/spvOut...)
+        // giữ nguyên trong signature và loại khỏi plain uniform — ở MỌI
+        // stage, không chỉ tess. Slot của chúng đã thu thập ở vòng compile
+        // (internalInfo) và được ghi vào reflection.
+        if (IsSpirvInternalParam(p.name)) {
             kept.push_back(p.text);
             continue;
         }
         bool isUniform = false;
-        int bi = bufferIndex(p.attr);
+        int bi = bufferIndexOf(p.attr);
         if (bi >= 0) {
             // Chỉ block (theo tên tham số / tên struct) được giữ; mọi arg
-            // buffer khác là uniform rời (SSBO/image đã bị từ chối ở trên).
-            // KHÔNG dùng buffer index: uniform rời do SPIRV-Cross cấp index
-            // động, có thể trùng dải slot 17+.
+            // buffer còn lại là uniform rời được gộp vào TGLMTUniforms.
+            // Param nội bộ spv* đã whitelist ở trên. KHÔNG dùng buffer index
+            // để phân loại: uniform rời do SPIRV-Cross cấp index động, có
+            // thể trùng dải slot 17+.
             bool block = IsBlockParam(blockParamNames, p.name) || typeIsBlock(p.typeText);
             isUniform = !block;
         }
@@ -1556,7 +2120,19 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         newSig += ",\n    ";
         newSig += k;
     }
-    mslText.replace(open + 1, close - open - 1, newSig);
+    // open/close khai báo trong vòng passAttempt ở trên đã hết scope: tính lại
+    // trên mslText hiện tại (chưa bị sửa từ vòng compile cuối).
+    size_t sigOpen = mslText.find('(', mslText.find(" main0("));
+    size_t sigClose = sigOpen + 1;
+    {
+        int d = 1;
+        for (; sigClose < mslText.size() && d > 0; ++sigClose) {
+            if (mslText[sigClose] == '(') ++d;
+            else if (mslText[sigClose] == ')') --d;
+        }
+        --sigClose;
+    }
+    mslText.replace(sigOpen + 1, sigClose - sigOpen - 1, newSig);
 
     // ---- struct TGLMTUniforms ----
     std::string structDecl = "struct TGLMTUniforms\n{\n";
@@ -1601,31 +2177,38 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     mslText = ReplaceWord(mslText, "main0", entryName);
 
     // ---- thân hàm: rewrite uniform identifier ----
-    size_t ep3 = mslText.find(std::string(" ") + entryName + "(");
-    if (ep3 == std::string::npos) {
-        if (error) *error = "MSL mất entry sau rename";
-        return false;
-    }
-    size_t bodyOpen = mslText.find('{', ep3);
-    if (bodyOpen == std::string::npos) {
-        if (error) *error = "MSL entry không có thân";
-        return false;
-    }
-    size_t bodyClose = MatchBrace(mslText, bodyOpen);
-    if (bodyClose == std::string::npos) {
-        if (error) *error = "MSL thân entry không cân";
-        return false;
-    }
+    // QUAN TRỌNG: bodyOpen/bodyClose PHẢI tính lại cho TỪNG member. Mỗi lần
+    // thay `<name>` bằng `tglmt_u.<name>` (+8 ký tự/lần) làm text dài ra;
+    // cửa sổ cũ sẽ ngắn đi ở đuôi thân hàm — uniform dùng ở cuối main
+    // (vd nightMixer trong deferred VS, viewWidth trong composite5 FS của
+    // BSL/MakeUp) không được rewrite ⇒ "use of undeclared identifier".
     for (auto& m : members) {
+        size_t ep3 = mslText.find(std::string(" ") + entryName + "(");
+        if (ep3 == std::string::npos) {
+            if (error) *error = "MSL mất entry sau rename";
+            return false;
+        }
+        size_t bodyOpen = mslText.find('{', ep3);
+        if (bodyOpen == std::string::npos) {
+            if (error) *error = "MSL entry không có thân";
+            return false;
+        }
+        size_t bodyClose = MatchBrace(mslText, bodyOpen);
+        if (bodyClose == std::string::npos) {
+            if (error) *error = "MSL thân entry không cân";
+            return false;
+        }
         std::string to = "tglmt_u." + m.name;
         if (m.isBool) to = "(tglmt_u." + m.name + " != 0)";
         ReplaceIdent(mslText, bodyOpen + 1, bodyClose, m.name, to);
     }
 
-    // ---- location: explicit từ source, còn lại 900+ ----
+    // ---- location: explicit từ source, còn lại 900+ theo slot thật đã seed ----
     auto locOf = [&](const std::string& name, int ordinal) -> SrcLoc {
         auto it = explicitLocs.find(name);
         if (it != explicitLocs.end() && it->second.location >= 0) return it->second;
+        auto tl = tempLocOf.find(name);
+        if (tl != tempLocOf.end()) return SrcLoc{tl->second, 0};
         return SrcLoc{kTempLocBase + ordinal, 0};
     };
 
@@ -1647,6 +2230,18 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     }
     out->spirv = spirv;
     out->rawABI = true;
+    out->needsDrawIndex = internalInfo.needsDrawIndex;
+    out->drawIndexBufferSlot = internalInfo.drawIndexSlot;
+    out->needsBufferSizes = internalInfo.needsBufferSizes;
+    out->bufferSizeBufferSlot = internalInfo.bufferSizeSlot;
+    out->needsSwizzle = internalInfo.needsSwizzle;
+    out->swizzleBufferSlot = internalInfo.swizzleSlot;
+    out->needsViewMask = internalInfo.needsViewMask;
+    out->viewMaskBufferSlot = internalInfo.viewMaskSlot;
+    out->needsDynamicOffsets = internalInfo.needsDynamicOffsets;
+    out->dynamicOffsetsBufferSlot = internalInfo.dynamicOffsetsSlot;
+    out->internalBufferSlots = internalInfo.slots;
+    if (effSpec) out->specializationValues = *effSpec;
     out->uniformBufferSize = uniformBytes;
     out->fragStructOutputs = out->msl.find("[[color(") != std::string::npos;
     out->isTessControl = isTessControl;
@@ -1898,13 +2493,29 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         auto injectFlat = [&](std::vector<GLSLVar>& vars) {
             for (auto& v : vars) {
                 if (v.interpolation != "flat") continue;
-                size_t q = out->msl.find("[[user(locn" + std::to_string(v.location));
-                if (q == std::string::npos) continue;
-                size_t e = out->msl.find("]]", q);
-                if (e == std::string::npos) continue;
-                std::string grp = out->msl.substr(q, e + 2 - q);
-                if (grp.find("flat") != std::string::npos) continue;
-                out->msl.insert(e + 2, " [[flat]]");
+                // Tìm đúng `locn<N>` làm token số nguyên: ký tự ngay sau số
+                // phải là non-digit (nếu không, locn1 sẽ khớp locn10).
+                size_t q = 0;
+                bool done = false;
+                while (!done && (q = out->msl.find("[[user(locn", q)) != std::string::npos) {
+                    size_t d0 = q + strlen("[[user(locn");
+                    size_t d1 = d0;
+                    while (d1 < out->msl.size() && std::isdigit((unsigned char)out->msl[d1])) ++d1;
+                    if (d1 == d0 || d1 >= out->msl.size() ||
+                        std::isdigit((unsigned char)out->msl[d1])) {
+                        q = d0;
+                        continue;
+                    }
+                    int cur = 0;
+                    for (size_t k = d0; k < d1; ++k) cur = cur * 10 + (out->msl[k] - '0');
+                    if (cur != v.location) { q = d1; continue; }
+                    size_t e = out->msl.find("]]", q);
+                    if (e == std::string::npos) break;
+                    std::string grp = out->msl.substr(q, e + 2 - q);
+                    if (grp.find("flat") == std::string::npos)
+                        out->msl.insert(e + 2, " [[flat]]");
+                    done = true;
+                }
             }
         };
         if (isVertex) injectFlat(out->outputs);
@@ -1947,30 +2558,13 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         }
     }
 
-    // ---- GL clip z [-1,1] → Metal [0,1] ----
-    // Converter cũ hạ z cuối VS bằng z*0.5 + w*0.5; thiếu bước này thì z âm bị
-    // clip mất / z dương lệch depth test (test depth-copy fail) — Metal NDC z
-    // là [0,1], GL là [-1,1]. gl_Position chỉ được ghi trong entry (stage-out
-    // không truyền vào helper) nên chèn trước MỌI `return out;` của VS là đủ.
-    if (isVertex) {
-        size_t ep = out->msl.find(" TGLMT_vs(");
-        size_t bo = (ep == std::string::npos) ? std::string::npos : out->msl.find('{', ep);
-        size_t bc = (bo == std::string::npos) ? std::string::npos
-                                              : MatchBrace(out->msl, bo);
-        if (bo != std::string::npos && bc != std::string::npos &&
-            out->msl.find("out.gl_Position", bo) < bc) {
-            const std::string ret = "return out;";
-            std::vector<size_t> hits;
-            size_t p = bo + 1;
-            while ((p = out->msl.find(ret, p)) != std::string::npos && p < bc) {
-                hits.push_back(p);
-                p += ret.size();
-            }
-            const std::string conv =
-                "out.gl_Position.z = out.gl_Position.z * 0.5 + out.gl_Position.w * 0.5;\n    ";
-            for (size_t i = hits.size(); i-- > 0;) out->msl.insert(hits[i], conv);
-        }
-    }
+    // ---- GL clip z [-1,1] → Metal [0,1]: ĐÃ chuyển sang cơ chế chuẩn ----
+    // fixup_clipspace (set_common_options ở đầu ConvertImpl) để SPIRV-Cross
+    // tự chèn phép đổi z trong emit_fixup() cuối entry cho VS và TES.
+    // Text-patch trước đây (chèn `z*0.5+w*0.5` trước mọi `return out;`)
+    // đã bỏ: cùng ngữ nghĩa nhưng là sửa text sau compile, và vòng lặp
+    // hai biến của nó dùng lại bodyClose cũ cho biến thứ hai — đúng lớp
+    // lỗi stale-window đã gây lỗi tail-rewrite uniform.
 
     // ---- builtins ----
     // compile() đã gọi update_active_builtins(); gọi LẦN HAI sẽ throw với
@@ -1993,20 +2587,73 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         out->usesClipDistance = out->usesClipDistanceIn;
     }
     if (out->usesClipDistanceIn || out->usesClipDistance) {
-        // Metal ABI cũ chỉ đặt 1 clip distance; >1 thì fallback.
-        size_t p = out->msl.find("gl_ClipDistance[");
-        if (p != std::string::npos) {
-            p += strlen("gl_ClipDistance[");
-            int n = 0;
-            while (p < out->msl.size() && std::isdigit((unsigned char)out->msl[p])) {
-                n = n * 10 + (out->msl[p] - '0');
-                ++p;
+        // Metal ABI chỉ có MỘT [[clip_distance]] (index 0). Quét MỌI chỉ số
+        // xuất hiện (dạng phẳng gl_ClipDistance_N do SPIRV-Cross phát, dạng
+        // gl_ClipDistance[N] trong MSL, và dạng access trong GLSL source):
+        // nhiều chỉ số phân biệt, hoặc bất kỳ chỉ số >0, đều reject — chỉ
+        // kiểm tra lần xuất hiện đầu như trước sẽ sót gl_ClipDistance[0]
+        // đứng trước gl_ClipDistance[1]. Access có chỉ số động (không phải
+        // literal) không kiểm chứng được cũng reject.
+        std::set<int> clipIdx;
+        bool clipDynamic = false;
+        auto scanClip = [&](const std::string& s, bool flattened) {
+            size_t p = 0;
+            const std::string key = flattened ? "gl_ClipDistance_" : "gl_ClipDistance[";
+            while ((p = s.find(key, p)) != std::string::npos) {
+                size_t q = p + key.size();
+                // Bỏ qua khai báo kiểu `float gl_ClipDistance[N]` (token
+                // type đứng trước tên): đó là kích thước mảng, không phải
+                // access. Access thật thường có `.` đứng trước (out./in.)
+                // hoặc bắt đầu câu lệnh.
+                bool decl = false;
+                {
+                    size_t b = p;
+                    while (b > 0 && std::isspace((unsigned char)s[b - 1])) --b;
+                    size_t e = b;
+                    while (b > 0 && IsIdentChar(s[b - 1], false)) --b;
+                    std::string pre = s.substr(b, e - b);
+                    if (pre == "float" || pre == "int" || pre == "uint" ||
+                        pre == "double" || pre == "half" || pre == "bool")
+                        decl = true;
+                }
+                if (decl) { p = q; continue; }
+                if (q < s.size() && std::isdigit((unsigned char)s[q])) {
+                    int n = 0;
+                    while (q < s.size() && std::isdigit((unsigned char)s[q])) {
+                        n = n * 10 + (s[q] - '0');
+                        ++q;
+                    }
+                    // Sau số ở dạng [N] phải đóng ngoặc; dạng _N ký tự sau
+                    // phải non-identifier để không khớp _10 trong _100...
+                    bool okForm = true;
+                    if (!flattened && (q >= s.size() || s[q] != ']')) okForm = false;
+                    if (flattened && q < s.size() && IsIdentChar(s[q], false)) okForm = false;
+                    if (okForm) clipIdx.insert(n);
+                } else if (!flattened) {
+                    clipDynamic = true;
+                }
+                p = q;
             }
-            if (n > 1) {
-                out->ok = false;
-                if (error) *error = "SPIR-V adapter: gl_ClipDistance > 1";
-                return false;
+        };
+        scanClip(out->msl, true);
+        scanClip(out->msl, false);
+        scanClip(StripCommentsAndStrings(text), false);
+        bool bad = clipDynamic || clipIdx.size() > 1;
+        for (int n : clipIdx)
+            if (n > 0) bad = true;
+        if (bad) {
+            out->ok = false;
+            if (error) {
+                std::string found;
+                for (int n : clipIdx) {
+                    if (!found.empty()) found += ",";
+                    found += std::to_string(n);
+                }
+                *error = "SPIR-V adapter: gl_ClipDistance chỉ hỗ trợ index 0 (Metal có 1 clip_distance); chỉ số thấy: " +
+                         (found.empty() ? std::string("(động)") : found) +
+                         (clipDynamic ? " + chỉ số động" : "");
             }
+            return false;
         }
     }
 
@@ -2031,6 +2678,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     }
 
     // ---- samplers ----
+    int sampTexCursor = 0;
     for (size_t k = 0; k < res.sampled_images.size(); ++k) {
         auto& r = res.sampled_images[k];
         const SPIRType& t = msl.get_type(r.base_type_id);
@@ -2040,9 +2688,15 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         GLSLVar s;
         s.name = r.name;
         s.isSampler = true;
-        s.samplerSlot = (int)k;
-        s.mslTextureSlot = (int)k;
-        s.mslSamplerSlot = (int)k;
+        // Sampler array: MỘT var với arraySize = số phần tử (tên theo GL
+        // convention — link tự thêm "[0]" khi tra từng phần tử), slot chạy
+        // liên tiếp đúng như MSLResourceBinding.count đã cấp ở vòng compile.
+        int sampCnt = ResourceArrayCount(msl, r);
+        s.arraySize = sampCnt > 1 ? sampCnt : 0;
+        s.samplerSlot = sampTexCursor;
+        s.mslTextureSlot = sampTexCursor;
+        s.mslSamplerSlot = sampTexCursor;
+        sampTexCursor += sampCnt;
         s.isShadow = t.image.depth > 0;
         s.isCube = t.image.dim == spv::DimCube;
         s.isArray = t.image.arrayed != 0;
@@ -2090,6 +2744,28 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         out->uniforms.push_back(out->samplers.back());
     }
 
+    // ---- separate samplers (`uniform sampler s;`) ----
+    // Bình thường desktop GLSL không có dạng này (glslang từ chối — D14.5b),
+    // nhưng nếu SPIR-V có separate sampler thì reflection phải có mặt trong
+    // out->samplers với slot đúng như binding đã cấp (sau sampled images),
+    // thay vì chỉ đăng ký binding rồi mất dấu ở vòng compile.
+    {
+        int sepCursor = sampledSamplerCount;
+        for (auto& r : res.separate_samplers) {
+            GLSLVar s;
+            s.name = r.name;
+            s.isSeparateSampler = true;
+            int cnt = ResourceArrayCount(msl, r);
+            s.arraySize = cnt > 1 ? cnt : 0;
+            s.samplerSlot = sepCursor;
+            s.mslSamplerSlot = sepCursor;
+            s.mslTextureSlot = -1;
+            s.glslType = "sampler";
+            sepCursor += cnt;
+            out->samplers.push_back(std::move(s));
+        }
+    }
+
     // ---- blocks ----
     for (size_t bi = 0; bi < blocks.size(); ++bi) {
         auto& b = blocks[bi];
@@ -2120,9 +2796,14 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
             }
             m.arraySize = arrSize;
             m.uniformOffset = off;
-            SizeAlign sa = LayoutOf(msl, mt);
+            SizeAlign sa = MemberLayout(msl, bt, (uint32_t)mi, mt);
             if (sa.ok) {
-                off = AlignUp(off, sa.align);
+                // DecorationOffset của SPIR-V là chân lý khi có (đúng layout
+                // std140/std430 mà SPIRV-Cross đã phát); fallback AlignUp.
+                if (msl.has_member_decoration(bt.self, mi, spv::DecorationOffset))
+                    off = msl.get_member_decoration(bt.self, mi, spv::DecorationOffset);
+                else
+                    off = AlignUp(off, sa.align);
                 m.uniformOffset = off;
                 m.uniformSize = sa.size;
                 off += sa.size;
@@ -2137,12 +2818,13 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     // SPIRV-Cross phát `texture2d<T> name` (không access) — link path (P6g)
     // chỉ cần reflection {name, slot, binding}; access qualifier do glslang
     // giữ qua DecorationNonWritable/NonReadable → imageAccess cho backend.
-    int imageOrdinal = 0;
+    int imageTexCursor = nextTexture;
     for (auto& r : imageRes) {
         GLSLVar im;
         im.name = r.name;
         im.isImage = true;
-        im.mslTextureSlot = nextTexture + imageOrdinal++;
+        im.mslTextureSlot = imageTexCursor;
+        imageTexCursor += ResourceArrayCount(msl, r);
         const SPIRType& t = msl.get_type(r.base_type_id);
         bool nonWritable = msl.has_decoration(r.id, spv::DecorationNonWritable);
         bool nonReadable = msl.has_decoration(r.id, spv::DecorationNonReadable);
@@ -2182,6 +2864,7 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     // SPIRV-Cross phát `device atomic_uint* name` với buffer binding riêng.
     // Reflection atomicSlots: slot = buffer SPIRV-Cross cấp. Đọc binding
     // decoration glslang autoMap đã gán; offset layout(offset=M) scan source.
+    const std::string cleanText = StripCommentsAndStrings(text);
     int atomicOrdinal = 0;
     for (auto& r : res.atomic_counters) {
         auto ael = explicitLocs.find(r.name);
@@ -2190,28 +2873,39 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
                           : 0; // GL default atomic counter binding = 0
         int offset = 0;
         {
-            size_t p = text.find(r.name);
-            if (p != std::string::npos) {
-                size_t lp = text.rfind("layout", p);
-                if (lp != std::string::npos) {
-                    size_t le = text.find(')', lp);
-                    if (le != std::string::npos && le < p) {
-                        std::string lb = text.substr(lp, le - lp);
-                        size_t op = lb.find("offset");
-                        if (op != std::string::npos) {
-                            size_t rp = op + 6;
-                            while (rp < lb.size() && std::isspace((unsigned char)lb[rp])) ++rp;
-                            if (rp < lb.size() && lb[rp] == '=') {
-                                ++rp;
-                                int v = 0; bool any = false;
-                                while (rp < lb.size() && std::isdigit((unsigned char)lb[rp])) {
-                                    v = v * 10 + (lb[rp] - '0'); ++rp; any = true;
-                                }
-                                if (any) offset = v;
-                            }
+            // Vị trí KHAI BÁO thật trên bản đã strip comment: occurrence của
+            // tên nằm trong cùng câu lệnh với layout(...) chứa offset= (không
+            // có ';' ở giữa) — tránh bắt layout của khai báo trước hoặc
+            // tên trong comment.
+            size_t p = 0;
+            while ((p = cleanText.find(r.name, p)) != std::string::npos) {
+                size_t after = p + r.name.size();
+                bool leftOk = p == 0 || !IsIdentChar(cleanText[p - 1], false);
+                bool rightOk = after >= cleanText.size() ||
+                               !IsIdentChar(cleanText[after], false);
+                if (!leftOk || !rightOk) { p = after; continue; }
+                size_t lp = cleanText.rfind("layout", p);
+                if (lp == std::string::npos) break;
+                size_t le = cleanText.find(')', lp);
+                if (le == std::string::npos || le >= p) { p = after; continue; }
+                // Giữa ')' đóng layout và tên phải cùng một câu lệnh.
+                size_t semi = cleanText.find(';', le);
+                if (semi != std::string::npos && semi < p) { p = after; continue; }
+                std::string lb = cleanText.substr(lp, le - lp);
+                size_t op = lb.find("offset");
+                if (op != std::string::npos && WordAt(lb, op, "offset")) {
+                    size_t rp = op + 6;
+                    while (rp < lb.size() && std::isspace((unsigned char)lb[rp])) ++rp;
+                    if (rp < lb.size() && lb[rp] == '=') {
+                        ++rp;
+                        int v = 0; bool any = false;
+                        while (rp < lb.size() && std::isdigit((unsigned char)lb[rp])) {
+                            v = v * 10 + (lb[rp] - '0'); ++rp; any = true;
                         }
+                        if (any) offset = v;
                     }
                 }
+                break;
             }
         }
         GLSLVar ac;
@@ -2219,7 +2913,13 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         ac.isAtomicCounter = true;
         ac.atomicBinding = binding;
         ac.atomicOffset = offset;
-        ac.mslBufferSlot = nextAtomicSlot + atomicOrdinal++;
+        // Slot thật do vòng compile đã cấp (đã bỏ qua reserved/tess) —
+        // không tự suy lại từ nextAtomicSlot vì công thức đó sai khi có
+        // slot bị bỏ qua.
+        ac.mslBufferSlot = (atomicOrdinal < (int)atomicAssignedSlots.size())
+                               ? atomicAssignedSlots[atomicOrdinal]
+                               : -1;
+        ++atomicOrdinal;
         ac.glslType = "atomic_uint";
         ac.mslType = "device atomic_uint*";
         out->atomicCounters.push_back(std::move(ac));
@@ -2234,14 +2934,31 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         for (auto& ac : out->atomicCounters) {
             atomicParams += ",\n    device atomic_uint& " + ac.name +
                             " [[buffer(" + std::to_string(ac.mslBufferSlot) + ")]]";
-            const std::string bad = "(thread atomic_uint*)&" + ac.name;
-            size_t q = 0;
-            while ((q = out->msl.find(bad, q)) != std::string::npos) {
-                out->msl.replace(q, bad.size(), "(&" + ac.name + ")");
-                q += ac.name.size() + 3;
-            }
             out->atomicSlots.push_back(
                 {ac.name, ac.atomicBinding, ac.atomicOffset, ac.mslBufferSlot});
+        }
+        // Thay cast `(thread atomic_uint*)&<name>` theo tên DÀI TRƯỚC và chỉ
+        // khi ký tự ngay sau tên là non-identifier — nếu không, `&ac` sẽ phá
+        // `&ac2` (ac là tiền tố của ac2).
+        std::vector<size_t> order(out->atomicCounters.size());
+        for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+        std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+            return out->atomicCounters[a].name.size() >
+                   out->atomicCounters[b].name.size();
+        });
+        for (size_t oi : order) {
+            const std::string& nm = out->atomicCounters[oi].name;
+            const std::string bad = "(thread atomic_uint*)&" + nm;
+            size_t q = 0;
+            while ((q = out->msl.find(bad, q)) != std::string::npos) {
+                size_t e = q + bad.size();
+                if (e < out->msl.size() && IsIdentChar(out->msl[e], false)) {
+                    q = e;
+                    continue;
+                }
+                out->msl.replace(q, bad.size(), "(&" + nm + ")");
+                q += nm.size() + 3;
+            }
         }
         const std::string anchor = "constant TGLMTUniforms& tglmt_u [[buffer(16)]]";
         size_t ap = out->msl.find(anchor);
@@ -2278,14 +2995,37 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
 }
 
 bool ConvertGLSLtoMSLSpirv(const std::string& glsl, uint32_t stage, GLSLConvertResult* out,
-                           std::string* error) {
-    return ConvertImpl(glsl, stage, nullptr, nullptr, out, error);
+                           std::string* error,
+                           const std::vector<std::pair<uint32_t, uint32_t>>* specValues) {
+    // SPIRV-Cross ném exception khi SPIR-V/MSL không hợp lệ — chặn ở ranh
+    // giới này, không để exception bay qua C ABI/caller.
+    try {
+        return ConvertImpl(glsl, stage, nullptr, nullptr, specValues, out, error);
+    } catch (const std::exception& e) {
+        if (out) out->ok = false;
+        if (error) *error = std::string("SPIRV-Cross: ") + e.what();
+        return false;
+    } catch (...) {
+        if (out) out->ok = false;
+        if (error) *error = "SPIRV-Cross: exception không xác định";
+        return false;
+    }
 }
 
 bool ReemitMSLFromSpirv(const std::string& glsl, const std::vector<uint32_t>& spirv,
                         uint32_t stage, const GLSLConvertResult& finalLocs,
                         GLSLConvertResult* out, std::string* error) {
-    return ConvertImpl(glsl, stage, &spirv, &finalLocs, out, error);
+    try {
+        return ConvertImpl(glsl, stage, &spirv, &finalLocs, nullptr, out, error);
+    } catch (const std::exception& e) {
+        if (out) out->ok = false;
+        if (error) *error = std::string("SPIRV-Cross: ") + e.what();
+        return false;
+    } catch (...) {
+        if (out) out->ok = false;
+        if (error) *error = "SPIRV-Cross: exception không xác định";
+        return false;
+    }
 }
 
 } // namespace tglmt

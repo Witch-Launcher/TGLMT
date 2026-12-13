@@ -19,7 +19,7 @@ static GLuint Make(){
  GLuint p=glCreateProgram();glAttachShader(p,v);glAttachShader(p,f);glLinkProgram(p);return p; }
 int main(){
  Context ctx("apple"); Context::MakeCurrent(&ctx);
- if(ctx.device->isNull()){printf("test_legacy_mip_apple SKIP: no MTL device\n");return 0;}
+ if(ctx.device->isNull()){printf("test_legacy_mip_apple SKIP: no MTL device\n");return 77;}
  while(glGetError()!=GL_NO_ERROR){}
  std::vector<unsigned char> red(8*8*4), green(4*4*4);
  for(size_t i=0;i<red.size();i+=4){red[i]=255;red[i+3]=255;}

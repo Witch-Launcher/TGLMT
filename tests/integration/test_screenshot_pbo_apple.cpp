@@ -20,7 +20,7 @@ static const char* kFS =
 int main() {
     tglmt::Context ctx("apple");
     tglmt::Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_screenshot_pbo SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_screenshot_pbo SKIP: no MTL device\n"); return 77; }
     using namespace tglmt::gl;
 
     const int W = 256, H = 128;

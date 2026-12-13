@@ -52,11 +52,13 @@ int main() {
     glGenBuffers(1, &src);
     glGenBuffers(1, &dst);
     glBindBuffer(0x8892 /*ARRAY_BUFFER*/, src);
-    glBufferData(0x8892, 256, nullptr, 0x88E4 /*DYNAMIC_DRAW*/);
+    glBufferData(0x8892, 256, nullptr, 0x88E4 /*GL_STATIC_DRAW (bản cũ ghi DYNAMIC_DRAW=0x88E8)*/);
     glBindBuffer(0x8F36 /*GL_COPY_READ_BUFFER*/, src);
     glBindBuffer(0x8F37 /*GL_COPY_WRITE_BUFFER*/, dst);
     glBufferData(0x8F37, 256, nullptr, 0x88E4);
-    glCopyBufferSubData(0x8F36, 0x8F37, 0, 0, 64); // không crash = path chạy
+    while (glGetError() != 0) {}
+    glCopyBufferSubData(0x8F36, 0x8F37, 0, 0, 64);
+    Check(glGetError() == 0, "glCopyBufferSubData không lỗi");
 
     // GL_ARB_map_buffer_range: glMapBufferRange + flush.
     glBindBuffer(0x8892, src);
@@ -82,7 +84,11 @@ int main() {
     GLuint smp = 0;
     glGenSamplers(1, &smp);
     glBindSampler(0, smp);
-    glSamplerParameteri(smp, 0x2801 /*TEXTURE_MAG_FILTER*/, 0x2601 /*LINEAR*/);
+    // 0x2801 là GL_TEXTURE_MIN_FILTER theo registry (MAG_FILTER=0x2800) —
+    // bản cũ gắn nhãn sai; LINEAR hợp lệ cho cả hai. Đọc lại để chốt trị.
+    glSamplerParameteri(smp, 0x2801 /*GL_TEXTURE_MIN_FILTER*/, 0x2601 /*LINEAR*/);
+    { GLint fv = 0; glGetSamplerParameteriv(smp, 0x2801, &fv);
+      Check(fv == 0x2601, "GL_TEXTURE_MIN_FILTER đọc lại = LINEAR"); }
     glBindSampler(0, 0);
 
     // GL_OES_element_index_uint: UNSIGNED_INT index type được handle.
@@ -92,8 +98,9 @@ int main() {
     glGenBuffers(1, &idx);
     glBindBuffer(0x8893 /*ELEMENT_ARRAY_BUFFER*/, idx);
     glBufferData(0x8893, 12, nullptr, 0x88E4);
+    while (glGetError() != 0) {}
     glDrawElements(0x0004 /*TRIANGLES*/, 3, 0x1405 /*UNSIGNED_INT*/, nullptr);
-    // Không crash = type accepted (Null backend).
+    Check(glGetError() == 0, "glDrawElements UNSIGNED_INT không lỗi (type accepted)");
 
     // GL_ARB_draw_indirect: glDrawArraysIndirect đọc indirect buffer.
     glBindVertexArray(0);

@@ -32,6 +32,10 @@ int main() {
     std::vector<std::string> msl, log;
     std::vector<bool> convOk, metalOk;
     int bad = GLSLProbeRunAll(all, msl, convOk, metalOk, log);
+    if (bad < 0) {
+        printf("\n==== GLSL: thiếu Metal toolchain — metal-compile KHÔNG được kiểm chứng ====\n");
+        return 2;
+    }
 
     int ok = 0, na = 0;
     std::string curGroup;

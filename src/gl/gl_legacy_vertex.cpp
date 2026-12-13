@@ -73,7 +73,7 @@ static void LegacyActiveTexture(GLenum target) {
 static bool LegacyMultiTexCoordUnit(GLenum target, GLuint& unit) {
     Context& c = Context::Current();
     if (target < kLegacyTexture0 || target > kLegacyTexture0 + 7) {
-        c.errors.Record(0x0501);
+        c.errors.Record(0x0500); // INVALID_ENUM (target không phải TEXTUREi)
         return false;
     }
     unit = (GLuint)(target - kLegacyTexture0);
@@ -104,7 +104,7 @@ void glBegin(GLenum mode) {
     Context& c = Context::Current();
     // Nested glBegin ⇒ INVALID_OPERATION (spec GL 1.4 §2.6).
     if (c.legacy.inBeginEnd) { c.errors.Record(0x0502); return; }
-    if (!ValidBeginMode(mode)) { c.errors.Record(0x0501); return; }  // INVALID_VALUE
+    if (!ValidBeginMode(mode)) { c.errors.Record(0x0500); return; }  // INVALID_ENUM (mode lạ)
     c.legacy.inBeginEnd = true;
     c.legacy.beginMode = mode;
     c.legacy.ResetImmediate();

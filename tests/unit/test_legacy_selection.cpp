@@ -42,7 +42,7 @@ TGLMTContext* CompatCtx() {
 
 // Độ sâu tối đa của name stack = GL_MAX_NAME_STACK_DEPTH (0x0D37) mà
 // glGetIntegerv trả về (src/gl/gl_get.cpp:257 → 32).
-constexpr size_t kNameStackMax = 32;
+constexpr size_t kNameStackMax = 64; // khớp GL_MAX_NAME_STACK_DEPTH
 
 }  // namespace
 
@@ -213,12 +213,19 @@ static void TestNameStack() {
 
     const auto& st = c.legacy.selection;
 
-    // glInitNames: stack = {0}, current name = 0.
+    // Ngoài GL_SELECT các lệnh name-stack bị bỏ qua lặng (spec §5.2).
+    glPushName(42);
+    TGLMT_CHECK(glGetError() == GL_NO_ERROR, "glPushName ngoài SELECT: bỏ qua, không lỗi");
+    TGLMT_CHECK(st.nameStack.empty(), "glPushName ngoài SELECT không đẩy gì");
+
+    // Vào SELECT: stack luôn rỗng khi vào (§5.2), InitNames cũng đưa về rỗng.
+    GLuint selbuf[64] = {0};
+    glSelectBuffer(64, selbuf);
+    glRenderMode(GL_SELECT);
+    TGLMT_CHECK(glGetError() == GL_NO_ERROR, "vào selection mode hợp lệ");
     glInitNames();
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "glInitNames không sinh lỗi");
-    TGLMT_CHECK(st.nameStack.size() == 1, "sau glInitNames stack có 1 phần tử");
-    TGLMT_CHECK(st.nameStack.size() == 1 && st.nameStack[0] == 0,
-                "phần tử khởi tạo của name stack = 0");
+    TGLMT_CHECK(st.nameStack.empty(), "sau glInitNames stack rỗng [spec §5.2]");
     TGLMT_CHECK(st.currentName == 0, "current name sau glInitNames = 0");
 
     // Push 3 rồi 4.
@@ -226,66 +233,62 @@ static void TestNameStack() {
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "glPushName(3) hợp lệ");
     glPushName(4);
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "glPushName(4) hợp lệ");
-    TGLMT_CHECK(st.nameStack.size() == 3, "stack có 3 phần tử sau 2 lần push");
-    TGLMT_CHECK(st.nameStack[1] == 3 && st.nameStack[2] == 4,
+    TGLMT_CHECK(st.nameStack.size() == 2, "stack có 2 phần tử sau 2 lần push");
+    TGLMT_CHECK(st.nameStack[0] == 3 && st.nameStack[1] == 4,
                 "stack chứa 3 rồi 4 (đáy trước)");
     TGLMT_CHECK(st.currentName == 4, "current name = 4 (đỉnh stack)");
 
-    // Pop ⇒ còn 3 ở đỉnh.
+    // Pop ⇒ còn 3 ở đỉnh; pop nốt ⇒ rỗng.
     glPopName();
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "glPopName hợp lệ");
-    TGLMT_CHECK(st.nameStack.size() == 2, "stack còn 2 phần tử sau pop");
-    TGLMT_CHECK(st.nameStack.back() == 3, "đỉnh stack sau pop = 3");
-
-    // Pop hết về phần tử khởi tạo ⇒ lần pop kế tiếp là INVALID_OPERATION.
+    TGLMT_CHECK(st.nameStack.size() == 1 && st.nameStack.back() == 3,
+                "đỉnh stack sau pop = 3");
     glPopName();
-    TGLMT_CHECK(glGetError() == GL_NO_ERROR, "pop phần tử thứ 2 hợp lệ");
-    TGLMT_CHECK(st.nameStack.size() == 1, "chỉ còn phần tử khởi tạo");
+    TGLMT_CHECK(glGetError() == GL_NO_ERROR && st.nameStack.empty(),
+                "pop phần tử cuối ⇒ stack rỗng, không lỗi");
+
+    // Pop khi rỗng ⇒ GL_STACK_UNDERFLOW, stack không đổi.
     DrainErrors();
     glPopName();
+    TGLMT_CHECK(glGetError() == GL_STACK_UNDERFLOW,
+                "pop khi rỗng ⇒ GL_STACK_UNDERFLOW [spec §5.2]");
+    TGLMT_CHECK(st.nameStack.empty(), "stack không bị thay đổi khi lỗi");
+
+    // LoadName khi rỗng ⇒ GL_INVALID_OPERATION (spec §5.2).
+    DrainErrors();
+    glLoadName(7);
     TGLMT_CHECK(glGetError() == GL_INVALID_OPERATION,
-                "pop khi chỉ còn phần tử khởi tạo ⇒ GL_INVALID_OPERATION [spec §5.2]");
-    TGLMT_CHECK(st.nameStack.size() == 1, "stack không bị thay đổi khi lỗi");
+                "glLoadName khi rỗng ⇒ GL_INVALID_OPERATION [spec §5.2]");
+    TGLMT_CHECK(st.nameStack.empty(), "stack không bị thay đổi khi lỗi");
 
-    // LoadName thay phần tử đỉnh.
-    DrainErrors();
+    // Giá trị name không bị giới hạn bởi độ sâu (kể cả rất lớn).
+    glPushName(100000);
+    TGLMT_CHECK(glGetError() == GL_NO_ERROR, "glPushName(100000) hợp lệ (name tùy ý)");
     glLoadName(7);
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "glLoadName(7) hợp lệ");
     TGLMT_CHECK(st.nameStack.back() == 7, "đỉnh stack = 7 sau glLoadName");
     TGLMT_CHECK(st.currentName == 7, "current name = 7 sau glLoadName");
 
-    // name vượt GL_MAX_NAME_STACK_DEPTH ⇒ INVALID_VALUE.
-    DrainErrors();
-    glLoadName((GLuint)(kNameStackMax + 1));
-    TGLMT_CHECK(glGetError() == GL_INVALID_VALUE,
-                "glLoadName vượt GL_MAX_NAME_STACK_DEPTH ⇒ GL_INVALID_VALUE [spec §5.2]");
-    TGLMT_CHECK(st.nameStack.back() == 7, "đỉnh stack không đổi khi INVALID_VALUE");
-
-    DrainErrors();
-    glPushName((GLuint)(kNameStackMax + 1));
-    TGLMT_CHECK(glGetError() == GL_INVALID_VALUE,
-                "glPushName vượt GL_MAX_NAME_STACK_DEPTH ⇒ GL_INVALID_VALUE [spec §5.2]");
-
-    // Push vượt độ sâu stack ⇒ INVALID_VALUE.
+    // Đẩy tới độ sâu tối đa được quảng cáo (64) ⇒ không lỗi; thêm 1 ⇒ STACK_OVERFLOW.
     glInitNames();
-    for (size_t i = 0; i + 1 < kNameStackMax; ++i) glPushName((GLuint)(i + 1));
+    for (size_t i = 0; i < kNameStackMax; ++i) glPushName((GLuint)(i + 1));
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "push tới giới hạn độ sâu không lỗi");
-    TGLMT_CHECK(st.nameStack.size() == kNameStackMax,
-                "stack đầy (32 phần tử)");
+    TGLMT_CHECK(st.nameStack.size() == kNameStackMax, "stack đầy (64 phần tử)");
     DrainErrors();
     glPushName(1);
-    TGLMT_CHECK(glGetError() == GL_INVALID_VALUE,
-                "push khi stack đầy ⇒ GL_INVALID_VALUE [spec §5.2]");
+    TGLMT_CHECK(glGetError() == GL_STACK_OVERFLOW,
+                "push khi stack đầy ⇒ GL_STACK_OVERFLOW [spec §5.2]");
     TGLMT_CHECK(st.nameStack.size() == kNameStackMax, "stack không đổi khi đầy");
 
     // RenderMode xoá name stack (spec §5.2: "The name stack is cleared ...
     // whenever RenderMode is called").
     glInitNames();
     glPushName(9);
-    TGLMT_CHECK(st.nameStack.size() == 2, "stack = {0,9} trước khi đổi mode");
-    glRenderMode(GL_SELECT);
-    TGLMT_CHECK(st.nameStack.size() == 1 && st.nameStack[0] == 0,
-                "glRenderMode xoá name stack về {0} [spec §5.2]");
+    TGLMT_CHECK(st.nameStack.size() == 1 && st.nameStack[0] == 9,
+                "stack = {9} trước khi đổi mode");
+    glRenderMode(GL_RENDER);
+    TGLMT_CHECK(st.nameStack.empty(),
+                "glRenderMode xoá name stack về rỗng [spec §5.2]");
 }
 
 // ---------------------------------------------------------------------------
@@ -348,6 +351,8 @@ static void TestSelectionHitRecord() {
     glSelectBuffer(64, sel);
     glRenderMode(GL_SELECT);
     TGLMT_CHECK(glGetError() == GL_NO_ERROR, "vào selection mode hợp lệ");
+    glInitNames();
+    glPushName(0); // stack = {0}: hit record ghi 1 name
 
     // Viewport 64×64, tam giác ở z = -0.5 (trong clip volume).
     glViewport(0, 0, 64, 64);
@@ -444,7 +449,11 @@ static void TestNameStackInBeginEnd() {
     Context& c = Context::Current();
     DrainErrors();
 
+    GLuint selbuf2[16] = {0};
+    glSelectBuffer(16, selbuf2);
+    glRenderMode(GL_SELECT);
     glInitNames();
+    glPushName(2);
     const size_t depthBefore = c.legacy.selection.nameStack.size();
 
     glBegin(GL_TRIANGLES);

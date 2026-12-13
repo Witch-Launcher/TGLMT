@@ -85,6 +85,12 @@ inline bool VersionGateAllows(int entryIndex, int versionSlot, GlProfile profile
 // lời gọi). Cài ở src/core/VersionGate.cpp.
 bool GateCheck(int entryIndex);
 
+// Entry point lõi (tên "glXxx") có tồn tại trong context hiện tại theo
+// (version, profile) không? Không ghi lỗi. Dùng cho alias-guard của extension
+// đã lên core (vd glSampleCoverageARB: GL_ARB_multisample không nằm trong
+// danh sách advertise ở Core 4.6 nhưng glSampleCoverage là core từ GL 1.3).
+bool CoreFnAvailable(const char* fn);
+
 // Bảng tra địa chỉ hàm C ABI cho getProcAddress (sinh ở gl_c_exports.cpp).
 struct TglmtProcEntry {
     const char* name;

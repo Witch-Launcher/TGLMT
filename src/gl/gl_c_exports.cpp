@@ -8,6 +8,7 @@
 #include "tglmt/gl_legacy.h"
 #include "tglmt/GlProfile.h"
 #include "tglmt/VersionGate.h"
+#include "tglmt/Context.h"
 using namespace tglmt;
 namespace tglmt { namespace gl {
 void glGetPointerv(GLenum p, void** v);
@@ -20,6 +21,8 @@ void glActiveProgramEXT(GLuint a0);
 void glActiveShaderProgramEXT(GLuint a0, GLuint a1);
 void glActiveStencilFaceEXT(GLenum a0);
 void glActiveTextureARB(GLenum a0);
+GLboolean glAreTexturesResidentEXT(GLsizei a0, const GLuint * a1, GLboolean * a2);
+void glArrayElementEXT(GLint a0);
 void glAttachObjectARB(GLuint a0, GLuint a1);
 void glBeginConditionalRenderNV(GLuint a0, GLenum a1);
 void glBeginPerfMonitorAMD(GLuint monitor);
@@ -91,6 +94,7 @@ void glClearNamedBufferDataEXT(GLuint a0, GLenum a1, GLenum a2, GLenum a3, const
 void glClearNamedBufferSubDataEXT(GLuint a0, GLenum a1, GLsizeiptr a2, GLsizeiptr a3, GLenum a4, GLenum a5, const void * a6);
 void glClearTexImageEXT(GLuint a0, GLint a1, GLenum a2, GLenum a3, const void * a4);
 void glClearTexSubImageEXT(GLuint a0, GLint a1, GLint a2, GLint a3, GLint a4, GLsizei a5, GLsizei a6, GLsizei a7, GLenum a8, GLenum a9, const void * a10);
+void glClientActiveTextureARB(GLenum a0);
 void glClientAttribDefaultEXT(GLbitfield mask);
 GLenum glClientWaitSyncAPPLE(GLsync a0, GLbitfield a1, GLuint64 a2);
 void glClipControlEXT(GLenum a0, GLenum a1);
@@ -289,6 +293,11 @@ void glFlushMappedBufferRangeAPPLE(GLenum a0, GLintptr a1, GLsizeiptr a2);
 void glFlushMappedBufferRangeEXT(GLenum a0, GLintptr a1, GLsizeiptr a2);
 void glFlushMappedNamedBufferRangeEXT(GLuint a0, GLintptr a1, GLsizeiptr a2);
 void glFogCoordFormatNV(GLenum type, GLsizei stride);
+void glFogCoordPointerEXT(GLenum a0, GLsizei a1, const void * a2);
+void glFogCoorddEXT(GLdouble a0);
+void glFogCoorddvEXT(const GLdouble * a0);
+void glFogCoordfEXT(GLfloat a0);
+void glFogCoordfvEXT(const GLfloat * a0);
 void glFragmentCoverageColorNV(GLuint r, GLuint g, GLuint b);
 void glFramebufferDrawBufferEXT(GLuint framebuffer, GLenum mode);
 void glFramebufferDrawBuffersEXT(GLuint framebuffer, GLsizei n, const GLenum* bufs);
@@ -484,6 +493,8 @@ void glGetShadingRateImagePaletteNV(GLuint viewport, GLuint entry, GLenum* rate)
 void glGetShadingRateSampleLocationivNV(GLenum rate, GLuint samples, GLuint index, GLint* location);
 GLushort glGetStageIndexNV(GLenum shadertype);
 void glGetSyncivAPPLE(GLsync a0, GLenum a1, GLsizei a2, GLsizei * a3, GLint * a4);
+void glGetTexGenfvOES(GLenum a0, GLenum a1, GLfloat * a2);
+void glGetTexGenivOES(GLenum a0, GLenum a1, GLint * a2);
 void glGetTexParameterIivEXT(GLenum a0, GLenum a1, GLint * a2);
 void glGetTexParameterIivOES(GLenum a0, GLenum a1, GLint * a2);
 void glGetTexParameterIuivEXT(GLenum a0, GLenum a1, GLuint * a2);
@@ -589,6 +600,8 @@ GLboolean glIsVertexArrayOES(GLuint a0);
 void glLabelObjectEXT(GLenum a0, GLuint a1, GLsizei a2, const GLchar * a3);
 void glLinkProgramARB(GLuint a0);
 void glListDrawCommandsStatesClientNV(GLuint list, GLuint segment, const void** indirects, const GLsizei* sizes, const GLuint* states, const GLuint* fbos, GLuint count);
+void glLoadTransposeMatrixdARB(const GLdouble * a0);
+void glLoadTransposeMatrixfARB(const GLfloat * a0);
 void glMakeBufferNonResidentNV(GLenum target);
 void glMakeBufferResidentNV(GLenum target, GLenum access);
 void glMakeImageHandleNonResidentARB(GLuint64 handle);
@@ -637,6 +650,8 @@ void glMemoryBarrierEXT(GLbitfield a0);
 void glMinSampleShadingARB(GLfloat a0);
 void glMinSampleShadingOES(GLfloat a0);
 void glMinmax(GLenum target, GLenum internalformat, GLboolean sink);
+void glMultTransposeMatrixdARB(const GLdouble * a0);
+void glMultTransposeMatrixfARB(const GLfloat * a0);
 void glMultiDrawArraysEXT(GLenum a0, const GLint * a1, const GLsizei * a2, GLsizei a3);
 void glMultiDrawArraysIndirectAMD(GLenum a0, const void * a1, GLsizei a2, GLsizei a3);
 void glMultiDrawArraysIndirectCountARB(GLenum a0, const void * a1, GLintptr a2, GLsizei a3, GLsizei a4);
@@ -647,6 +662,38 @@ void glMultiDrawElementsIndirectAMD(GLenum a0, GLenum a1, const void * a2, GLsiz
 void glMultiDrawElementsIndirectCountARB(GLenum a0, GLenum a1, const void * a2, GLintptr a3, GLsizei a4, GLsizei a5);
 void glMultiDrawElementsIndirectEXT(GLenum a0, GLenum a1, const void * a2, GLsizei a3, GLsizei a4);
 void glMultiTexBufferEXT(GLenum texunit, GLenum target, GLenum internalformat, GLuint buffer);
+void glMultiTexCoord1dARB(GLenum a0, GLdouble a1);
+void glMultiTexCoord1dvARB(GLenum a0, const GLdouble * a1);
+void glMultiTexCoord1fARB(GLenum a0, GLfloat a1);
+void glMultiTexCoord1fvARB(GLenum a0, const GLfloat * a1);
+void glMultiTexCoord1iARB(GLenum a0, GLint a1);
+void glMultiTexCoord1ivARB(GLenum a0, const GLint * a1);
+void glMultiTexCoord1sARB(GLenum a0, GLshort a1);
+void glMultiTexCoord1svARB(GLenum a0, const GLshort * a1);
+void glMultiTexCoord2dARB(GLenum a0, GLdouble a1, GLdouble a2);
+void glMultiTexCoord2dvARB(GLenum a0, const GLdouble * a1);
+void glMultiTexCoord2fARB(GLenum a0, GLfloat a1, GLfloat a2);
+void glMultiTexCoord2fvARB(GLenum a0, const GLfloat * a1);
+void glMultiTexCoord2iARB(GLenum a0, GLint a1, GLint a2);
+void glMultiTexCoord2ivARB(GLenum a0, const GLint * a1);
+void glMultiTexCoord2sARB(GLenum a0, GLshort a1, GLshort a2);
+void glMultiTexCoord2svARB(GLenum a0, const GLshort * a1);
+void glMultiTexCoord3dARB(GLenum a0, GLdouble a1, GLdouble a2, GLdouble a3);
+void glMultiTexCoord3dvARB(GLenum a0, const GLdouble * a1);
+void glMultiTexCoord3fARB(GLenum a0, GLfloat a1, GLfloat a2, GLfloat a3);
+void glMultiTexCoord3fvARB(GLenum a0, const GLfloat * a1);
+void glMultiTexCoord3iARB(GLenum a0, GLint a1, GLint a2, GLint a3);
+void glMultiTexCoord3ivARB(GLenum a0, const GLint * a1);
+void glMultiTexCoord3sARB(GLenum a0, GLshort a1, GLshort a2, GLshort a3);
+void glMultiTexCoord3svARB(GLenum a0, const GLshort * a1);
+void glMultiTexCoord4dARB(GLenum a0, GLdouble a1, GLdouble a2, GLdouble a3, GLdouble a4);
+void glMultiTexCoord4dvARB(GLenum a0, const GLdouble * a1);
+void glMultiTexCoord4fARB(GLenum a0, GLfloat a1, GLfloat a2, GLfloat a3, GLfloat a4);
+void glMultiTexCoord4fvARB(GLenum a0, const GLfloat * a1);
+void glMultiTexCoord4iARB(GLenum a0, GLint a1, GLint a2, GLint a3, GLint a4);
+void glMultiTexCoord4ivARB(GLenum a0, const GLint * a1);
+void glMultiTexCoord4sARB(GLenum a0, GLshort a1, GLshort a2, GLshort a3, GLshort a4);
+void glMultiTexCoord4svARB(GLenum a0, const GLshort * a1);
 void glMultiTexCoordPointerEXT(GLenum texunit, GLint size, GLenum type, GLsizei stride, const void* pointer);
 void glMultiTexEnvfEXT(GLenum texunit, GLenum target, GLenum pname, GLfloat param);
 void glMultiTexEnvfvEXT(GLenum texunit, GLenum target, GLenum pname, const GLfloat* params);
@@ -866,7 +913,24 @@ void glScissorIndexedNV(GLuint a0, GLint a1, GLint a2, GLsizei a3, GLsizei a4);
 void glScissorIndexedOES(GLuint a0, GLint a1, GLint a2, GLsizei a3, GLsizei a4);
 void glScissorIndexedvNV(GLuint a0, const GLint * a1);
 void glScissorIndexedvOES(GLuint a0, const GLint * a1);
+void glSecondaryColor3bEXT(GLbyte a0, GLbyte a1, GLbyte a2);
+void glSecondaryColor3bvEXT(const GLbyte * a0);
+void glSecondaryColor3dEXT(GLdouble a0, GLdouble a1, GLdouble a2);
+void glSecondaryColor3dvEXT(const GLdouble * a0);
+void glSecondaryColor3fEXT(GLfloat a0, GLfloat a1, GLfloat a2);
+void glSecondaryColor3fvEXT(const GLfloat * a0);
+void glSecondaryColor3iEXT(GLint a0, GLint a1, GLint a2);
+void glSecondaryColor3ivEXT(const GLint * a0);
+void glSecondaryColor3sEXT(GLshort a0, GLshort a1, GLshort a2);
+void glSecondaryColor3svEXT(const GLshort * a0);
+void glSecondaryColor3ubEXT(GLubyte a0, GLubyte a1, GLubyte a2);
+void glSecondaryColor3ubvEXT(const GLubyte * a0);
+void glSecondaryColor3uiEXT(GLuint a0, GLuint a1, GLuint a2);
+void glSecondaryColor3uivEXT(const GLuint * a0);
+void glSecondaryColor3usEXT(GLushort a0, GLushort a1, GLushort a2);
+void glSecondaryColor3usvEXT(const GLushort * a0);
 void glSecondaryColorFormatNV(GLint size, GLenum type, GLsizei stride);
+void glSecondaryColorPointerEXT(GLint a0, GLenum a1, GLsizei a2, const void * a3);
 void glSelectPerfMonitorCountersAMD(GLuint monitor, GLboolean enable, GLuint group, GLint numCounters, GLuint* counterList);
 void glSeparableFilter2D(GLenum target, GLenum internalformat, GLsizei width, GLsizei height, GLenum format, GLenum type, const void* row, const void* column);
 void glShaderSourceARB(GLuint a0, GLsizei a1, const GLchar ** a2, const GLint * a3);
@@ -895,6 +959,10 @@ void glTexBufferOES(GLenum a0, GLenum a1, GLuint a2);
 void glTexBufferRangeEXT(GLenum a0, GLenum a1, GLuint a2, GLintptr a3, GLsizeiptr a4);
 void glTexBufferRangeOES(GLenum a0, GLenum a1, GLuint a2, GLintptr a3, GLsizeiptr a4);
 void glTexCoordFormatNV(GLint size, GLenum type, GLsizei stride);
+void glTexGenfOES(GLenum a0, GLenum a1, GLfloat a2);
+void glTexGenfvOES(GLenum a0, GLenum a1, const GLfloat * a2);
+void glTexGeniOES(GLenum a0, GLenum a1, GLint a2);
+void glTexGenivOES(GLenum a0, GLenum a1, const GLint * a2);
 void glTexPageCommitmentARB(GLenum target, GLint level, GLint xoffset, GLint yoffset,
         GLint zoffset, GLsizei width, GLsizei height, GLsizei depth, GLboolean commit);
 void glTexParameterIivEXT(GLenum a0, GLenum a1, const GLint * a2);
@@ -1155,6 +1223,38 @@ void glViewportPositionWScaleNV(GLuint index, GLfloat xcoeff, GLfloat ycoeff);
 void glViewportSwizzleNV(GLuint index, GLenum swizzlex, GLenum swizzley, GLenum swizzlez, GLenum swizzlew);
 void glWaitSyncAPPLE(GLsync a0, GLbitfield a1, GLuint64 a2);
 void glWeightPathsNV(GLuint resultPath, GLsizei numPaths, const GLuint* paths, const GLfloat* weights);
+void glWindowPos2dARB(GLdouble a0, GLdouble a1);
+void glWindowPos2dMESA(GLdouble a0, GLdouble a1);
+void glWindowPos2dvARB(const GLdouble * a0);
+void glWindowPos2dvMESA(const GLdouble * a0);
+void glWindowPos2fARB(GLfloat a0, GLfloat a1);
+void glWindowPos2fMESA(GLfloat a0, GLfloat a1);
+void glWindowPos2fvARB(const GLfloat * a0);
+void glWindowPos2fvMESA(const GLfloat * a0);
+void glWindowPos2iARB(GLint a0, GLint a1);
+void glWindowPos2iMESA(GLint a0, GLint a1);
+void glWindowPos2ivARB(const GLint * a0);
+void glWindowPos2ivMESA(const GLint * a0);
+void glWindowPos2sARB(GLshort a0, GLshort a1);
+void glWindowPos2sMESA(GLshort a0, GLshort a1);
+void glWindowPos2svARB(const GLshort * a0);
+void glWindowPos2svMESA(const GLshort * a0);
+void glWindowPos3dARB(GLdouble a0, GLdouble a1, GLdouble a2);
+void glWindowPos3dMESA(GLdouble a0, GLdouble a1, GLdouble a2);
+void glWindowPos3dvARB(const GLdouble * a0);
+void glWindowPos3dvMESA(const GLdouble * a0);
+void glWindowPos3fARB(GLfloat a0, GLfloat a1, GLfloat a2);
+void glWindowPos3fMESA(GLfloat a0, GLfloat a1, GLfloat a2);
+void glWindowPos3fvARB(const GLfloat * a0);
+void glWindowPos3fvMESA(const GLfloat * a0);
+void glWindowPos3iARB(GLint a0, GLint a1, GLint a2);
+void glWindowPos3iMESA(GLint a0, GLint a1, GLint a2);
+void glWindowPos3ivARB(const GLint * a0);
+void glWindowPos3ivMESA(const GLint * a0);
+void glWindowPos3sARB(GLshort a0, GLshort a1, GLshort a2);
+void glWindowPos3sMESA(GLshort a0, GLshort a1, GLshort a2);
+void glWindowPos3svARB(const GLshort * a0);
+void glWindowPos3svMESA(const GLshort * a0);
 void glWindowRectanglesEXT(GLenum mode, GLsizei count, const GLint* box);
 }
 
@@ -6402,9 +6502,10 @@ void glWindowPos3sv(const GLshort *v) {
     if (!tglmt::GateCheck(1047)) return;
     gl::glWindowPos3sv(v);
 }
-void glDepthRangeArrayfvNV(GLuint a, GLsizei b, const GLfloat* c_) {
+void glDepthRangeArrayfvNV(GLuint f, GLsizei n, const GLfloat* v) {
     GlProfileScope _gp(1048);
-    gl::glDepthRangeArrayfvNV(a, b, c_);
+    if (!tglmt::Context::CurrentPtr()) return;
+    gl::glDepthRangeArrayfvNV(f, n, v);
 }
 
 #ifdef __cplusplus
@@ -7475,7 +7576,9 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glActiveTextureARB", (void*)&glActiveTextureARB},
     {"glAlphaFunc", (void*)&glAlphaFunc},
     {"glAreTexturesResident", (void*)&glAreTexturesResident},
+    {"glAreTexturesResidentEXT", (void*)&glAreTexturesResidentEXT},
     {"glArrayElement", (void*)&glArrayElement},
+    {"glArrayElementEXT", (void*)&glArrayElementEXT},
     {"glAttachObjectARB", (void*)&glAttachObjectARB},
     {"glAttachShader", (void*)&glAttachShader},
     {"glBegin", (void*)&glBegin},
@@ -7617,6 +7720,7 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glClearTexSubImage", (void*)&glClearTexSubImage},
     {"glClearTexSubImageEXT", (void*)&glClearTexSubImageEXT},
     {"glClientActiveTexture", (void*)&glClientActiveTexture},
+    {"glClientActiveTextureARB", (void*)&glClientActiveTextureARB},
     {"glClientAttribDefaultEXT", (void*)&glClientAttribDefaultEXT},
     {"glClientWaitSync", (void*)&glClientWaitSync},
     {"glClientWaitSyncAPPLE", (void*)&glClientWaitSyncAPPLE},
@@ -7955,10 +8059,15 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glFlushMappedNamedBufferRangeEXT", (void*)&glFlushMappedNamedBufferRangeEXT},
     {"glFogCoordFormatNV", (void*)&glFogCoordFormatNV},
     {"glFogCoordPointer", (void*)&glFogCoordPointer},
+    {"glFogCoordPointerEXT", (void*)&glFogCoordPointerEXT},
     {"glFogCoordd", (void*)&glFogCoordd},
+    {"glFogCoorddEXT", (void*)&glFogCoorddEXT},
     {"glFogCoorddv", (void*)&glFogCoorddv},
+    {"glFogCoorddvEXT", (void*)&glFogCoorddvEXT},
     {"glFogCoordf", (void*)&glFogCoordf},
+    {"glFogCoordfEXT", (void*)&glFogCoordfEXT},
     {"glFogCoordfv", (void*)&glFogCoordfv},
+    {"glFogCoordfvEXT", (void*)&glFogCoordfvEXT},
     {"glFogf", (void*)&glFogf},
     {"glFogfv", (void*)&glFogfv},
     {"glFogi", (void*)&glFogi},
@@ -8273,7 +8382,9 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glGetTexEnviv", (void*)&glGetTexEnviv},
     {"glGetTexGendv", (void*)&glGetTexGendv},
     {"glGetTexGenfv", (void*)&glGetTexGenfv},
+    {"glGetTexGenfvOES", (void*)&glGetTexGenfvOES},
     {"glGetTexGeniv", (void*)&glGetTexGeniv},
+    {"glGetTexGenivOES", (void*)&glGetTexGenivOES},
     {"glGetTexImage", (void*)&glGetTexImage},
     {"glGetTexLevelParameterfv", (void*)&glGetTexLevelParameterfv},
     {"glGetTexLevelParameteriv", (void*)&glGetTexLevelParameteriv},
@@ -8489,7 +8600,9 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glLoadMatrixf", (void*)&glLoadMatrixf},
     {"glLoadName", (void*)&glLoadName},
     {"glLoadTransposeMatrixd", (void*)&glLoadTransposeMatrixd},
+    {"glLoadTransposeMatrixdARB", (void*)&glLoadTransposeMatrixdARB},
     {"glLoadTransposeMatrixf", (void*)&glLoadTransposeMatrixf},
+    {"glLoadTransposeMatrixfARB", (void*)&glLoadTransposeMatrixfARB},
     {"glLogicOp", (void*)&glLogicOp},
     {"glMakeBufferNonResidentNV", (void*)&glMakeBufferNonResidentNV},
     {"glMakeBufferResidentNV", (void*)&glMakeBufferResidentNV},
@@ -8562,7 +8675,9 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glMultMatrixd", (void*)&glMultMatrixd},
     {"glMultMatrixf", (void*)&glMultMatrixf},
     {"glMultTransposeMatrixd", (void*)&glMultTransposeMatrixd},
+    {"glMultTransposeMatrixdARB", (void*)&glMultTransposeMatrixdARB},
     {"glMultTransposeMatrixf", (void*)&glMultTransposeMatrixf},
+    {"glMultTransposeMatrixfARB", (void*)&glMultTransposeMatrixfARB},
     {"glMultiDrawArrays", (void*)&glMultiDrawArrays},
     {"glMultiDrawArraysEXT", (void*)&glMultiDrawArraysEXT},
     {"glMultiDrawArraysIndirect", (void*)&glMultiDrawArraysIndirect},
@@ -8581,37 +8696,69 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glMultiDrawElementsIndirectEXT", (void*)&glMultiDrawElementsIndirectEXT},
     {"glMultiTexBufferEXT", (void*)&glMultiTexBufferEXT},
     {"glMultiTexCoord1d", (void*)&glMultiTexCoord1d},
+    {"glMultiTexCoord1dARB", (void*)&glMultiTexCoord1dARB},
     {"glMultiTexCoord1dv", (void*)&glMultiTexCoord1dv},
+    {"glMultiTexCoord1dvARB", (void*)&glMultiTexCoord1dvARB},
     {"glMultiTexCoord1f", (void*)&glMultiTexCoord1f},
+    {"glMultiTexCoord1fARB", (void*)&glMultiTexCoord1fARB},
     {"glMultiTexCoord1fv", (void*)&glMultiTexCoord1fv},
+    {"glMultiTexCoord1fvARB", (void*)&glMultiTexCoord1fvARB},
     {"glMultiTexCoord1i", (void*)&glMultiTexCoord1i},
+    {"glMultiTexCoord1iARB", (void*)&glMultiTexCoord1iARB},
     {"glMultiTexCoord1iv", (void*)&glMultiTexCoord1iv},
+    {"glMultiTexCoord1ivARB", (void*)&glMultiTexCoord1ivARB},
     {"glMultiTexCoord1s", (void*)&glMultiTexCoord1s},
+    {"glMultiTexCoord1sARB", (void*)&glMultiTexCoord1sARB},
     {"glMultiTexCoord1sv", (void*)&glMultiTexCoord1sv},
+    {"glMultiTexCoord1svARB", (void*)&glMultiTexCoord1svARB},
     {"glMultiTexCoord2d", (void*)&glMultiTexCoord2d},
+    {"glMultiTexCoord2dARB", (void*)&glMultiTexCoord2dARB},
     {"glMultiTexCoord2dv", (void*)&glMultiTexCoord2dv},
+    {"glMultiTexCoord2dvARB", (void*)&glMultiTexCoord2dvARB},
     {"glMultiTexCoord2f", (void*)&glMultiTexCoord2f},
+    {"glMultiTexCoord2fARB", (void*)&glMultiTexCoord2fARB},
     {"glMultiTexCoord2fv", (void*)&glMultiTexCoord2fv},
+    {"glMultiTexCoord2fvARB", (void*)&glMultiTexCoord2fvARB},
     {"glMultiTexCoord2i", (void*)&glMultiTexCoord2i},
+    {"glMultiTexCoord2iARB", (void*)&glMultiTexCoord2iARB},
     {"glMultiTexCoord2iv", (void*)&glMultiTexCoord2iv},
+    {"glMultiTexCoord2ivARB", (void*)&glMultiTexCoord2ivARB},
     {"glMultiTexCoord2s", (void*)&glMultiTexCoord2s},
+    {"glMultiTexCoord2sARB", (void*)&glMultiTexCoord2sARB},
     {"glMultiTexCoord2sv", (void*)&glMultiTexCoord2sv},
+    {"glMultiTexCoord2svARB", (void*)&glMultiTexCoord2svARB},
     {"glMultiTexCoord3d", (void*)&glMultiTexCoord3d},
+    {"glMultiTexCoord3dARB", (void*)&glMultiTexCoord3dARB},
     {"glMultiTexCoord3dv", (void*)&glMultiTexCoord3dv},
+    {"glMultiTexCoord3dvARB", (void*)&glMultiTexCoord3dvARB},
     {"glMultiTexCoord3f", (void*)&glMultiTexCoord3f},
+    {"glMultiTexCoord3fARB", (void*)&glMultiTexCoord3fARB},
     {"glMultiTexCoord3fv", (void*)&glMultiTexCoord3fv},
+    {"glMultiTexCoord3fvARB", (void*)&glMultiTexCoord3fvARB},
     {"glMultiTexCoord3i", (void*)&glMultiTexCoord3i},
+    {"glMultiTexCoord3iARB", (void*)&glMultiTexCoord3iARB},
     {"glMultiTexCoord3iv", (void*)&glMultiTexCoord3iv},
+    {"glMultiTexCoord3ivARB", (void*)&glMultiTexCoord3ivARB},
     {"glMultiTexCoord3s", (void*)&glMultiTexCoord3s},
+    {"glMultiTexCoord3sARB", (void*)&glMultiTexCoord3sARB},
     {"glMultiTexCoord3sv", (void*)&glMultiTexCoord3sv},
+    {"glMultiTexCoord3svARB", (void*)&glMultiTexCoord3svARB},
     {"glMultiTexCoord4d", (void*)&glMultiTexCoord4d},
+    {"glMultiTexCoord4dARB", (void*)&glMultiTexCoord4dARB},
     {"glMultiTexCoord4dv", (void*)&glMultiTexCoord4dv},
+    {"glMultiTexCoord4dvARB", (void*)&glMultiTexCoord4dvARB},
     {"glMultiTexCoord4f", (void*)&glMultiTexCoord4f},
+    {"glMultiTexCoord4fARB", (void*)&glMultiTexCoord4fARB},
     {"glMultiTexCoord4fv", (void*)&glMultiTexCoord4fv},
+    {"glMultiTexCoord4fvARB", (void*)&glMultiTexCoord4fvARB},
     {"glMultiTexCoord4i", (void*)&glMultiTexCoord4i},
+    {"glMultiTexCoord4iARB", (void*)&glMultiTexCoord4iARB},
     {"glMultiTexCoord4iv", (void*)&glMultiTexCoord4iv},
+    {"glMultiTexCoord4ivARB", (void*)&glMultiTexCoord4ivARB},
     {"glMultiTexCoord4s", (void*)&glMultiTexCoord4s},
+    {"glMultiTexCoord4sARB", (void*)&glMultiTexCoord4sARB},
     {"glMultiTexCoord4sv", (void*)&glMultiTexCoord4sv},
+    {"glMultiTexCoord4svARB", (void*)&glMultiTexCoord4svARB},
     {"glMultiTexCoordP1ui", (void*)&glMultiTexCoordP1ui},
     {"glMultiTexCoordP1uiv", (void*)&glMultiTexCoordP1uiv},
     {"glMultiTexCoordP2ui", (void*)&glMultiTexCoordP2ui},
@@ -8993,25 +9140,42 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glScissorIndexedvNV", (void*)&glScissorIndexedvNV},
     {"glScissorIndexedvOES", (void*)&glScissorIndexedvOES},
     {"glSecondaryColor3b", (void*)&glSecondaryColor3b},
+    {"glSecondaryColor3bEXT", (void*)&glSecondaryColor3bEXT},
     {"glSecondaryColor3bv", (void*)&glSecondaryColor3bv},
+    {"glSecondaryColor3bvEXT", (void*)&glSecondaryColor3bvEXT},
     {"glSecondaryColor3d", (void*)&glSecondaryColor3d},
+    {"glSecondaryColor3dEXT", (void*)&glSecondaryColor3dEXT},
     {"glSecondaryColor3dv", (void*)&glSecondaryColor3dv},
+    {"glSecondaryColor3dvEXT", (void*)&glSecondaryColor3dvEXT},
     {"glSecondaryColor3f", (void*)&glSecondaryColor3f},
+    {"glSecondaryColor3fEXT", (void*)&glSecondaryColor3fEXT},
     {"glSecondaryColor3fv", (void*)&glSecondaryColor3fv},
+    {"glSecondaryColor3fvEXT", (void*)&glSecondaryColor3fvEXT},
     {"glSecondaryColor3i", (void*)&glSecondaryColor3i},
+    {"glSecondaryColor3iEXT", (void*)&glSecondaryColor3iEXT},
     {"glSecondaryColor3iv", (void*)&glSecondaryColor3iv},
+    {"glSecondaryColor3ivEXT", (void*)&glSecondaryColor3ivEXT},
     {"glSecondaryColor3s", (void*)&glSecondaryColor3s},
+    {"glSecondaryColor3sEXT", (void*)&glSecondaryColor3sEXT},
     {"glSecondaryColor3sv", (void*)&glSecondaryColor3sv},
+    {"glSecondaryColor3svEXT", (void*)&glSecondaryColor3svEXT},
     {"glSecondaryColor3ub", (void*)&glSecondaryColor3ub},
+    {"glSecondaryColor3ubEXT", (void*)&glSecondaryColor3ubEXT},
     {"glSecondaryColor3ubv", (void*)&glSecondaryColor3ubv},
+    {"glSecondaryColor3ubvEXT", (void*)&glSecondaryColor3ubvEXT},
     {"glSecondaryColor3ui", (void*)&glSecondaryColor3ui},
+    {"glSecondaryColor3uiEXT", (void*)&glSecondaryColor3uiEXT},
     {"glSecondaryColor3uiv", (void*)&glSecondaryColor3uiv},
+    {"glSecondaryColor3uivEXT", (void*)&glSecondaryColor3uivEXT},
     {"glSecondaryColor3us", (void*)&glSecondaryColor3us},
+    {"glSecondaryColor3usEXT", (void*)&glSecondaryColor3usEXT},
     {"glSecondaryColor3usv", (void*)&glSecondaryColor3usv},
+    {"glSecondaryColor3usvEXT", (void*)&glSecondaryColor3usvEXT},
     {"glSecondaryColorFormatNV", (void*)&glSecondaryColorFormatNV},
     {"glSecondaryColorP3ui", (void*)&glSecondaryColorP3ui},
     {"glSecondaryColorP3uiv", (void*)&glSecondaryColorP3uiv},
     {"glSecondaryColorPointer", (void*)&glSecondaryColorPointer},
+    {"glSecondaryColorPointerEXT", (void*)&glSecondaryColorPointerEXT},
     {"glSelectBuffer", (void*)&glSelectBuffer},
     {"glSelectPerfMonitorCountersAMD", (void*)&glSelectPerfMonitorCountersAMD},
     {"glSeparableFilter2D", (void*)&glSeparableFilter2D},
@@ -9102,9 +9266,13 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glTexGend", (void*)&glTexGend},
     {"glTexGendv", (void*)&glTexGendv},
     {"glTexGenf", (void*)&glTexGenf},
+    {"glTexGenfOES", (void*)&glTexGenfOES},
     {"glTexGenfv", (void*)&glTexGenfv},
+    {"glTexGenfvOES", (void*)&glTexGenfvOES},
     {"glTexGeni", (void*)&glTexGeni},
+    {"glTexGeniOES", (void*)&glTexGeniOES},
     {"glTexGeniv", (void*)&glTexGeniv},
+    {"glTexGenivOES", (void*)&glTexGenivOES},
     {"glTexImage1D", (void*)&glTexImage1D},
     {"glTexImage2D", (void*)&glTexImage2D},
     {"glTexImage2DMultisample", (void*)&glTexImage2DMultisample},
@@ -9565,22 +9733,54 @@ const TglmtProcEntry kTglmtProcTable[] = {
     {"glWaitSyncAPPLE", (void*)&glWaitSyncAPPLE},
     {"glWeightPathsNV", (void*)&glWeightPathsNV},
     {"glWindowPos2d", (void*)&glWindowPos2d},
+    {"glWindowPos2dARB", (void*)&glWindowPos2dARB},
+    {"glWindowPos2dMESA", (void*)&glWindowPos2dMESA},
     {"glWindowPos2dv", (void*)&glWindowPos2dv},
+    {"glWindowPos2dvARB", (void*)&glWindowPos2dvARB},
+    {"glWindowPos2dvMESA", (void*)&glWindowPos2dvMESA},
     {"glWindowPos2f", (void*)&glWindowPos2f},
+    {"glWindowPos2fARB", (void*)&glWindowPos2fARB},
+    {"glWindowPos2fMESA", (void*)&glWindowPos2fMESA},
     {"glWindowPos2fv", (void*)&glWindowPos2fv},
+    {"glWindowPos2fvARB", (void*)&glWindowPos2fvARB},
+    {"glWindowPos2fvMESA", (void*)&glWindowPos2fvMESA},
     {"glWindowPos2i", (void*)&glWindowPos2i},
+    {"glWindowPos2iARB", (void*)&glWindowPos2iARB},
+    {"glWindowPos2iMESA", (void*)&glWindowPos2iMESA},
     {"glWindowPos2iv", (void*)&glWindowPos2iv},
+    {"glWindowPos2ivARB", (void*)&glWindowPos2ivARB},
+    {"glWindowPos2ivMESA", (void*)&glWindowPos2ivMESA},
     {"glWindowPos2s", (void*)&glWindowPos2s},
+    {"glWindowPos2sARB", (void*)&glWindowPos2sARB},
+    {"glWindowPos2sMESA", (void*)&glWindowPos2sMESA},
     {"glWindowPos2sv", (void*)&glWindowPos2sv},
+    {"glWindowPos2svARB", (void*)&glWindowPos2svARB},
+    {"glWindowPos2svMESA", (void*)&glWindowPos2svMESA},
     {"glWindowPos3d", (void*)&glWindowPos3d},
+    {"glWindowPos3dARB", (void*)&glWindowPos3dARB},
+    {"glWindowPos3dMESA", (void*)&glWindowPos3dMESA},
     {"glWindowPos3dv", (void*)&glWindowPos3dv},
+    {"glWindowPos3dvARB", (void*)&glWindowPos3dvARB},
+    {"glWindowPos3dvMESA", (void*)&glWindowPos3dvMESA},
     {"glWindowPos3f", (void*)&glWindowPos3f},
+    {"glWindowPos3fARB", (void*)&glWindowPos3fARB},
+    {"glWindowPos3fMESA", (void*)&glWindowPos3fMESA},
     {"glWindowPos3fv", (void*)&glWindowPos3fv},
+    {"glWindowPos3fvARB", (void*)&glWindowPos3fvARB},
+    {"glWindowPos3fvMESA", (void*)&glWindowPos3fvMESA},
     {"glWindowPos3i", (void*)&glWindowPos3i},
+    {"glWindowPos3iARB", (void*)&glWindowPos3iARB},
+    {"glWindowPos3iMESA", (void*)&glWindowPos3iMESA},
     {"glWindowPos3iv", (void*)&glWindowPos3iv},
+    {"glWindowPos3ivARB", (void*)&glWindowPos3ivARB},
+    {"glWindowPos3ivMESA", (void*)&glWindowPos3ivMESA},
     {"glWindowPos3s", (void*)&glWindowPos3s},
+    {"glWindowPos3sARB", (void*)&glWindowPos3sARB},
+    {"glWindowPos3sMESA", (void*)&glWindowPos3sMESA},
     {"glWindowPos3sv", (void*)&glWindowPos3sv},
+    {"glWindowPos3svARB", (void*)&glWindowPos3svARB},
+    {"glWindowPos3svMESA", (void*)&glWindowPos3svMESA},
     {"glWindowRectanglesEXT", (void*)&glWindowRectanglesEXT},
 };
-const int kTglmtProcCount = 2115;
+const int kTglmtProcCount = 2214;
 } // namespace tglmt

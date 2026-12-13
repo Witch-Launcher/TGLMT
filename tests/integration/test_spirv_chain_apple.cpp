@@ -54,11 +54,11 @@ int main() {
     std::string vs = FindFile("tri.vert"), fs = FindFile("tri.frag");
     if (vs.empty() || fs.empty()) {
         printf("test_spirv_chain_apple SKIP: shaders/glsl/tri.* not found\n");
-        return 0;
+        return 77;
     }
     if (!HaveTool("glslangValidator") || !HaveTool("spirv-cross")) {
         printf("test_spirv_chain_apple SKIP: missing glslangValidator/spirv-cross\n");
-        return 0;
+        return 77;
     }
     std::string tmp = std::string("/tmp/tglmt-spvchain-") + std::to_string(getpid());
     std::string log;
@@ -94,7 +94,7 @@ int main() {
     auto dev = CreateDevice("apple");
     if (!dev || dev->isNull()) {
         printf("test_spirv_chain_apple SKIP (transpile OK): no MTL device\n");
-        return 0;
+        return 77;
     }
     printf("device: %s\n", dev->name().c_str());
     std::string err;

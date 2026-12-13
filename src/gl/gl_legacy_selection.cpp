@@ -71,10 +71,10 @@ namespace {
 // ---------------------------------------------------------------------------
 
 // Độ sâu tối đa của name stack = GL_MAX_NAME_STACK_DEPTH (0x0D37).
-// glGetIntegerv(GL_MAX_NAME_STACK_DEPTH) trả về 32 (src/gl/gl_get.cpp:257 —
-// cùng giá trị với kMatrixStackDepth) ⇒ dùng 32 cho khớp pname app đọc được.
-// Spec §5.2 yêu cầu "must be at least 64" — xem báo cáo phiên.
-constexpr size_t kNameStackMaxDepth = 32;
+// glGetIntegerv(GL_MAX_NAME_STACK_DEPTH) trả kNameStackDepth = 64
+// (include/tglmt/LegacyState.h:91, spec §5.2 "must be at least 64").
+// Hai hằng phải khớp nhau — trước đây file này dùng 32 trong khi query trả 64.
+constexpr size_t kNameStackMaxDepth = 64;
 
 // Token feedback (spec 4.2C §5.3 hình 5.2, GL 2.1 §5.3 hình 5.2). Đây KHÔNG
 // phải GLenum (không có trong registry gl.xml) nên khai báo riêng ở đây.
@@ -134,6 +134,10 @@ void EnsureModeInitialized(Context& c) {
     if (s.flags & kFlagModeInitialized) return;
     s.flags |= kFlagModeInitialized;
     c.legacy.selection.renderMode = GL_RENDER;
+    // Name stack khởi tạo RỖNG thật (spec: NAME STACK DEPTH đầu = 0).
+    // LegacySelection() trong LegacyState.h chèn sẵn phần tử {0} (header
+    // ngoài write-scope) ⇒ xoá tại lần chuẩn hoá đầu tiên ở đây.
+    c.legacy.selection.nameStack.clear();
     StoreSide(c, s);
 }
 
@@ -597,9 +601,8 @@ GLint glRenderMode(GLenum mode) {
             s.flags &= ~kFlagFeedbackOverflow;
         }
         // "The name stack is cleared and the stack pointer reset whenever
-        //  RenderMode is called." (§5.2)
+        //  RenderMode is called." (§5.2) — stack rỗng thật (không phần tử {0}).
         c.legacy.selection.nameStack.clear();
-        c.legacy.selection.nameStack.push_back(0);
         c.legacy.selection.currentName = 0;
         StoreSide(c, s);
     }
@@ -686,18 +689,19 @@ bool NameStackBlockedInBeginEnd(Context& c) {
     return true;
 }
 
-// glInitNames: "InitNames empties (clears) the name stack." Mô hình TGLMT
-// (theo task): stack = {0} — 1 phần tử khởi tạo, không pop được.
+// glInitNames: "InitNames empties (clears) the name stack." Stack rỗng
+// thật — pop/load trên stack rỗng sinh STACK_UNDERFLOW (spec §5.2).
 void glInitNames(void) {
     Context& c = Context::Current();
     if (LegacyCheckBeginEndAllowed(c, "glInitNames")) return;
     if (NameStackBlockedInBeginEnd(c)) return;
     EnsureModeInitialized(c);
+    // Spec §5.2: glInitNames ngoài GL_SELECT bị bỏ qua (không lỗi).
+    if (c.legacy.selection.renderMode != GL_SELECT) return;
     // Hit record phải chứa name stack "at the time of the hit" (§5.2) ⇒ ghi
     // record TRƯỚC khi xoá stack.
     WriteHitRecord(c);
     c.legacy.selection.nameStack.clear();
-    c.legacy.selection.nameStack.push_back(0);
     c.legacy.selection.currentName = 0;
 }
 
@@ -707,14 +711,13 @@ void glPushName(GLuint name) {
     if (LegacyCheckBeginEndAllowed(c, "glPushName")) return;
     if (NameStackBlockedInBeginEnd(c)) return;
     EnsureModeInitialized(c);
-    if (name > (GLuint)kNameStackMaxDepth) {
-        c.errors.Record(GL_INVALID_VALUE);
-        return;
-    }
+    // Spec §5.2: glPushName ngoài GL_SELECT bị bỏ qua (không lỗi).
+    if (c.legacy.selection.renderMode != GL_SELECT) return;
+    // Giá trị name KHÔNG bị giới hạn bởi độ sâu (trước đây chặn name > maxDepth
+    // sai spec). Lỗi duy nhất: stack đầy ⇒ STACK_OVERFLOW.
     auto& stack = c.legacy.selection.nameStack;
     if (stack.size() >= kNameStackMaxDepth) {
-        // Stack đầy (spec §5.2: STACK_OVERFLOW; task yêu cầu INVALID_VALUE).
-        c.errors.Record(GL_INVALID_VALUE);
+        c.errors.Record(GL_STACK_OVERFLOW);
         return;
     }
     WriteHitRecord(c);
@@ -728,16 +731,16 @@ void glPopName(void) {
     if (LegacyCheckBeginEndAllowed(c, "glPopName")) return;
     if (NameStackBlockedInBeginEnd(c)) return;
     EnsureModeInitialized(c);
+    // Spec §5.2: glPopName ngoài GL_SELECT bị bỏ qua (không lỗi).
+    if (c.legacy.selection.renderMode != GL_SELECT) return;
     auto& stack = c.legacy.selection.nameStack;
-    if (stack.size() <= 1) {
-        // Chỉ còn phần tử khởi tạo (spec §5.2: STACK_UNDERFLOW; task yêu cầu
-        // INVALID_OPERATION).
-        c.errors.Record(GL_INVALID_OPERATION);
+    if (stack.empty()) {
+        c.errors.Record(GL_STACK_UNDERFLOW); // spec §5.2
         return;
     }
     WriteHitRecord(c);
     stack.pop_back();
-    c.legacy.selection.currentName = stack.back();
+    c.legacy.selection.currentName = stack.empty() ? 0 : stack.back();
 }
 
 // glLoadName: thay phần tử đỉnh.
@@ -746,14 +749,11 @@ void glLoadName(GLuint name) {
     if (LegacyCheckBeginEndAllowed(c, "glLoadName")) return;
     if (NameStackBlockedInBeginEnd(c)) return;
     EnsureModeInitialized(c);
-    if (name > (GLuint)kNameStackMaxDepth) {
-        c.errors.Record(GL_INVALID_VALUE);
-        return;
-    }
+    if (c.legacy.selection.renderMode != GL_SELECT) return;
     auto& stack = c.legacy.selection.nameStack;
     if (stack.empty()) {
-        // "Loading a name onto an empty stack generates the error
-        //  INVALID_OPERATION." (§5.2)
+        // LoadName trên stack rỗng ⇒ GL_INVALID_OPERATION (spec §5.2;
+        // STACK_UNDERFLOW chỉ dành cho glPopName).
         c.errors.Record(GL_INVALID_OPERATION);
         return;
     }

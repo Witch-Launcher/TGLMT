@@ -69,7 +69,7 @@ int main() {
     Context::MakeCurrent(&apple);
     if (apple.device->isNull()) {
         printf("test_ssbo_graphics_apple SKIP: no metal device\n");
-        return 0;
+        return 77;
     }
 
     // FBO 64x64

@@ -34,7 +34,7 @@ static GLuint StageProgram(GLenum type, const char* src) {
 int main() {
     Context ctx("apple");
     Context::MakeCurrent(&ctx);
-    if (ctx.device->isNull()) { printf("test_pipeline_draw_apple SKIP: no MTL device\n"); return 0; }
+    if (ctx.device->isNull()) { printf("test_pipeline_draw_apple SKIP: no MTL device\n"); return 77; }
     while (glGetError() != GL_NO_ERROR) {}
 
     GLuint vsProg = StageProgram(0x8B31, kVS);

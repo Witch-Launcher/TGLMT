@@ -70,7 +70,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_regression_pipeline_cache_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
     while (glGetError() != GL_NO_ERROR) {}
 

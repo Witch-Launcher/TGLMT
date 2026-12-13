@@ -24,7 +24,7 @@ int main() {
     Context::MakeCurrent(&ctx);
     if (ctx.device->isNull()) {
         printf("test_depth_only_draw_apple SKIP: no MTL device\n");
-        return 0;
+        return 77;
     }
 
     GLuint depth = 0;
@@ -39,8 +39,8 @@ int main() {
     glFramebufferTexture2D(0x8D40, 0x8D00 /*DEPTH_ATTACHMENT*/, 0x0DE1, depth, 0);
     glNamedFramebufferDrawBuffer(fbo, 0x0000 /*GL_NONE*/);
     if (glCheckFramebufferStatus(0x8D40) != 0x8CD5 /*COMPLETE*/) {
-        printf("test_depth_only_draw_apple SKIP: depth-only FBO incomplete\n");
-        return 0;
+        printf("test_depth_only_draw_apple FAIL: depth-only FBO tự dựng incomplete\n");
+        return 1;
     }
 
     GLuint vs = glCreateShader(0x8B31);

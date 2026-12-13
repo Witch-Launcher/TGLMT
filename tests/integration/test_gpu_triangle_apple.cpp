@@ -33,19 +33,21 @@ int main() {
     auto dev = CreateDevice("apple");
     if (!dev || dev->isNull()) {
         printf("test_gpu_triangle_apple SKIP: no MTL device / null backend\n");
-        return 0;
+        return 77;
     }
     printf("device: %s\n", dev->name().c_str());
     std::string msl = FindMSL();
     if (msl.empty()) {
         printf("test_gpu_triangle_apple SKIP: shaders/triangle.metal not found\n");
-        return 0;
+        return 77;
     }
     std::string err;
     auto lib = dev->compileLibrary(msl, err);
     if (!lib) {
-        printf("test_gpu_triangle_apple SKIP: MSL compile failed: %s\n", err.c_str());
-        return 0;
+        // File fixture tồn tại (đã qua check ở trên) nhưng biên dịch hỏng =
+        // lỗi thật của fixture/toolchain tại máy này, không phải SKIP.
+        printf("test_gpu_triangle_apple FAIL: MSL compile failed: %s\n", err.c_str());
+        return 1;
     }
     auto pso = dev->makeRenderPipeline(lib.get(), "triVS", "triFS", PixelFormat::RGBA8Unorm);
     if (!pso) { printf("test_gpu_triangle_apple FAIL: pipeline nil\n"); return 1; }

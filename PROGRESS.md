@@ -5,6 +5,272 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 
 ---
 
+## Session 2026-12-13 (phiên 6) — Fix nốt 2 regression tess raw + patch factor (a) + build libtglmt iOS arm64 cho máy thật
+
+### Regression 1: `test_tess_vs_capture_apple` rơi legacy (đã fix)
+- Nguyên nhân: keepActive (phiên 2026-12-10 (2)) loại varying inactive `tcBias` khỏi reflection TES inputs → varSeq TCS≠TES → `forceLegacyAll`; đồng thời SPIRV-Cross prune `tcBias` khỏi struct `TGLMT_TEIn` nên offset `gl_Position` lệch so TCS (32B vs 24B) — raw cũ chỉ "đúng" nhờ dữ liệu test trùng hợp.
+- Fix (`src/gl/gl_program.cpp`): helpers `ParseTessStructFields`/`AlignTessInStruct` (đặt trước `CheckStageArgumentTables`) parse khai báo từng field của `TGLMT_TCOut`/`main0_patchOut` phía TCS, kiểm tra field TES là subsequence khớp tên+kiểu, chèn field thiếu nguyên văn vào `TGLMT_TEIn`/`main0_patchIn` đúng thứ tự; varSeq đổi từ bằng.nhau sang subsequence. Không xếp được → ép legacy như cũ. `patchedTesMsl` mang vào đường gán `pr.tessEvalMSL`.
+- Kết quả: `test_tess_vs_capture_apple` PASS toàn bộ (raw assertion + tới MRT/instancing, exit 0). Nhãn `OTHER_GPU`.
+
+### Regression 2: `test_tess_raw_input_apple` ra nền trống (đã fix)
+- Chẩn đoán bằng probe (đã xoá): draw chạy tới cùng (raw=1, đủ pipeline) nhưng tam giác pixel = (0,0,0,0): TES gate `cp = gl_in[0].gl_Position.z > 0.2` bằng 0 vì VS capture đọc gl_Position **nguyên bản** (z=0.0 theo ngữ nghĩa GL clip) — đúng spec, khác bản cũ dựa vào z đã-convert bị leak (D-015 audit đã bỏ leak đó). Fix: test đặt VS z=0.5 (`tests/integration/test_tess_raw_input_apple.cpp`, kèm comment giải thích). PASS, nhãn `OTHER_GPU`.
+
+### Regression 3 (phát hiện thêm khi chạy suite): `test_tess_tri_cp_apple` fail text-patch (a)
+- Nguyên nhân: patch (a) đòi buộc ≥1 truy cập `.insideTessellationFactor[0]` (`hits=0` → fail link) — nhưng adapter nay biên dịch TES với domain thật nên đã phát Triangle+scalar sẵn, và TCS của test không ghi inner level. Fix (`src/gl/gl_program.cpp` patch (a)): bỏ điều kiện `hitIn==0`, chỉ fail khi còn sót truy cập `[` trên field scalar sau khi thay (vẫn bắt được mọi dạng trượt thật). PASS, nhãn `OTHER_GPU`. Đã bisect xác nhận fail này có từ trước cả patch alignment (tắt patchedTesMsl vẫn fail y hệt).
+
+### Build iOS cho máy thật (user yêu cầu)
+- Đĩa `/Volumes/project` chỉ còn ~934MiB trống nên build ở thư mục tạm trên đĩa hệ thống (`/var/folders/.../T/opencode/build-iphoneos`, 4,8GiB trống) bằng đúng cấu hình `make lib-ios` (toolchain `apps/aquarium/ios_toolchain.cmake`, `TGLMT_APPLE_METAL=ON`, tests OFF, minos 16.0) + `CMAKE_BUILD_TYPE=Release`.
+- Artifact chép về `build-iphoneos/` (đúng chỗ Makefile tìm): `libtglmt.dylib` 9,1MB Mach-O arm64, `LC_BUILD_VERSION minos 16.0`, `nm -gU` = 0 symbol spirv_cross/glslang, 2307 symbol `gl*`; `libtglmt.a` 15MB (đã merge glslang/SPIRV-Cross).
+- **Chưa có nhãn `A11_DEVICE`** — artifact mới build xong, cần user cài vào launcher/Witch chạy lại trên iPhone 8 Plus rồi đối chiếu log (kỳ vọng: hết `viewWidth`/`nightMixer`, BSL qua `composite5`/`deferred`, flicker giảm — đọc `texWait/bufRot` trong dòng `ir` mới).
+
+### Kiểm chứng (test ID + output thật)
+- Tess Metal (`OTHER_GPU`): `test_tess_vs_capture_apple`, `test_tess_raw_input_apple`, `test_tess_tri_cp_apple`, `test_tess_draw/patch/quad/spacing/cull/clip_distance/mrt_msaa_depth/gl_in_basevertex/instance_id/raw_resources_apple`, `test_tess_spirv_raw` — tất cả exit 0. `test_device_suite_apple` PASS.
+- `ctest` build-work (Null) sau mọi thay đổi: **229** — đếm bằng script **143 passed + 86 skipped + 0 failed**. Nhãn `REFERENCE_ONLY`.
+
+### Trạng thái / bước tiếp theo
+1. User: chép `build-iphoneos/libtglmt.dylib` mới vào Witch/launcher → chạy MC 1.21.11 + BSL trên A11 → gửi `latestlog.txt` mới để chốt nhãn `A11_DEVICE` và đọc counters flicker (`texWait`, `bufRot`, `thrMs`).
+2. Đĩa `/Volumes/project` còn ~550MiB trống sau phiên này (build dirs sinh thêm object) — cân nhắc dọn `build-work` (6,8GB) khi không cần.
+
+---
+
+## Session 2026-12-12 (phiên 5) — Log mới nhất: còn mỗi lỗi tail-rewrite (đã có fix trong source, chờ rebuild); đối chiếu docs glslang/SPIRV-Cross và sửa 3 điểm tích hợp; fix flicker còn lại (pool stamp index/SSBO/atomic + guard texture level>0)
+
+### Phân tích logTGLMT/latestlog.txt (5653 dòng, build `143.d77990f+dirty`, đếm bằng script)
+- Lỗi shader duy nhất còn lại đúng như phiên 4 mô tả: `use of undeclared identifier 'viewWidth'/'viewHeight'` (composite5) và `'nightMixer'` (deferred) — bằng chứng dòng lỗi trong `latestlog.txt:3331,4816,5112`. Fix tail-rewrite đã có trong source từ phiên 4 (`src/gl/glsl_to_msl_spirv.cpp`, tính lại bodyOpen/bodyClose từng member) và được đối chiếu lại ở phiên này: đúng cho mọi member (kể cả inactive/bool). **Dylib trên máy user chưa chứa fix này** — cần `make lib-ios` lại rồi đo A11.
+- Đường vẽ đã sạch ở cửa sổ đo: `noPipe=0, noProg=0, noTgt=0, misc=0, hazard=0` mọi frame line (37 dòng), `custom pipeline error`=0, lỗi stride=0, `drawCB status=`/`FIRST drawCB fault`=0 ⇒ loại trừ giả thuyết cả command-buffer bị GPU loại bỏ trong run này.
+- Dấu hiệu flicker còn lại trong counters: `texWait=5` (guard race texture đã bắn 5 lần), `bufRot=2968` (~2/frame), `gpuswap` 64 lần (đều lúc khởi tạo FBO/texture lớn).
+
+### Docs glslang + SPIR-V/SPIRV-Cross chính thức → `docs/GLSLANG_SPIRV_INTEGRATION.md`
+- Đã tải/đọc glslang README (mục *Programmatic Interfaces*) + `ShaderLang.h` vendored, SPIRV-Cross README (Reflection API, *Clip-space conventions*, security note: SPIRV-Cross không phải validator — SPIR-V tự sinh từ glslang nên không cần `spirv-val`) + `spirv_msl.hpp/spirv_glsl.hpp` vendored. SPIR-V spec đối chiếu các điểm liên quan (OpenGL client → SPIR-V 1.0 là chuẩn theo glslang StandAlone); không vendored bản spec đầy đủ vì dung lượng đĩa.
+- Ba sai lệch tích hợp đã sửa trong `src/gl/glsl_to_msl_spirv.cpp`:
+  1. `setEnvInput(..., 100)` (`:1322`) — tham số là phiên bản ngữ nghĩa ARB_gl_spirv, mẫu chuẩn luôn là 100; cũ truyền `#version` GLSL (330–460) làm `#define GL_SPIRV 460` sai ngữ nghĩa.
+  2. `mo.texture_1D_as_2D = true` (`:1446`) — reflection luôn khai sampler1D là texture2d nhưng SPIRV-Cross mặc định phát `texture1d` thật.
+  3. `vertex.fixup_clipspace = true` qua `set_common_options` (`:1462`) thay text-patch clip-z tự chèn (đã xoá khối cũ; vòng lặp cũ còn mang lỗi stale-window `bodyClose` cho biến thứ hai đúng lớp lỗi tail-rewrite). TCS không bị ảnh hưởng (guard `capture_output_to_buffer` trong `emit_fixup`).
+  - Kèm fix `RewriteLocn` không khớp dạng gộp `[[user(locnN), flat]]` (`:1059`) — pattern cũ đòi đủ suffix `)]]` nên dạng gộp bị bỏ qua im lặng, ngược comment.
+- Phần text-patch giữ nguyên có lý do (không có API upstream tương đương cho ABI nội bộ): gom plain-uniform buffer(16), chèn param atomic, hạ dual-source color. Ứng viên dọn dẹp sau: `rename_entry_point` thay rename text entry/struct.
+
+### Flicker còn lại — nguyên nhân + fix
+1. **Pool buffer: index/SSBO/atomic bind không đóng dấu `usedGen`** (phiên 3 mới đóng dấu vertex). `FlushBufferStaging` thấy slot "rảnh" theo gen cũ và ghi đè dữ liệu CB đang bay còn đọc. Fix: helper `StampBufferPoolGen` (`src/gl/gl_apple_draw.cpp:242`) dùng ở vertex (`:3239`), index fast-path (`:4115`), SSBO (`:3601`), atomic (`:4054`), và đường tess vertex/index (`:1328,1378,1688,1731`).
+2. **Guard in-flight của texture chỉ có ở đường staged level 0**; các đường ghi tức thì level>0 (TexSubImage2D/TexImage2D ghi thẳng GPU — gồm cả đường Voxy upload mọi mip, DSA, ClearTex, cube-face) bỏ qua guard nên `replaceRegion` đổi nội dung texture mà CB đã commit còn đang sample. Fix: `Context::WaitTextureInflightRead` (`include/tglmt/Context.h:1213`, định nghĩa `src/gl/gl_texture.cpp:139`) dùng chung cho FlushTextureStaging (`:160`) và 6 điểm ghi tức thì (`:805,861,1375,1445,3023,3508`).
+- Chưa xử lý (ghi nhận, cần số đo A11): đường tess SSBO/atomic và compute dispatch vẫn bind `bo.gpu` không đóng dấu; realloc texture đang được sample trong encoder đang mở (gpuswap) chỉ flush khi texture là color attachment.
+
+### Kiểm chứng (test ID + output thật)
+- Test mới `tests/unit/test_spirv_adapter_docs_fixes.cpp`: FAIL đúng 3 assert trước fix (fixup chuẩn, không còn text-patch clip-z, sampler1D→texture2d) → PASS sau. Nhãn `REFERENCE_ONLY`.
+- Test mới `tests/integration/test_pool_stamp_texture_guard_apple.cpp`: FAIL trước fix đúng 2 assert (`slot=3 kỳ vọng=4` — gen mốc flush vs mốc bind; `texWaitStall delta=0`) → PASS sau. Phần pool ép nhánh xoay bằng cách giữ `cbCompleted=0` để xác định, không phụ thuộc tốc độ GPU. Nhãn `OTHER_GPU`.
+- `ctest` build-work (Null): **229/229** — script đếm **143 passed + 86 skipped + 0 failed**. Nhãn `REFERENCE_ONLY`.
+- Metal macOS (`OTHER_GPU`): `test_device_suite_apple` (78), `test_tess_draw/cull/quad/clip_distance`, `test_stride4_pipeline_apple`, `test_cube_orientation_apple`, `test_copy_tex_image`, `test_mc_texupload_apple`, `test_texture_apple`, `test_legacy_mip_apple`, `test_mc_mipmap(_views)_apple`, `test_get_texture_mip_apple`, `test_texture_array_apple`, `test_3d_texture_apple`, `test_gpu_triangle_apple` đều PASS.
+- **Regressions có từ trước phiên này (đã bisect loại trừ thay đổi phiên này):** `test_tess_vs_capture_apple` FAIL "không đi raw (fallback legacy)" — nguyên nhân cụ thể: keepActive của phiên 2026-12-10 (2) loại varying inactive `tcBias` khỏi reflection TES inputs → lệch sequence TCS-outputs/TES-inputs ở `gl_program.cpp` varSeq check → ép legacy (an toàn nhưng mất raw). `test_tess_raw_input_apple` FAIL `mid=(0,0,0,0) raw=1` (chưa rõ nguyên nhân; không tạo customPSO nào). Cả hai fail y hệt khi tắt fixup_clipspace / tắt grouped-rewrite; `setEnvInput` chỉ là cờ nonzero trong glslang (`iomapper.cpp`) nên 100 vs 460 không đổi hành vi. Cần session riêng xử lý interstage reflection cho tess.
+
+### Trạng thái / bước tiếp theo
+1. **Build lại dylib**: `make lib-ios` → chạy lại BSL/MakeUp trên A11. Kỳ vọng: hết `viewWidth`/`nightMixer`, BSL qua `composite5`+`deferred`; đọc `texWait/bufRot` mới để xác nhận flicker giảm. Mọi fix phiên này mới ở `REFERENCE_ONLY`/`OTHER_GPU`, **chưa có nhãn `A11_DEVICE`** ⇒ `PARTIALLY_IMPLEMENTED`.
+2. Regression tess raw (2 test trên): sửa semantics interstage reflection (cho phép TCS output thừa không được TES đọc nếu offset vẫn khớp, hoặc ép SPIRV-Cross giữ inactive varying) — việc riêng, chưa làm.
+3. Dọn dẹp text-patch entry rename bằng `rename_entry_point`/`set_name` (ghi trong `docs/GLSLANG_SPIRV_INTEGRATION.md`).
+
+---
+
+## Session 2026-12-11 (phiên 4) — Log sau rebuild: BSL tiến xa hơn rồi fail tail-rewrite; kiểm chứng ám xanh menu
+
+### Đã xác nhận dylib trên máy là bản ĐÃ rebuild (bằng chứng trong log mới)
+- Dòng `ir` chứa `pipeMs/uniMs/uboMs/sampMs/idxMs/thrMs/strExp` (chỉ code phiên 3 mới có); `strExp=134`, lỗi "stride is not a multiple of 4" = 0, `custom pipeline error` = 0, `noPipe=0`, `glerr` = 0. Ảnh trong game FPS 27–50 (trước 16–18), mặt nước hiện ổn định.
+- BSL không còn lỗi keyword/const-ref; nay fail ở `composite5`: `use of undeclared identifier 'viewWidth'/'viewHeight'`; MakeUp-UltraFast fail ở `deferred` VS: `use of undeclared identifier 'nightMixer'` (`latestlog.txt:2242,4816` bản mới).
+
+### Nguyên nhân + fix: cửa sổ rewrite uniform bị ngắn dần ở đuôi thân entry
+- Vòng fusion plain-uniform tính `bodyClose` MỘT lần rồi lặp `ReplaceIdent` cho từng member; mỗi lần thay `<name>`→`tglmt_u.<name>` text dài ra (+8/lần) nên các member sau bị cắt đuôi — uniform dùng ở cuối `main` (nightMixer/viewWidth) không được rewrite, sót tên trần ⇒ MSL compile fail. Dump log minh chứng: cùng một lời gọi mà `tglmt_u.dayMixer`/`tglmt_u.dayMoment` đã rewrite còn `nightMixer` trần.
+- Fix: `src/gl/glsl_to_msl_spirv.cpp` — tính lại `bodyOpen/bodyClose` cho từng member trong vòng lặp. Test mới `tests/unit/test_spirv_uniform_tail_rewrite.cpp` (uA dùng 80 lần đầu thân, uB chỉ dùng dòng cuối): FAIL trước fix đúng 2 assert về uB, PASS sau fix. **Bản dylib trên máy chưa có fix này** (sửa sau lúc user build) — cần build lại lần nữa.
+
+### Ám xanh nền menu: không tìm thấy lỗi TGLMT
+- Subagent đối chiếu asset vanilla 1.21.11: 6 mặt panorama PNG vốn là **cảnh đêm** (trời tối ≈ (2,2,4), có trăng (219,230,255)); shader panorama không có uniform thời gian/fog.
+- Test mới `tests/integration/test_cube_orientation_apple.cpp` (Metal macOS, `OTHER_GPU`): mã hoá mỗi mặt cube theo (mặt,cột,hàng), kiểm 6 hướng trục + 24 hướng chéo — **30/30 khớp GL Table 8.19** (chọn mặt + (s,t) trong mặt). Upload byte-order/mip/face-order qua đó cũng được loại trừ gián tiếp (màu decodé đúng từng mặt).
+- Kết luận: ám xanh nhiều khả năng là đúng ngoại hình gốc của panorama 1.21.11. Chưa đối chiếu từng pixel với bản desktop cùng góc spin — nếu user chụp desktop thấy cảnh ngày/khác hẳn thì gửi ảnh để đối chiếu tiếp. Nhãn: `NOT_VERIFIED` cho khẳng định "đúng gốc" ở mức pixel-perfect, nhưng không còn giả thuyết lỗi TGLMT khả thi nào đứng được.
+
+### Kiểm chứng
+- Test mới PASS: `test_spirv_uniform_tail_rewrite`, `test_cube_orientation_apple` (Metal).
+- `ctest` build-work: **227/227** — script đếm **142 passed + 85 skipped + 0 failed** (skipped +1 là cube test trên Null). Nhãn `REFERENCE_ONLY`; cube test nhãn `OTHER_GPU`.
+
+### Trạng thái / bước tiếp theo
+1. **Build lại dylib lần nữa** (để có fix tail-rewrite) → thử BSL/MakeUp lại trên A11; nếu shaderpack còn fail ở program khác, gửi dòng lỗi MSL đầu tiên (pattern còn lại đã biết: keyword ở struct-member, mảng const-ref).
+2. Đọc counters mới trên máy: `thrMs` tích luỹ 4921ms/1500f ≈ 3,3ms/f hiện là nút lớn nhất đã đo được (chờ CB do frames-in-flight=4 trong khi game commit ~21 CB/frame; `encNew` đã giảm nhờ AttachToFBO có điều kiện). Đợt tối ưu 2 sẽ dựa trên `uniMs/sampMs/idxMs` của cùng log đó.
+3. Ám xanh menu: so sánh với bản desktop cùng phiên bản 1.21.11 nếu còn nghi ngờ.
+
+---
+
+## Session 2026-12-11 (phiên 3) — Flicker nước/texture + Iris/BSL không bật được + hiệu năng + toàn vẹn test (4 subagent điều tra)
+
+### Triệu chứng (bằng chứng: `logTGLMT/latestlog.txt` 15491 dòng + ảnh IMG_3629/3632/3633, iPhone 8 Plus, A11)
+- Nước chớp nháy (cùng góc nhìn: có/không có mặt nước), nhiều texture khác cũng vậy; FPS ~18, CPU 100%, GPU ~50%.
+- Iris 1.10.8 + BSL_v10.1.9: `Failed to create shader rendering pipeline` ngay program `deferred` (`latestlog.txt:13493-13502`).
+- Perf counters: cửa sổ 600f cuối `dt=17188ms drawMs=5170 stallMs=307 noPipe=740(cộng dồn) mipBase=564659`; `glerr` 0x500 lặp trên glEnable/glDisable.
+
+### Nguyên nhân gốc + fix (file:line)
+1. **Shader BSL #1 — keyword C++ trong MSL.** Biến GLSL tên `new` (`bool new = texCoord.x > 0.5;`) được SPIRV-Cross giữ nguyên → Metal "expected unqualified-id". Fix: rename identifier trùng keyword Metal/C++ ở tầng SPIR-V (chỉ local Function-storage + tham số/hàm phụ; reflection không đổi) trong `src/gl/glsl_to_msl_spirv.cpp` (khối sau `set_msl_options`, chạy mỗi passAttempt).
+2. **Shader BSL #2 — const-ref không bind được constant.** Helper nhận `thread const T&`, chỗ gọi truyền `tglmt_u.<field>` (constant buffer sau fusion) → "address space mismatch". Fix: `PatchConstRefParams` ngay sau `msl.compile()` (`glsl_to_msl_spirv.cpp`): `thread const T&` → by-value `T` (chỉ param đơn-token trong danh sách tham số; inout/mutable giữ nguyên; mảng const-ref là giới hạn đã ghi trong code). Cả 2 đường compile/re-emit cùng qua `ConvertImpl`.
+3. **Flicker #1 — stride không phải bội 4.** VAO interleaved stride 27 (POSITION_COLOR_TEX_NORMAL) → iOS Metal từ chối PSO ("Vertex buffer stride is not a multiple of 4 bytes", 740 lần = đúng `noPipe` cộng dồn) và **không negative-cache** nên draw bị drop mọi lần thử + tốn compile fail mỗi draw. Fix: giãn buffer thành stride bội 4 ngay tại draw (cache theo contentGen trong `BufferObject.expanded*`, `include/tglmt/Context.h`; khối 2c trong `src/gl/gl_apple_draw.cpp`) + negative-cache pipeline ở Context (`pipe==nullptr` vẫn insert entry) + `kPipeCacheN` 8→32.
+4. **Flicker #2 — pool buffer mốc usedGen lệch ≥1 CB.** Trước đây đóng dấu lúc flush (trước khi draw encode); nay đóng dấu tại điểm bind bằng gen CB sắp chứa draw (`gl_apple_draw.cpp` khối vertex-bind) và mốc flush đổi thành committed+1 (`src/gl/gl_buffer.cpp`).
+5. **glEnable cap core bị chối oan.** `IsKnownEnableCap` thiếu CULL_FACE/POLYGON_OFFSET_FILL/LINE/POINT/DEBUG_OUTPUT_SYNCHRONOUS → glEnable bị INVALID_ENUM, cull/polygon-offset không bao giờ bật (`src/gl/gl_raster.cpp:40-60` + log hex khi chối). Kèm bug cùng lớp tìm thấy khi siết test: `glDrawBuffers` từ chối `GL_BACK` với n=1 trên default FB (GL 4.5+ §17.4.1 cho phép) — sửa ở `ValidateDrawBufferArray` (`src/gl/gl_framebuffer.cpp`).
+6. **Alias-guard sai với extension đã lên core.** `glSampleCoverageARB` bị chặn vì GL_ARB_multisample không nằm trong kExts ở Core 4.6 dù `glSampleCoverage` là core. Fix: `CoreFnAvailable(fn)` (`src/core/VersionGate.cpp` + `include/tglmt/VersionGate.h`, tra bảng gate theo tên) + generator `tools/gen_ext_aliases.py` OR điều kiện core vào guard; đã regen `gl_ext_aliases_gen.cpp`.
+7. **Hiệu năng (an toàn, đo được bằng counter):** `AttachToFBO` chỉ `FlushPendingEncoder` khi (tex,level,layer) thật sự đổi (`src/gl/gl_framebuffer.cpp`) — trước đây flush vô điều kiện kể cả re-attach trùng (~9 lần/frame); thêm timer `nsThrottle` luôn-đo + in `pipeMs/uniMs/uboMs/sampMs/idxMs/thrMs/strExp` vào dòng `ir` (`src/gl/glfw_shim.cpp`) để log thiết bị lần sau quy được 77µs/draw và phần chờ throttle (trước đây nằm ngoài mọi timer); `padBuf` UBO thành thread_local.
+
+### Toàn vẹn test (subagent D rà soát; user yêu cầu kiểm tra trực tiếp)
+- **P1 — hằng số sai dùng chung test+impl (PASS giả):** `CURRENT_TEXTURE_COORDS/CURRENT_RASTER_COLOR` hoán đổi 0x0B03/0x0B04 + nhãn SECONDARY sai (`src/gl/gl_get.cpp`, test `test_legacy_immediate`); subroutine stage pname lệch bậc 0x8DE5/0x8DE6/0x8E48/0x8E49 (`src/gl/gl_get_extra.cpp`, test `test_subroutine_api`); `FRAMEBUFFER_ATTACHMENT_OBJECT_TYPE` trả 0x8DE1 thay vì GL_TEXTURE=0x1702 (7 site impl + 2 test). Mọi trị đối chiếu header sinh từ gl.xml trước khi sửa.
+- **P2 — lỗi thật bị nuốt thành SKIP:** 9 site đổi sang FAIL (BuildProgram hỏng trong `test_core_draw`/`test_core_uniform_entrypoints`, fixture MSL compile hỏng trong `test_gpu_triangle_apple`, FBO tự dựng incomplete trong mdi/depth_only/query_samples, MSAA target nil sau khi pipeline OK, mesh compile/pipeline nil sau supportsMesh=true trong `test_gs_mesh_apple`). Giữ SKIP chỉ cho thiếu capability thật (no MTL device, fixture file vắng, constraining phần cứng đã query).
+- **P3 — cổng rỗng/thiếu tool vẫn PASS:** `test_mc_corpus` thêm ngưỡng `pairs>=35` + convert mọi VS orphan (`debug_point.vsh` trước đây bị bỏ qua âm thầm — nay in "1 VS-only orphan"); `GLSLProbeRunAll` trả -1 khi thiếu Metal toolchain (caller SKIP 77; `tools/glsl_probe` exit 2); các helper Metal-compile trong `test_glsl_builtin_legacy/modern_io`, `test_frag_out_scalar`, `test_helper_overloads`, `test_pack_regressions`, `test_converter_aquarium` đổi sang SKIP 77 khi thiếu tool; ngưỡng `all.size()>=328` cho cổng coverage.
+- **G1/§3 — smoke-only + hằng viết tay sai:** siết `test_ext_aliases` (mỗi cụm alias drain lỗi rồi assert glGetError==0 — nhờ đó lộ 4 lỗi thật ở mục 5/6 trên + 2 lỗi dùng sai hằng số ngay trong test: 0x0202 thay vì SRC_ALPHA, DrawBuffers trên default FBO), `test_enum_exts` (đọc lại TEXTURE_MIN_FILTER, check lỗi copy/draw), `test_draw_buffers2_p8` (assert COMPLETE theo spec); sửa trị thật tại `test_enum_behavior` (packed attrib types, REPLACE/NOTEQUAL, thêm readback dpfail/dppass), `test_texture_3d_types` (R16UI=0x8234; RED+DOUBLE thay nhãn R32F bịa), `test_debug_p4` (GL_TEXTURE=0x1702), `test_core41_contract` (RED_INTEGER=0x8D94), `test_fbo_completeness` (DEPTH_COMPONENT24=0x81A6), nhãn usage-hint sai ở 4 file.
+
+### Kiểm chứng (test ID + output thật, mọi con số do script đếm)
+- Test mới: `test_spirv_keyword_constref` (FAIL trước fix đúng 3 assert keyword/const-ref → PASS sau fix gồm cổng `xcrun metal`); `test_stride4_pipeline_apple` (Metal macOS PASS: pixel đỏ + `strideExpanded` tăng; lưu ý macOS validation lỏng hơn iOS nên bằng chứng nil-PSO là log A11, test khoá bằng counter giãn + pixel).
+- `ctest --test-dir build-work -j8`: **225/225** — đếm bằng script: **141 passed + 84 skipped + 0 failed**, `Total Test time = 68.34 sec`. Nhãn `REFERENCE_ONLY`.
+- build-metal-lib (OTHER_GPU, Mac Metal): `test_device_suite_apple` **78/78**, `test_stride4_pipeline_apple` PASS, `test_tess_cull_apple` PASS, `test_argument_table_limits` PASS, `test_mc_corpus` **35/35** (+orphan), `test_glsl_coverage` **324/324**, `test_water_translucent_apple` PASS.
+
+### Trạng thái / NOT_VERIFIED
+- `PARTIALLY_IMPLEMENTED`: mọi fix trên có test PASS ở REFERENCE_ONLY/OTHER_GPU; **chưa có nhãn `A11_DEVICE`** — bắt buộc build lại `libtglmt.dylib` từ cây này và đo lại trên iPhone 8 Plus (kỳ vọng: hết dòng `custom pipeline error` lặp, nước không chớp, BSL qua được `deferred`, đọc `thrMs/pipeMs/...` từ dòng `ir` mới để quyết định đợt tối ưu tiếp theo: uniform-generation skip dựng staging + dirty-check bind — cố ý chưa làm đợt này vì rủi ro stale thầm lặng phải đo trước).
+- Giới hạn còn lại đã biết: keyword ở struct-member/toàn cục (phase 2, chưa làm), tham số mảng const-ref, error-code INVALID_ENUM-vs-OPERATION ở vài nhánh DrawBuffer cũ giữ nguyên, `GL_TEXTURE_CUBE_MAP`-style cap chưa chốt.
+- Backlog test từ subagent D chưa làm đợt này: mustContain cho coverage GLSL (G2), oracle pixel tuyệt đối cho tess spacing (G3), biến thể macro lẫn (G4), quét hex→symbolic toàn bộ + script CI đối chiếu gl.xml (§3 gốc rễ: 5995 hex literal), tách bạch "passed chỉ phần Null" trong số liệu báo cáo (P3 phần đếm).
+- Đĩa còn ~1.2GB trống; không tạo build dir mới.
+
+### Bước tiếp theo
+1. Build lại dylib cho launcher → chạy lại trên A11: xác nhận 3 mục (nước hết chớp, BSL load được, `noPipe` đứng yên + đọc counters mới).
+2. Nếu BSL còn fail ở program khác: lấy dòng lỗi MSL đầu tiên trong log mới (đã có pattern rename/const-ref để mở rộng phase 2 nếu cần).
+3. Đợt tối ưu 2 theo số đo counters mới (uniform-gen/dirty-bind/prescan-index).
+
+---
+
+## Session 2026-12-10 (phiên 2) — Fix crash khởi động MC 1.21.11: FS input inactive (`texCoord0`) bị từ chối link ở đường SPIR-V
+
+### Triệu chứng (bằng chứng: `logTGLMT/latestlog.txt` + `crash-2026-12-11_06.29.27-client.txt`, iPhone 8 Plus, Witch 0.0.6, dylib build `143.d77990f+dirty`)
+- `Couldn't compile program for pipeline minecraft:pipeline/text_background: … Log output: error: fragment input not written by vertex: texCoord0` (`latestlog.txt:644-645`)
+- `Failed to load required shader programs: - minecraft:pipeline/text_background` → crash `Unexpected error` lúc reload đầu tiên.
+- Kèm theo: `Couldn't find source for VERTEX/FRAGMENT shader (minecraft:core/gui)` và `(minecraft:core/position_tex_color)` (`latestlog.txt:647-663`).
+
+### Nguyên nhân gốc (đã tái hiện bằng test trước khi sửa)
+- Shader 1.21.11 `rendertype_text_background.fsh` khai `in vec2 texCoord0;` nhưng **không đọc** nó trong `main` (inactive input); `.vsh` không output `texCoord0`. Desktop GL cho link OK: chỉ input **active** mới bắt buộc khớp VS output.
+- Converter handmade đã strip FS input không dùng (`src/gl/glsl_to_msl.cpp:11606-11671`, comment nêu đúng ca này) — nhưng `#version 330` core đi đường SPIR-V (D-015: VS/FS core ≥330 SPIRV-only), và adapter SPIR-V (`src/gl/glsl_to_msl_spirv.cpp`) chỉ lọc active cho sampled/storage image, uniform/storage buffer, atomic (`:1418-1424`) mà **không lọc `stage_inputs`/`stage_outputs`** ⇒ reflection còn `texCoord0` dù SPIRV-Cross đã prune khỏi MSL (dump thực tế: `TGLMT_FIn` chỉ có `vertexColor`) ⇒ varying-matching ở `src/gl/gl_program.cpp:1766-1778` từ chối link.
+- Corpus trong repo là 26.1.2 (fsh không còn khai `texCoord0` thừa) nên `test_mc_corpus` không bắt được.
+
+### Fix (`src/gl/glsl_to_msl_spirv.cpp:1425-1436`)
+- Thêm `keepActive(res.stage_inputs)` + `keepActive(res.stage_outputs)` ngay sau các `keepActive` sẵn có, cùng cơ chế `get_active_interface_variables()`. SPIRV-Cross force-enable mọi VS output (output chỉ khai báo vẫn có thể được stage sau đọc) nên lọc outputs là no-op cho VS, đúng ngữ nghĩa cho FS output không ghi; inputs chỉ giữ biến được đọc thật trong code tới được từ entry point.
+- Không nới lỏng varying-matching: input **active** mà VS không ghi vẫn fail (negative control trong test).
+
+### Kiểm chứng (test ID + output thật)
+- Test mới `tests/regression/test_regression_inactive_fs_input.cpp`: case tối thiểu (inactive `texCoord0` → link PASS + MSL không còn field), case nguyên bản 1.21.11 `rendertype_text_background` (inline `#moj_import` từ corpus → link PASS), negative control (input active thiếu VS output → link FAIL đúng thông điệp). **FAIL trước fix** với đúng chuỗi lỗi của device (`error: fragment input not written by vertex: texCoord0`, cả 2 case dương), **PASS sau fix** (exit 0).
+- MSL của cặp 1.21.11 (dump qua test): `xcrun -sdk macosx metal -c` biên dịch sạch cả VS lẫn FS; FS MSL không chứa `texCoord0`. Nhãn: Metal compiler phía macOS (`OTHER_GPU` phía trình biên dịch, chưa phải chạy GPU).
+- `ctest --test-dir build-work -j8`: **223/223** — đếm bằng script: **140 passed + 83 skipped (đúng nghĩa, exit 77) + 0 failed**, `Total Test time = 39.74 sec`. Nhãn `REFERENCE_ONLY` (Null backend).
+- `build-metal-lib` (`TGLMT_APPLE_METAL=ON`): `test_device_suite_apple` **78 pass, 0 fail, 0 skip** + test hồi quy mới PASS sau fix. Nhãn `OTHER_GPU` (Mac Metal).
+- `test_mc_corpus` PASS (`pairs=35 ok=35 variants=40 convertFail=0 linkFail=0 post=9/9`); `test_tess_spirv_raw`, `test_compute_spirv_raw`, `test_raw_abi_slots`, `test_dual_source` PASS.
+
+### Về 2 lỗi `gui` / `position_tex_color` "Couldn't find source"
+- Đối chiếu source 1.21.11 (`GlDevice.compileShader`: source lấy qua `ShaderSource.get(id,type)`, null → INVALID + log; `ShaderManager.apply`: gom mọi pipeline invalid vào `failedLoads` rồi mới ném `Failed to load required shader programs`): thông điệp fatal trong log **chỉ liệt kê `text_background`** ⇒ hai pipeline `gui`/`mojang_logo` vẫn hợp lệ tại thời điểm `apply` kiểm tra (cache từ lần compile lúc khởi động). Các dòng "Couldn't find source" xuất hiện ngay trước FATAL, sau khi `apply` gọi `clearPipelineCache()` — lazy-recompile trên đường recovery chạm `defaultShaderSource` cũ. Mẫu này cũng xuất hiện trong các log crash khác (NeoForge/Pojav) mỗi khi một pipeline required đầu tiên fail. Kết luận: triệu chứng phụ của lần reload đầu fail, không phải lỗi TGLMT độc lập; sửa `text_background` là gỡ nút thắt. **Chưa xác minh trên thiết bị** sau fix.
+
+### Trạng thái / NOT_VERIFIED
+- `PARTIALLY_IMPLEMENTED`: inactive FS input ở đường SPIR-V đã link đúng spec + có test PASS (Null + Metal compile + Mac GPU device-suite không hồi quy). Chưa có nhãn `A11_DEVICE`: **bắt buộc** build lại `libtglmt.dylib` từ cây nguồn hiện tại, cài vào Witch, chạy lại MC 1.21.11 trên iPhone 8 Plus và đối chiếu log (kỳ vọng: không còn `text_background` link fail; xác nhận luôn số phận 2 dòng `gui`/`position_tex_color`).
+- Đĩa: về ~1.7GB trống sau phiên này (đã dọn 226 binary thừa trong `build-metal-lib` do build toàn bộ test một lần; không tạo build dir mới).
+
+### Bước tiếp theo
+1. Build lại dylib cho launcher từ nguồn đã fix → test trên A11 thật (nhãn `A11_DEVICE`), cập nhật mục này.
+2. Nếu trên máy còn pipeline nào fail vì inactive IO ở stage khác (GS→FS ở `gl_program.cpp:707`, TES→FS), áp cùng nguyên tắc active-reflection thay vì nới matching.
+
+---
+
+## Session 2026-12-10 — D-015: audit toàn diện + fix lỗi nghiêm trọng, glslang/SPIRV-Cross đúng cách
+
+### Đã làm (file:line)
+- **Shader routing** (`src/gl/gl_shader.cpp:114-210`): bỏ substring-match trên
+  error text của glslang. Parse `#version`/profile/subroutine từ source trước
+  khi gọi SPIRV. VS/FS core ≥330: SPIRV-only, lỗi cứng. TCS/TES/compute:
+  SPIRV-Cross subset chưa phủ (gl_InstanceID trong tess, gl_in block) nên
+  fallback handmade CÓ LOG (link ép legacy khi trộn ABI qua `forceLegacyAll`).
+  Legacy <330/compat/subroutine đi thẳng handmade. ES fail rõ (A5).
+- **SPIRV-Cross đúng target** (`src/gl/glsl_to_msl_spirv.cpp:1366`): set
+  `platform=iOS` khi build iOS (trước mặc định macOS), giữ MSL 2.2.
+  Whitelist toàn bộ internal-param `spv*` (drawIndex/bufferSizes/swizzle/
+  viewMask/dynamicOffsets + tess) ở mọi stage, reserve slot khi đụng user
+  block, recompile lần 2; swizzle/viewMask/dynamicOffsets fail rõ thay vì
+  phát MSL vỡ. Location seed đếm slot thật (mat/array). Block offset dùng
+  DecorationOffset/ArrayStride/MatrixStride. Sampler array/separate-sampler
+  reflection đúng. Toàn bộ ConvertImpl bọc try/catch (exception không bay
+  qua C ABI). Clip-z cho raw TES (trước bị sót).
+- **Link** (`src/gl/gl_program.cpp`): sửa nullptr-deref trong `forceLegacyAll`;
+  VS capture bỏ đổi clip-z sớm (TCS/GS đọc gl_Position nguyên bản), GS
+  passthrough + legacy TES đổi đúng 1 lần ở output; raw tess so THEO TÊN
+  thay vì chỉ stride (lệch thứ tự → legacy); mọi text-patch MSL verify-hit
+  (trượt có điều kiện bắt buộc → link fail có infoLog), nhưng biến bị
+  SPIRV-Cross prune khỏi MSL thì không fail oan; FS separable cũng re-emit;
+  subroutine compute có reflection + dispatch qua helper.
+- **Metal bridge** (`src/metal/AppleMetalBridge.mm`): pipeline-cache key
+  bằng serial thay con tr.pop (6 đường) + thêm `normalized` vào
+  makeCustomPipeline key; encoder tự endEncoding khi huỷ (hết abort do
+  early-return); clearBuf thành pool chống race; uploadTexBytes tuân thủ
+  flush-clear-batch + chờ clear trên iOS-shared; MSAA-array guard Apple7
+  (A11 không có); stencil dùng cả front/back
+  (`setStencilFrontReferenceValue:backReferenceValue:` — tên selector cũ
+  bịa không tồn tại trong SDK).
+- **Context/draw** (`src/core/Context.cpp`, `src/gl/gl_apple_draw.cpp`):
+  counters thành shared_ptr + destructor chờ hết CB đang bay (hết
+  use-after-free của completed-handler); CommitAndWait flush cả render
+  encoder; gán `lastReadGen` tại điểm sample (guard trước là dead code);
+  encoder không reuse xuyên thay đổi depth attachment; sampler cache key
+  full-params (bỏ XOR-pack va chạm) + đọc MIN_LOD/WRAP_R; fallback-zero
+  buffer theo đúng size block; bind spvDrawIndex/spvBufferSizeConstants;
+  fallback context thread_local + sở hữu theo thread; ring 5→16 slot.
+- **GL core**: `glGetDoublev` tràn stack bằng API hợp lệ → buffer tạm đúng
+  số phần tử (`src/gl/gl_get.cpp:678`); không-context thì GateCheck đóng
+  (`src/core/VersionGate.cpp:62`); GetProcAddress + ext-alias wrappers chỉ
+  chạy khi extension được advertise (sinh bảng từ gl.xml); buffer
+  offset/size âm, hex sai hàng loạt theo registry; Bpp(format,type) đúng
+  type; glLineStipple nối implementation thật; validation hàng loạt
+  (raster/texture/sampler/framebuffer/draw-indirect Gen-Delete...);
+  name-stack/attrib-stack/SELECT-gating theo spec §5.2 (test cũ khoá hành
+  vi sai đã viết lại theo spec).
+- **Build/tests**: third_party thành submodule thật (gitlink
+  glslang 9dbe42fa + SPIRV-Cross 57e4efcc cherry-pick từ origin/main,
+  trước đây untracked); CMake thiếu third_party khi option ON →
+  FATAL_ERROR (`CMakeLists.txt:68`) thay vì im lặng dùng handmade; static
+  `.a` tự chứa qua libtool merge (trước còn 67 undefined symbol);
+  symbol glslang/spirv_cross khỏi .dylib: 1766 → 0 (hidden visibility);
+  xoá dead `src/compiler/backend/glslang/` (0 caller); CTest
+  SKIP_RETURN_CODE 77 + 111 chỗ skip return 77 (trước tính PASS giả).
+- **Generator bug**: `tools/gen_ext_aliases.py` dao động 719↔104 wrapper
+  tuỳ trạng thái file đích (đếm khai báo là định nghĩa) → sửa điều kiện
+  thành chỉ tính ĐỊNH NGHĨA, chạy 2 lần md5 giống nhau; regen
+  gen_c_exports/gen_stubs, cả hai `--check` OK (c_exports từ 545 → 1165
+  ext entry trong bảng proc).
+
+### Kiểm chứng (test ID + output thật)
+- `ctest -j8` build-work (Debug, Null): **222/222, 0 failed** — trong đó
+  **139 passed + 83 skipped đúng nghĩa** (SKIP_RETURN_CODE 77; trước đây
+  83 test này báo PASS giả trên Null). Nhãn `REFERENCE_ONLY`.
+- macOS GPU (`OTHER_GPU`), build-metal-lib bật tests: `test_device_suite_apple`
+  **78 pass, 0 fail, 0 skip**; `test_tess_draw_apple PASS` (mid=(255,0,0,255));
+  `test_blend_apple PASS`; `test_argument_table_limits PASS`.
+- `nm`: .dylib còn 0 symbol spirv_cross/glslang exported; link thử chương
+  trình rỗng với duy nhất `build-metal-lib/libtglmt.a` PASS (rc=0).
+- Corpus: `test_mc_corpus` 35/35 cặp (sau fix pruned-attribute tolerance),
+  `test_glsl_coverage` 324/324.
+
+### Trạng thái / NOT_VERIFIED
+- `PARTIALLY_IMPLEMENTED`: bool/half vector layout trong plain-uniform
+  reflection (chưa chứng minh được layout struct khớp MSL thật, cần ca
+  pixel/Metal-compile riêng); adjacency grouping khi không có GS;
+  samplerBuffer fallback còn sai loại (cần bridge API tạo buffer-texture);
+  tess input arraySize reflection (CP-array unsized) còn số giả 32;
+  glGetStringi chưa lọc extension theo version (inventory không có dữ
+  liệu min-version).
+- `NOT_VERIFIED` trên A11 thật cho toàn bộ đợt này (`A11_DEVICE` chưa có);
+  mọi kết quả trên là `REFERENCE_ONLY` (Null) hoặc `OTHER_GPU` (Mac).
+
+### Blocker
+1. Thiếu iPhone 8/X (A11) + Iris pack → chưa có nhãn `A11_DEVICE`.
+2. Đĩa còn ~2.2GB — không tạo thêm build dir; mọi build dùng lại
+   `build-work` / `build-metal-lib` sẵn có.
+
+### Bước tiếp theo
+1. Chạy Iris + pixel trên A11 (D14.9); đo để chốt bool/half layout bằng ca
+   Metal-compile thật.
+2. D14.8 phần còn lại: argument-buffer fallback khi >31 buffer.
+3. Bridge API cho buffer-texture (samplerBuffer fallback đúng loại);
+   lọc ext-list theo version khi có dữ liệu registry.
+
+---
+
 ## Session 2026-11-28 — D14.8 preflight: sampler 16 / texture 96
 
 ### Đã làm (file:line)
@@ -26,16 +292,18 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 
 ### Kiểm chứng (test ID + output thật)
 - `ctest -j8` trong `build-work`: **222/222 PASS**, `Total Test time (real) =
-  44.40 sec` — nhãn `REFERENCE_ONLY`.
-- `test_argument_table_limits` PASS; output thật:
+  48.09 sec` — nhãn `REFERENCE_ONLY` (Null).
+- `test_argument_table_limits` PASS trên macOS GPU: `[null]` + `[apple]`,
+  16 sampler link compile 3 MSL library, 17 sampler fail preflight; output thật:
   `error: fragment dùng 17 sampler, vượt Metal sampler argument table (16) —
-  HARDWARE_LIMITED`.
+  HARDWARE_LIMITED` — nhãn `OTHER_GPU` cho phần apple.
 - `test_glsl_coverage` 324/324 case PASS sau khi đổi query 16.
 - `build-work` và `build-metal-lib` rebuild PASS.
 
 ### Trạng thái
 - `HARDWARE_LIMITED` + preflight: sampler >16 / texture >96 bị chặn ở link;
-  `GL_MAX_TEXTURE_IMAGE_UNITS` = 16.
+  `GL_MAX_TEXTURE_IMAGE_UNITS` = 16. Đã xác nhận trên macOS GPU
+  (`OTHER_GPU`), chưa trên A11.
 - `PARTIALLY_IMPLEMENTED`: argument buffer fallback khi >31 buffer **chưa
   làm**; `GL_MAX_UNIFORM_BUFFER_BINDINGS` vẫn 36 và converter vẫn fail slot
   >30.

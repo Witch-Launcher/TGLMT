@@ -154,7 +154,8 @@ static void TestApple() {
     glFramebufferTexture2D(0x8D40, 0x8CE0 /*COLOR_ATTACHMENT0*/, 0x0DE1, tex, 0);
     glFramebufferRenderbuffer(0x8D40, 0x8D00 /*DEPTH_ATTACHMENT*/, 0x8D41, depthRb);
     if (glCheckFramebufferStatus(0x8D40) != 0x8CD5 /*COMPLETE*/) {
-        printf("test_query_samples_passed SKIP apple: FBO incomplete\n");
+        printf("test_query_samples_passed FAIL apple: FBO tự dựng incomplete\n");
+        ++Fails;
         return;
     }
 

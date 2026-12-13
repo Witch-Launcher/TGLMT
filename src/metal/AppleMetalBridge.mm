@@ -1,8 +1,9 @@
 // AppleMetalBridge.mm — Objective-C++ cầu sang <Metal/Metal.h> gốc Apple (M5: encode thật).
 // Tương đương 1-1 với metal-cpp (MTL::Device::newBuffer, newLibraryWithSource, ...).
-// Phạm vi M5 (ghi rõ): offscreen render target + 1 pipeline layout chuẩn TGLMT
-// (pos float2 @0 + color float4 @1, stride 24) + readback. Map đầy đủ
-// VAO->MTLVertexDescriptor từ StateTracker là M5b (chưa làm, không giả vờ).
+// Phạm vi M5 (ghi rõ): offscreen render target + pipeline layout chuẩn TGLMT
+// (pos float2 @0 + color float4 @1, stride 24) + readback. Đường GL-driven
+// dùng makeCustomPipeline (CustomAttrib -> MTLVertexDescriptor, PipelineOpts
+// bake depth/stencil/blend) — VAO map qua đường đó, không phải layout chuẩn.
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h> // presentTarget (cả iOS lẫn macOS đều có QuartzCore)
@@ -436,6 +437,9 @@ private:
 // KHÔNG dùng con trỏ: glLinkProgram giải phóng library cũ, allocator hay trả
 // lại đúng địa chỉ cũ ⇒ cache trùng ⇒ dùng lại pipeline của shader cũ).
 static std::atomic<uint64_t> gLibrarySerial{1};
+// Serial từng AppleDevice (xem IDevice::deviceSerial). Bắt đầu từ 2:
+// số 1 dành cho NullDevice để serial duy nhất trên toàn process.
+static std::atomic<uint64_t> gDeviceSerial{2};
 
 class AppleLibrary : public ILibrary {
 public:
@@ -502,6 +506,16 @@ public:
                         std::shared_ptr<SharedDiag> diag)
         : cb_(cb), log_(std::move(log)), diag_(std::move(diag)) {
         enc_ = cb ? [cb computeCommandEncoder] : nil;
+    }
+    // Encoder bị huỷ khi chưa endEncoding → Metal abort "released without
+    // endEncoding". Tự kết thúc tại đây (CHỈ endEncoding, không commit —
+    // việc commit thuộc về caller/device như đường thường).
+    ~AppleComputeEncoder() {
+        if (!ended_ && !committed_ && enc_) {
+            @try { [enc_ endEncoding]; } @catch (NSException*) {}
+            ended_ = true;
+            enc_ = nil;
+        }
     }
     void setPipeline(IComputePipeline* p) override {
         if (!enc_ || !p) return;
@@ -571,7 +585,8 @@ public:
     }
     // P1 deferred: in-flight tracking (ThrottleGpu + staging hazard) cần thấy CB
     // compute như CB render.
-    void setCounters(std::atomic<uint64_t>* committed, std::atomic<uint64_t>* completed) {
+    void setCounters(std::shared_ptr<std::atomic<uint64_t>> committed,
+                     std::shared_ptr<std::atomic<uint64_t>> completed) {
         countCommitted_ = committed;
         countCompleted_ = completed;
     }
@@ -580,14 +595,15 @@ public:
         commitObs_ = std::move(obs);
     }
     void endEncodingNoCommit() override {
-        if (!enc_) return;
+        if (!enc_) { ended_ = true; return; }
         [enc_ endEncoding];
+        ended_ = true;
         enc_ = nil;
     }
     void commitNoWait() override {
         if (!cb_ || committed_) return;
         if (countCompleted_) {
-            std::atomic<uint64_t>* done = countCompleted_;
+            auto done = countCompleted_; // shared_ptr: block giữ bản sao theo giá trị
             [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
                 done->fetch_add(1, std::memory_order_relaxed);
             }];
@@ -642,9 +658,9 @@ private:
     std::function<void(void*)> commitObs_; // báo device CB vừa commit
     LogFn log_;
     std::shared_ptr<SharedDiag> diag_;
-    std::atomic<uint64_t>* countCommitted_ = nullptr;
-    std::atomic<uint64_t>* countCompleted_ = nullptr;
+    std::shared_ptr<std::atomic<uint64_t>> countCommitted_, countCompleted_;
     bool committed_ = false;
+    bool ended_ = false;
 };
 
 // Render target đầy đủ: color (+resolve khi MSAA) + depth tùy chọn.
@@ -847,8 +863,8 @@ public:
     AppleRenderEncoder(id<MTLCommandBuffer> cb, id<MTLRenderCommandEncoder> enc,
                        id<MTLTexture> target, LogFn log = nullptr,
                        std::shared_ptr<SharedDiag> diag = nullptr,
-                       std::atomic<uint64_t>* committed = nullptr,
-                       std::atomic<uint64_t>* completed = nullptr,
+                       std::shared_ptr<std::atomic<uint64_t>> committed = nullptr,
+                       std::shared_ptr<std::atomic<uint64_t>> completed = nullptr,
                        bool ownCB = true)
         : cb_(cb), enc_(enc), target_(target), log_(log), diag_(diag),
           countCommitted_(committed), countCompleted_(completed), ok_(cb && enc),
@@ -860,6 +876,16 @@ public:
         // -Wunsupported-availability-guard.
         if (@available(macOS 10.15, iOS 13.0, *)) {
             if (cb) visCounting_ = [cb.device supportsFamily:MTLGPUFamilyApple3];
+        }
+    }
+    // Encoder bị huỷ khi chưa endEncoding → Metal abort. Tự kết thúc tại đây
+    // (CHỈ endEncoding, không commit — caller/device sở hữu việc commit như
+    // đường thường; clear-batch dùng chung CB vẫn được flushClearBatch commit).
+    ~AppleRenderEncoder() {
+        if (!ended_ && enc_) {
+            @try { [enc_ endEncoding]; } @catch (NSException*) {}
+            ended_ = true;
+            enc_ = nil;
         }
     }
     void setVisibilitySlotProvider(std::function<uint64_t()> p) override {
@@ -956,7 +982,10 @@ public:
     }
     void setStencilReference(int front, int back) override {
         if (!ok_) return;
-        [enc_ setStencilReferenceValue:(uint32_t)front]; // Metal 1 ref cho cả 2 mặt
+        stencilFront_ = front;
+        stencilBack_ = back;
+        [enc_ setStencilFrontReferenceValue:(uint32_t)front
+                       backReferenceValue:(uint32_t)back];
     }
     void setFragmentTexture(ITexture* t, uint32_t idx) override {
         if (!ok_ || !t) return;
@@ -1037,6 +1066,7 @@ public:
     bool endAndCommitNoWait() override {
         if (!enc_ || !cb_) return false;
         [enc_ endEncoding];
+        ended_ = true;
         enc_ = nil;
         // p7: encoder clear-ONLY dùng chung command buffer (ownCB_=false) —
         // chỉ endEncoding, KHÔNG commit. Device commit 1 lần cho cả batch
@@ -1048,7 +1078,7 @@ public:
         // thì không biết khi nào an toàn ghi lại shared memory → phải
         // commitAndWait mỗi frame (mất pipeline, +latency).
         if (countCompleted_) {
-            std::atomic<uint64_t>* done = countCompleted_;
+            auto done = countCompleted_; // shared_ptr: block giữ bản sao theo giá trị
             [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
                 done->fetch_add(1, std::memory_order_relaxed);
             }];
@@ -1095,11 +1125,12 @@ public:
         NoteInflightCB(cb_); // p6: ThrottleGpu chờ CB này thay vì drain cả pipeline
         return ok_;
     }
-    void setCompletedCounter(std::atomic<uint64_t>* c) { countCompleted_ = c; }
+    void setCompletedCounter(std::shared_ptr<std::atomic<uint64_t>> c) { countCompleted_ = c; }
     void noteCommit() { NoteCommit(); }
     bool endAndCommit() override {
         if (!enc_ || !cb_) return false;
         [enc_ endEncoding];
+        ended_ = true;
         enc_ = nil;
         // p7: encoder clear-ONLY dùng chung CB (ownCB_=false) — CB chưa commit,
         // không thể waitUntilCompleted ở đây. Device flushClearBatch sẽ commit.
@@ -1110,6 +1141,15 @@ public:
         id<MTLBlitCommandEncoder> blit = [cb_ blitCommandEncoder];
         if (blit && target_) { [blit synchronizeResource:target_]; [blit endEncoding]; }
 #endif
+        // Đếm như mọi đường commit khác (present/NoWait): thiếu handler thì
+        // completed hụt so với committed → ThrottleGpu tưởng còn frame bay.
+        if (countCompleted_) {
+            auto done = countCompleted_; // shared_ptr: block giữ bản sao theo giá trị
+            [cb_ addCompletedHandler:^(id<MTLCommandBuffer>) {
+                done->fetch_add(1, std::memory_order_relaxed);
+            }];
+        }
+        NoteCommit();
         [cb_ commit];
         if (commitObs_) commitObs_((__bridge void*)cb_);
         [cb_ waitUntilCompleted];
@@ -1135,8 +1175,9 @@ private:
     id<MTLTexture> target_;
     LogFn log_;
     std::shared_ptr<SharedDiag> diag_;
-    std::atomic<uint64_t>* countCommitted_ = nullptr;
-    std::atomic<uint64_t>* countCompleted_ = nullptr;
+    std::shared_ptr<std::atomic<uint64_t>> countCommitted_, countCompleted_;
+    bool ended_ = false;
+    int stencilFront_ = 0, stencilBack_ = 0;
     bool ok_;
     bool ownCB_ = true; // p7: false = clear-ONLY encoder dùng chung CB batch
     bool visCounting_ = false;               // Metal Counting mode (đếm số sample)
@@ -1179,6 +1220,7 @@ public:
             ([dev_.name UTF8String] ? [dev_.name UTF8String] : "MTLDevice") + ")";
     }
     bool isNull() const override { return false; }
+    uint64_t deviceSerial() const override { return serial_; }
     size_t availableMemoryBytes() const override {
 #if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
         return (size_t)os_proc_available_memory();
@@ -1365,7 +1407,15 @@ public:
             // 2048/4096 (16-64MB) là khoản RAM tạm lớn dưới áp lực Jetsam.
             // macOS Managed vẫn staging+blit: replaceRegion+synchronizeResource
             // trên máy này từng chép GPU copy (rỗng) đè CPU copy → mất dữ liệu.
+            // Invariant clear-batch: commit clear đang dồn TRƯỚC mọi CB/upload
+            // mới để thứ tự queue = thứ tự gọi GL. Nhánh Managed tạo CB blit
+            // trên cùng queue nên chỉ cần commit trước (GPU tự tuần tự).
+            id<MTLCommandBuffer> flushedClr = FlushClearBatchCB();
             if ([t storageMode] == MTLStorageModeShared) {
+                // Ghi CPU thẳng vào shared memory KHÔNG đi qua GPU queue: nếu
+                // clear-batch vừa commit còn đang bay, GPU clear có thể chạy
+                // SAU lần ghi này và đè mất dữ liệu → chờ đúng CB clear đó.
+                if (flushedClr) [flushedClr waitUntilCompleted];
                 if ([t textureType] == MTLTextureType3D) {
                     [t replaceRegion:MTLRegionMake3D(x, y, z, w, h, 1)
                          mipmapLevel:level slice:0 withBytes:data
@@ -1591,6 +1641,17 @@ public:
     std::shared_ptr<ITexture> newTexture2DArray(uint32_t w, uint32_t h,
                                                 uint32_t layers, PixelFormat f) override {
         if (!w || !h || !layers) return nullptr;
+        // Trần như newTexture (2D: 16384) + arrayLength (khớp GL_MAX_ARRAY_TEXTURE_LAYERS=2048).
+        const NSUInteger maxD = 16384;
+        const NSUInteger maxLayers = 2048;
+        if (w > maxD || h > maxD || layers > maxLayers) {
+            if (log_)
+                log_("TGLMT: newTexture2DArray " + std::to_string(w) + "x" +
+                     std::to_string(h) + "x" + std::to_string(layers) +
+                     " vuot Metal max (dim " + std::to_string(maxD) + ", layers " +
+                     std::to_string(maxLayers) + ") → bỏ qua");
+            return nullptr;
+        }
         MTLTextureDescriptor* td = [[MTLTextureDescriptor alloc] init];
         td.textureType = MTLTextureType2DArray;
         td.pixelFormat = ToMTL(f);
@@ -1620,6 +1681,16 @@ public:
                                                       uint32_t levels,
                                                       PixelFormat f) override {
         if (!w || !h || !layers || !levels) return nullptr;
+        const NSUInteger maxD = 16384;
+        const NSUInteger maxLayers = 2048;
+        if (w > maxD || h > maxD || layers > maxLayers) {
+            if (log_)
+                log_("TGLMT: newTexture2DArrayLevels " + std::to_string(w) + "x" +
+                     std::to_string(h) + "x" + std::to_string(layers) +
+                     " vuot Metal max (dim " + std::to_string(maxD) + ", layers " +
+                     std::to_string(maxLayers) + ") → bỏ qua");
+            return nullptr;
+        }
         MTLTextureDescriptor* td = [[MTLTextureDescriptor alloc] init];
         td.textureType = MTLTextureType2DArray;
         td.pixelFormat = ToMTL(f);
@@ -1644,8 +1715,17 @@ public:
         return tex;
     }
     std::shared_ptr<ITexture> newTexture3DLevels(uint32_t w, uint32_t h, uint32_t d,
-                                                 uint32_t levels, PixelFormat f) override {
+                                                  uint32_t levels, PixelFormat f) override {
         if (!w || !h || !d || !levels) return nullptr;
+        // Trần như newTexture3D (maxTextureDimension3D A9+ = 2048).
+        const NSUInteger maxD = 2048;
+        if (w > maxD || h > maxD || d > maxD) {
+            if (log_)
+                log_("TGLMT: newTexture3DLevels " + std::to_string(w) + "x" +
+                     std::to_string(h) + "x" + std::to_string(d) +
+                     " vuot Metal max 3D (" + std::to_string(maxD) + ") → bỏ qua");
+            return nullptr;
+        }
         if (f == PixelFormat::Depth32Float || f == PixelFormat::Depth24Stencil8) {
             if (log_) log_("TGLMT: newTexture3DLevels depth/stencil unsupported → bỏ qua");
             return nullptr;
@@ -1707,8 +1787,8 @@ public:
     std::shared_ptr<IEncoder> makeEncoder() override {
         return std::make_shared<TraceEncoder>(trace_);
     }
-    void setCommandBufferCounters(std::atomic<uint64_t>* committed,
-                                  std::atomic<uint64_t>* completed) override {
+    void setCommandBufferCounters(std::shared_ptr<std::atomic<uint64_t>> committed,
+                                  std::shared_ptr<std::atomic<uint64_t>> completed) override {
         cbCommitted_ = committed;
         cbCompleted_ = completed;
     }
@@ -1737,16 +1817,23 @@ public:
     // + 1 commit (đo 0.7ms/clear trên A11). Metal cho phép N render encoder
     // nối tiếp trên cùng CB (endEncoding rồi renderCommandEncoderWithDescriptor
     // lần nữa) → CPU chỉ tốn 1 alloc + 1 commit cho cả batch.
-    // THỨ TỰ VẪN ĐÚNG: mọi method khác tạo CB mới đều flushClearBatch() TRƯỚC,
-    // nên commit order = thứ tự gọi GL. Invariant: clrCB_ != nil ⟺ không có
-    // encoder draw nào đang mở (makeRenderEncoderActions/Load đều flush trước).
-    void flushClearBatch() override {
-        if (!clrCB_) return;
+    // THỨ TỰ VẪN ĐÚNG: mọi method khác tạo CB mới đều flushClearBatch() TRƯỚC
+    // (kể cả uploadTexBytes — nhánh shared chờ thêm CB clear hoàn tất trước
+    // khi ghi CPU, xem đó), nên commit order = thứ tự gọi GL. Invariant:
+    // clrCB_ != nil ⟺ không có encoder draw nào đang mở
+    // (makeRenderEncoderActions/Load đều flush trước).
+    void flushClearBatch() override { (void)FlushClearBatchCB(); }
+    // Bản trả handle CB clear vừa commit (nil nếu không có batch nào đang dồn)
+    // cho caller cần chờ ĐÚNG CB đó (uploadTexBytes nhánh CPU-shared). Giao
+    // diện IDevice giữ void flushClearBatch() như contract cũ.
+    id<MTLCommandBuffer> FlushClearBatchCB() {
+        if (!clrCB_) return nil;
         id<MTLCommandBuffer> cb = clrCB_;
         clrCB_ = nil;
         clrEncN_ = 0;
         ++clrCBCommits_;
         FinishCB(cb);
+        return cb;
     }
     uint64_t clearBatchCommits() const override { return clrCBCommits_; }
     void commitAndWait() override {
@@ -1756,10 +1843,12 @@ public:
         if (!queue_) return;
         id<MTLCommandBuffer> cb = [queue_ commandBuffer];
         if (!cb) return;
-        if (cbCompleted_)
+        if (cbCompleted_) {
+            auto done = cbCompleted_; // shared_ptr: block giữ bản sao theo giá trị
             [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-                cbCompleted_->fetch_add(1, std::memory_order_relaxed);
+                done->fetch_add(1, std::memory_order_relaxed);
             }];
+        }
         NoteCommit(cb);
         [cb commit];
         [cb waitUntilCompleted];
@@ -1809,8 +1898,8 @@ public:
         if (!alVs || !alFs || !vsFn || !fsFn) return nullptr;
         // Key bằng std::string (không dùng buffer cố định: 2 con trỏ + tên hàm
         // dài có thể vượt 64 byte gây cắt key và đụng cache sai pipeline).
-        std::string key = std::to_string((uintptr_t)alVs) + "|" + vsFn + "|" +
-                          std::to_string((uintptr_t)alFs) + "|" + fsFn + "|" +
+        std::string key = std::to_string(alVs->identity()) + "|" + vsFn + "|" +
+                          std::to_string(alFs->identity()) + "|" + fsFn + "|" +
                           std::to_string((uint32_t)fmt) +
                           "|I" + std::to_string(usesStageIn ? 1 : 0);
         {   // pipeline cache (M5): cùng key không biên dịch lại
@@ -1856,8 +1945,8 @@ public:
         AppleLibrary* alVs = dynamic_cast<AppleLibrary*>(vsLib);
         AppleLibrary* alFs = dynamic_cast<AppleLibrary*>(fsLib);
         if (!alVs || !alFs || !vsFn || !fsFn) return nullptr;
-        std::string key = "depth|" + std::to_string((uintptr_t)alVs) + "|" + vsFn + "|" +
-                          std::to_string((uintptr_t)alFs) + "|" + fsFn + "|" +
+        std::string key = "depth|" + std::to_string(alVs->identity()) + "|" + vsFn + "|" +
+                          std::to_string(alFs->identity()) + "|" + fsFn + "|" +
                           std::to_string((uint32_t)fmt) +
                           "|I" + std::to_string(usesStageIn ? 1 : 0);
         {
@@ -1889,8 +1978,8 @@ public:
         if (!alVs || !alFs || !postTessFn || !fsFn) return nullptr;
         if (controlPoints == 0 || controlPoints > 32) return nullptr; // MSL spec: N 0..32
         if (partitionMode > 2) return nullptr; // 0=equal, 1=frac_even, 2=frac_odd
-        std::string key = "tess|" + std::to_string((uintptr_t)alVs) + "|" + postTessFn + "|" +
-                          std::to_string((uintptr_t)alFs) + "|" + fsFn + "|" +
+        std::string key = "tess|" + std::to_string(alVs->identity()) + "|" + postTessFn + "|" +
+                          std::to_string(alFs->identity()) + "|" + fsFn + "|" +
                           std::to_string((uint32_t)fmt) + "|" + std::to_string(controlPoints) +
                           "|S" + std::to_string(samples) + "|C" +
                           std::to_string(colorFmts ? colorCount : 1) +
@@ -2100,10 +2189,12 @@ public:
             // Handler + đếm cho MỌI frame present (không chỉ 3 frame probe):
             // thiếu → cbCommitted - cbCompleted âm/dương sai, ThrottleGpu phải
             // CommitAndWait mỗi frame.
-            if (cbCompleted_)
+            if (cbCompleted_) {
+                auto done = cbCompleted_; // shared_ptr: block giữ bản sao theo giá trị
                 [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-                    cbCompleted_->fetch_add(1, std::memory_order_relaxed);
+                    done->fetch_add(1, std::memory_order_relaxed);
                 }];
+            }
             NoteCommit(cb);
             // PHẢI commit ở đây cho mọi frame. Nhánh probe trước đây nuốt
             // commit → frame ≥ 4 không bao giờ present (màn đóng băng đúng
@@ -2244,6 +2335,14 @@ public:
             return std::make_shared<AppleTarget>(res->get(), fmt, res->get(), nil, w, h,
                                                  false, false, 1);
         }
+        // MTLTextureType2DMultisampleArray cần GPU family Apple7 (A17/M3+);
+        // A11 là Apple4 → tạo texture sẽ abort validation. GL layer xử lý nullptr.
+        if (![dev_ supportsFamily:MTLGPUFamilyApple7]) {
+            if (log_)
+                log_("TGLMT: makeMSAATargetLayered khong ho tro MTLTextureType2DMultisampleArray "
+                     "(can Apple7+, A11=Apple4) -> nullptr");
+            return nullptr;
+        }
         MTLTextureDescriptor* md = [[MTLTextureDescriptor alloc] init];
         md.textureType = MTLTextureType2DMultisampleArray;
         md.pixelFormat = mfmt;
@@ -2271,8 +2370,8 @@ public:
         AppleLibrary* alFs = dynamic_cast<AppleLibrary*>(fsLib);
         if (!alVs || !alFs || !vsFn || !fsFn || samples < 2) return nullptr;
         std::string key = "msaa|" + std::to_string(samples) + "|" +
-                          std::to_string((uintptr_t)alVs) + "|" + vsFn + "|" +
-                          std::to_string((uintptr_t)alFs) + "|" + fsFn + "|" +
+                          std::to_string(alVs->identity()) + "|" + vsFn + "|" +
+                          std::to_string(alFs->identity()) + "|" + fsFn + "|" +
                           std::to_string((uint32_t)fmt);
         {
             std::lock_guard<std::mutex> l(pmu_);
@@ -2345,10 +2444,12 @@ public:
                      destinationLevel:0 destinationOrigin:dd];
             }
             [blit endEncoding];
-            if (cbCompleted_)
+            if (cbCompleted_) {
+                auto done = cbCompleted_; // shared_ptr: block giữ bản sao theo giá trị
                 [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-                    cbCompleted_->fetch_add(1, std::memory_order_relaxed);
+                    done->fetch_add(1, std::memory_order_relaxed);
                 }];
+            }
             NoteCommit(cb);
             [cb commit];
             NoteInflightCB(cb);
@@ -2375,10 +2476,12 @@ public:
             [blit copyFromTexture:s sourceSlice:0 sourceLevel:0 sourceOrigin:so sourceSize:ss
                         toTexture:d destinationSlice:0 destinationLevel:0 destinationOrigin:dd];
             [blit endEncoding];
-            if (cbCompleted_)
+            if (cbCompleted_) {
+                auto done = cbCompleted_; // shared_ptr: block giữ bản sao theo giá trị
                 [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-                    cbCompleted_->fetch_add(1, std::memory_order_relaxed);
+                    done->fetch_add(1, std::memory_order_relaxed);
                 }];
+            }
             NoteCommit(cb);
             [cb commit];
             NoteInflightCB(cb); // p6
@@ -2543,8 +2646,8 @@ public:
         if (!cls) return nullptr;
         SEL sel = @selector(newRenderPipelineStateWithMeshDescriptor:options:reflection:error:);
         if (![dev_ respondsToSelector:sel]) return nullptr;
-        std::string key = "mesh|" + std::to_string((uintptr_t)alMesh) + "|" + meshFn + "|" +
-                          std::to_string((uintptr_t)alFs) + "|" + fsFn + "|" +
+        std::string key = "mesh|" + std::to_string(alMesh->identity()) + "|" + meshFn + "|" +
+                          std::to_string(alFs->identity()) + "|" + fsFn + "|" +
                           std::to_string((uint32_t)fmt);
         {
             std::lock_guard<std::mutex> l(pmu_);
@@ -2709,6 +2812,7 @@ public:
         for (uint32_t i = 0; i < nAttribs; ++i)
             key += std::to_string(attribs[i].loc) + "," + std::to_string(attribs[i].size) +
                    "," + std::to_string(attribs[i].type) + "," +
+                   std::to_string(attribs[i].normalized ? 1 : 0) + "," +
                    std::to_string(attribs[i].offset) + "," +
                    std::to_string(attribs[i].bufferIndex) + "," +
                    std::to_string(attribs[i].divisor) + "," +
@@ -2752,6 +2856,7 @@ public:
         key += hasDepthAttach ? "D" : "-";
         key += std::to_string((uint32_t)dFmt) + "|";
         key += "S" + std::to_string(samples);
+        key += "|AC" + std::to_string((opts && opts->alphaToCoverageEnabled) ? 1 : 0);
         const StencilDesc& sd = opts ? opts->stencilDesc : StencilDesc{};
         if (useStencil) {
             key += "T";
@@ -2820,6 +2925,7 @@ public:
             d.depthAttachmentPixelFormat = ToMTL(dFmt);
         }
         d.rasterSampleCount = samples;
+        d.alphaToCoverageEnabled = (opts && opts->alphaToCoverageEnabled) ? YES : NO;
         NSError* e = nil;
         // Chẩn đoán đen màn hình: PSO compile đồng bộ trên render thread, A11 có
         // thể mất hàng giây/shader đầu. Log mỗi lần miss để latestlog thấy được
@@ -2922,6 +3028,7 @@ public:
         d.magFilter = ToMTLFilter(sd.magFilter);
         d.sAddressMode = ToMTLWrap(sd.sWrap);
         d.tAddressMode = ToMTLWrap(sd.tWrap);
+        if (sd.rWrap != 0) d.rAddressMode = ToMTLWrap(sd.rWrap);
         // Mipmap linear khi đủ levels; texture 1 level thì tắt lọc mip để
         // A11 không fetch LOD>0 (fault/đen với minfilter mipmap).
         // Compare sampler (sampler2DShadow): Metal bắt buộc mipFilter=
@@ -2952,8 +3059,8 @@ public:
         AppleLibrary* alVs = dynamic_cast<AppleLibrary*>(vsLib);
         AppleLibrary* alFs = dynamic_cast<AppleLibrary*>(fsLib);
         if (!alVs || !alFs || !vsFn || !fsFn) return nullptr;
-        std::string key = "blend|" + std::to_string((uintptr_t)alVs) + "|" + vsFn + "|" +
-                          std::to_string((uintptr_t)alFs) + "|" + fsFn + "|" +
+        std::string key = "blend|" + std::to_string(alVs->identity()) + "|" + vsFn + "|" +
+                          std::to_string(alFs->identity()) + "|" + fsFn + "|" +
                           std::to_string((uint32_t)fmt) + "|";
         for (uint32_t i = 0; i < blendCount && i < 8; ++i) {
             const AttachmentBlend& b = blends[i];
@@ -3226,6 +3333,12 @@ public:
             if (flipSampler_) [enc setFragmentSamplerState:flipSampler_ atIndex:0];
             [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
             [enc endEncoding];
+            if (cbCompleted_) {
+                auto done = cbCompleted_; // shared_ptr: block giữ bản sao theo giá trị
+                [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
+                    done->fetch_add(1, std::memory_order_relaxed);
+                }];
+            }
             NoteCommit(cb);
             [cb commit];
             [cb waitUntilCompleted];
@@ -3246,10 +3359,12 @@ public:
         }
         [blit endEncoding];
         [cb presentDrawable:drawable];
-        if (cbCompleted_)
+        if (cbCompleted_) {
+            auto done = cbCompleted_; // shared_ptr: block giữ bản sao theo giá trị
             [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-                cbCompleted_->fetch_add(1, std::memory_order_relaxed);
+                done->fetch_add(1, std::memory_order_relaxed);
             }];
+        }
         NoteCommit(cb);
         [cb commit];
         return true;
@@ -3331,10 +3446,12 @@ public:
     // p7: 1 commit cho cả batch clear (handler + đếm + inflight tracking).
     void FinishCB(id<MTLCommandBuffer> cb) {
         if (!cb) return;
-        if (cbCompleted_)
+        if (cbCompleted_) {
+            auto done = cbCompleted_; // shared_ptr: block giữ bản sao theo giá trị
             [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-                cbCompleted_->fetch_add(1, std::memory_order_relaxed);
+                done->fetch_add(1, std::memory_order_relaxed);
             }];
+        }
         NoteCommit(cb);
         [cb commit];
         NoteInflightCB(cb);
@@ -3372,17 +3489,40 @@ public:
         // stride 256 (rule blit buffer copy); row thật w*4 byte đầu.
         size_t stride = (((size_t)w * 4) + 255) & ~(size_t)255;
         size_t need = stride * h;
-        // Buffer clear TÁI SỬ DỤNG (grow-on-demand). GuiItemAtlas clear 1 slot /
-        // item / frame (~300 lần) → newBufferWithBytes mỗi lần là ~300
-        // MTLBuffer + commit mỗi frame: vừa nặng vừa dễ chạm giới hạn
-        // submissions của iOS (mọi CB sau bị bỏ → mọi ô atlas đổ trống).
-        if (!clearBuf_ || clearBufSize_ < need) {
-            clearBuf_ = [dev_ newBufferWithLength:(NSUInteger)need
-                                          options:MTLResourceStorageModeShared];
-            if (!clearBuf_) return false;
-            clearBufSize_ = need;
+        // Pool buffer clear thay vì 1 buffer dùng chung: 1 buffer bị ghi đè
+        // trong khi CB blit trước chưa execute → GPU đọc dữ liệu lần ghi sau.
+        // Entry chỉ tái dùng khi CB của lần dùng trước đã hoàn tất
+        // (commitGen <= completed hiện tại qua shared counters). Pool tối đa
+        // kClearBufPoolMax, quá thì cấp buffer tạm không giữ lại; chưa gắn
+        // counters thì không biết GPU xong chưa → cấp mới mỗi lần.
+        const bool haveCounters = cbCommitted_ && cbCompleted_;
+        id<MTLBuffer> clearBuf = nil;
+        int clearEntry = -1;
+        if (haveCounters) {
+            const uint64_t doneNow = cbCompleted_->load(std::memory_order_relaxed);
+            const size_t nPool = clearBufPool_.size();
+            for (size_t k = 0; k < nPool; ++k) {
+                const size_t idx = (clearBufNext_ + k) % nPool;
+                const ClearBufEntry& e = clearBufPool_[idx];
+                if (e.buf && (size_t)[e.buf length] >= need && e.commitGen <= doneNow) {
+                    clearBuf = e.buf;
+                    clearEntry = (int)idx;
+                    clearBufNext_ = idx + 1;
+                    break;
+                }
+            }
         }
-        uint8_t* dst = (uint8_t*)[clearBuf_ contents];
+        if (!clearBuf) {
+            clearBuf = [dev_ newBufferWithLength:(NSUInteger)need
+                                         options:MTLResourceStorageModeShared];
+            if (!clearBuf) return false;
+            if (haveCounters && clearBufPool_.size() < kClearBufPoolMax) {
+                clearBufPool_.push_back(ClearBufEntry{clearBuf, 0});
+                clearEntry = (int)clearBufPool_.size() - 1;
+                clearBufNext_ = clearBufPool_.size();
+            }
+        }
+        uint8_t* dst = (uint8_t*)[clearBuf contents];
         if (!dst) return false;
         for (uint32_t r = 0; r < h; ++r)
             for (uint32_t x2 = 0; x2 < w; ++x2)
@@ -3393,7 +3533,7 @@ public:
             if (!cb) return false;
             id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
             if (!blit) return false;
-            [blit copyFromBuffer:clearBuf_ sourceOffset:0 sourceBytesPerRow:stride
+            [blit copyFromBuffer:clearBuf sourceOffset:0 sourceBytesPerRow:stride
                  sourceBytesPerImage:stride * h
                        sourceSize:MTLSizeMake(w, h, 1)
                        toTexture:t destinationSlice:0 destinationLevel:0
@@ -3415,11 +3555,18 @@ public:
             // Handler + đếm: command buffer này cũng phải được tính vào
             // in-flight tracking, nếu không CPU tưởng GPU rảnh và ghi đè
             // shared memory đang bay.
-            if (cbCompleted_)
+            if (cbCompleted_) {
+                auto done = cbCompleted_; // shared_ptr: block giữ bản sao theo giá trị
                 [cb addCompletedHandler:^(id<MTLCommandBuffer>) {
-                    cbCompleted_->fetch_add(1, std::memory_order_relaxed);
+                    done->fetch_add(1, std::memory_order_relaxed);
                 }];
+            }
             NoteCommit(cb);
+            // Ghi mốc lần dùng này: committed đã tăng ở NoteCommit nên giá trị
+            // hiện tại = generation của CB này; tái dùng khi completed >= mốc.
+            if (clearEntry >= 0 && cbCommitted_)
+                clearBufPool_[clearEntry].commitGen =
+                    cbCommitted_->load(std::memory_order_relaxed);
             [cb commit]; // không wait: thứ tự đảm bảo cùng queue
             return true;
         } @catch (NSException*) {
@@ -3430,14 +3577,18 @@ private:
     id<MTLDevice> dev_;
     id<MTLCommandQueue> queue_;
     LogFn log_;
-    std::atomic<uint64_t>* cbCommitted_ = nullptr;
-    std::atomic<uint64_t>* cbCompleted_ = nullptr;
+    std::shared_ptr<std::atomic<uint64_t>> cbCommitted_, cbCompleted_;
+    uint64_t serial_ = gDeviceSerial.fetch_add(1, std::memory_order_relaxed);
     id<MTLRenderPipelineState> flipPipe_ = nil; // present flip (1 draw thay vì ~1242 blit)
     id<MTLSamplerState> flipSampler_ = nil;
     uint32_t flipFmt_ = 0;
     int presentProbe_ = 0;
-    id<MTLBuffer> clearBuf_ = nil;             // buffer cho fillRegionColor (tái sử dụng)
-    size_t clearBufSize_ = 0;
+    // Pool buffer cho fillRegionColorAndDepth (xem ghi chú ở hàm): xoay vòng,
+    // entry chỉ tái dùng khi CB lần dùng trước đã completed.
+    struct ClearBufEntry { id<MTLBuffer> buf; uint64_t commitGen = 0; };
+    static constexpr size_t kClearBufPoolMax = 16;
+    std::vector<ClearBufEntry> clearBufPool_;
+    size_t clearBufNext_ = 0;
     std::shared_ptr<AppleBuffer> visWrap_;     // occlusion ANY_SAMPLES (256 slot × 8B)
     // Occlusion query: bộ đếm slot (mỗi draw 1 slot) + tổng số sample.
     static constexpr uint64_t kVisNumSlots = 256;

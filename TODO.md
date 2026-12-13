@@ -53,10 +53,87 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
   argument buffer fallback khi >31 buffer (deferred).
   - [x] Preflight sampler/texture per stage trước MSL compile; link fail với
     infoLog `HARDWARE_LIMITED`; `GL_MAX_TEXTURE_IMAGE_UNITS` = 16. Test:
-    `test_argument_table_limits` (16 PASS, 17 FAIL), `ctest` 222/222.
+    `test_argument_table_limits` (16 PASS, 17 FAIL; macOS `OTHER_GPU`),
+    `ctest` 222/222.
   - [ ] Argument buffer fallback khi >31 buffer (chưa làm).
 - [ ] **D14.9** Chạy Iris shaderpack thật + pipeline/pixel trên A11; chuyển nhãn
   `REFERENCE_ONLY` → `A11_DEVICE`.
+
+---
+
+## D-015 — Audit fixes (2026-12-10) — backlog còn lại
+
+- [x] **Docs glslang/SPIRV-Cross + tích hợp chuẩn + flicker còn lại** (session
+  2026-12-12 (5)): `docs/GLSLANG_SPIRV_INTEGRATION.md` đối chiếu docs chính
+  thức; sửa `setEnvInput` dialect=100, `texture_1D_as_2D=true`,
+  `fixup_clipspace` thay text-patch clip-z, `RewriteLocn` dạng gộp
+  (`src/gl/glsl_to_msl_spirv.cpp`). Test `test_spirv_adapter_docs_fixes` PASS.
+  Flicker: `StampBufferPoolGen` cho index/SSBO/atomic/tess binds +
+  `WaitTextureInflightRead` cho mọi đường ghi texture tức thì level>0
+  (`src/gl/gl_apple_draw.cpp`, `src/gl/gl_texture.cpp`). Test
+  `test_pool_stamp_texture_guard_apple` PASS (`OTHER_GPU`). `ctest` build-work
+  229 (143P+86S+0F). Còn nợ nhãn `A11_DEVICE` (build lại `make lib-ios`).
+- [x] **Regression tess raw có từ trước — ĐÃ FIX (phiên 6, 2026-12-13):**
+  `test_tess_vs_capture_apple`: varSeq đổi sang subsequence + chèn field
+  inactive (`tcBias`) vào struct `TGLMT_TEIn`/`main0_patchIn` đúng layout TCS
+  (`AlignTessInStruct` trong `src/gl/gl_program.cpp`); `test_tess_raw_input_apple`:
+  test dùng z=0.0 dựa vào leak clip-convert vào capture — capture đọc z
+  nguyên bản đúng spec, test nay đặt z=0.5; kèm fix tìm thêm text-patch (a)
+  factor (`test_tess_tri_cp_apple`): bỏ điều kiện đòi ≥1 hit `[0]`. Toàn bộ
+  suite tess Metal PASS (`OTHER_GPU`); `ctest` build-work 229 (143P+86S+0F).
+  Còn nợ nhãn `A11_DEVICE`.
+- [x] **Build libtglmt iOS cho máy thật (phiên 6):** `build-iphoneos/libtglmt.dylib`
+  (arm64, minos 16.0, 9,1MB, 0 symbol glslang/spirv_cross export) +
+  `libtglmt.a` 15MB, build Release bằng cấu hình `make lib-ios` trong thư mục
+  tạm (đĩa repo sắp đầy) rồi chép artifact về. Chờ user chạy trên A11 để gắn
+  nhãn `A11_DEVICE` và đọc counters flicker mới.
+- [x] **Flicker + BSL + hiệu năng + toàn vẹn test** (session 2026-12-11 (3)):
+  rename keyword Metal ở tầng SPIR-V + const-ref→by-value
+  (`src/gl/glsl_to_msl_spirv.cpp`, test `test_spirv_keyword_constref`);
+  giãn stride không-bội-4 + negative-cache pipeline + pool usedGen đóng dấu
+  tại draw (`gl_apple_draw.cpp`/`gl_buffer.cpp`, test
+  `test_stride4_pipeline_apple`); enable-cap core còn thiếu + DrawBuffers
+  GL_BACK n=1 + alias-guard core-fallback; AttachToFBO flush có điều kiện +
+  counters `pipeMs/uniMs/uboMs/sampMs/idxMs/thrMs` trong dòng `ir`.
+  Test toàn vẹn: P1 hằng-sai test+impl, P2 failure-as-skip (9 site), P3
+  ngưỡng corpus/coverage + tool-missing→SKIP. `ctest` 225 (141P+84S).
+  Còn nợ nhãn `A11_DEVICE` (build lại dylib + đo lại trên máy thật).
+- [x] **Tail-rewrite uniform của adapter SPIR-V** (BSL `viewWidth` /
+  MakeUp `nightMixer` undeclared, bản build sau phiên 3): tính lại cửa sổ
+  thân entry cho từng member (`src/gl/glsl_to_msl_spirv.cpp`). Test:
+  `test_spirv_uniform_tail_rewrite` PASS; `ctest` 227 (142 passed + 85 skipped).
+  Chưa có trên dylib của user — cần build lại lần nữa rồi đo A11.
+- [x] **Ám xanh panorama menu:** kiểm chứng asset vanilla 1.21.11 là cảnh
+  đêm nướng sẵn + test `test_cube_orientation_apple` 30/30 khớp GL
+  Table 8.19 trên Metal → không thấy lỗi TGLMT. (Đối chiếu pixel với
+  desktop cùng góc spin nếu user còn nghi ngờ.)
+- [ ] **Đợt tối ưu 2 sau khi có số đo trên A11:** uniform-generation skip
+  dựng staging mỗi draw; dirty-check vertex/texture/sampler bind trong
+  encoder; cache prescan index cho đường baseVertex. Điều kiện: đọc
+  `nsUniform/nsSamp/nsIdx/thrMs` từ log mới trước khi chạm.
+- [ ] **Backlog toàn vẹn test còn lại (subagent D, phiên 3):** mustContain
+  cho các nhóm built-in trong coverage GLSL (G2); oracle pixel tuyệt đối
+  cho tess-spacing (G3); biến thể macro lẫn ở corpus (G4); quét
+  hex→symbolic + script CI đối chiếu `0x… /*NAME*/` ↔ gl.xml; ghi rõ
+  "N passed (M chỉ chạy phần Null)" khi báo cáo.
+- [ ] **Keyword phase 2:** struct-member/global tên keyword Metal + tham số
+  mảng const-ref trong adapter SPIR-V (hiện chỉ local/param/hàm phụ).
+- [x] **Inactive FS input ở đường SPIR-V** (crash khởi động MC 1.21.11,
+  `text_background`/`texCoord0`): adapter lọc `stage_inputs`/`stage_outputs`
+  theo active-interface-variables như các resource khác
+  (`src/gl/glsl_to_msl_spirv.cpp`). Test:
+  `test_regression_inactive_fs_input` PASS (kèm negative control);
+  `ctest` 223/223 (140 passed + 83 skipped). Còn nợ: nhãn `A11_DEVICE`
+  (build lại dylib + chạy trên iPhone 8 Plus) — xem PROGRESS 2026-12-10 (phiên 2).
+- [ ] **Bool/half layout** trong plain-uniform reflection: chứng minh bằng ca
+  Metal-compile + pixel trước khi đổi kích thước.
+- [ ] **Adjacency grouping** khi không có GS (hiện map về topology gốc, mất
+  grouping) + **samplerBuffer fallback** đúng loại (cần bridge API).
+- [ ] **Lọc `glGetStringi` theo version** của extension (cần dữ liệu
+  min-version trong inventory; hiện giữ nguyên danh sách).
+- [ ] **Caps exotic** trong validation `glEnable*` chưa phủ 100% — mở rộng
+  khi có app thật dùng.
+- [ ] **TES input arraySize reflection** (CP-array unsized) còn số giả 32.
 
 ---
 
@@ -82,7 +159,7 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
 - [x] **T0.6** `glGetString(GL_VERSION)` / `GL_MAJOR_VERSION` / `GL_MINOR_VERSION` /
   `GL_CONTEXT_FLAGS` / `GL_CONTEXT_PROFILE_MASK` / `GL_SHADING_LANGUAGE_VERSION`
   theo context thật.
-- [ ] **T0.7** `tglmtGetProcAddress` phải trả `NULL` cho entry point của
+- [x] **T0.7** `tglmtGetProcAddress` phải trả `NULL` cho entry point của
   extension **chưa** advertise (hiện trả con trỏ cho mọi entry point trong bảng).
   *Vì sao:* app dựa vào kết quả để quyết định dùng extension; trả con trỏ cho
   extension không có là nói dối.
@@ -315,7 +392,7 @@ ngưỡng differential test)
 - [ ] **B.4** `GL_FOG_COORD` per-vertex + verify `GL_FLAT` bằng pixel.
   `GL_FOG_COORD_SRC == GL_FOG_COORD` hiện chỉ truyền uniform `currentCoord`
   (không theo từng đỉnh) ⇒ sai spec cho client-attribute fog coord.
-- [ ] **B.5** `tglmtGetProcAddress` phải trả `NULL` cho entry point của
+- [x] **B.5** `tglmtGetProcAddress` phải trả `NULL` cho entry point của
   extension **chưa** advertise (T0.7) — hiện vẫn trả con trỏ cho mọi entry
   point trong bảng ⇒ app tưởng extension có sẵn.
 - [ ] **B.6** Kiểm tra lại enum của `gen_gl_headers.py` — session 2026-11-12 đã

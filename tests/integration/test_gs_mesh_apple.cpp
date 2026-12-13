@@ -24,27 +24,28 @@ static std::string FindMSL() {
 int main() {
     using namespace tglmt::metal;
     auto dev = CreateDevice("apple");
-    if (!dev || dev->isNull()) { printf("test_gs_mesh_apple SKIP: no MTL device\n"); return 0; }
+    if (!dev || dev->isNull()) { printf("test_gs_mesh_apple SKIP: no MTL device\n"); return 77; }
     printf("device: %s\n", dev->name().c_str());
     // Gate THỰC THI (không phải tạo pipeline): Intel tạo pipeline OK nhưng vẽ đen.
     if (!dev->supportsMesh()) {
         printf("test_gs_mesh_apple SKIP: no mesh execution (need Apple7+; observed black on Intel)\n");
-        return 0;
+        return 77;
     }
     std::string msl = FindMSL();
-    if (msl.empty()) { printf("test_gs_mesh_apple SKIP: gs_mesh.metal not found\n"); return 0; }
+    if (msl.empty()) { printf("test_gs_mesh_apple SKIP: gs_mesh.metal not found\n"); return 77; }
     std::string err;
     auto lib = dev->compileLibrary(msl, err);
     if (!lib) {
-        // Driver cũ không biên dịch được mesh syntax → SKIP có lý do (cần Metal 3 compiler)
-        printf("test_gs_mesh_apple SKIP: mesh MSL compile unsupported here: %s\n", err.c_str());
-        return 0;
+        // supportsMesh() ở trên đã khẳng định GPU chạy được mesh; fixture của
+        // chính test biên dịch hỏng lúc này là lỗi thật, không phải SKIP.
+        printf("test_gs_mesh_apple FAIL: mesh MSL compile failed: %s\n", err.c_str());
+        return 1;
     }
     auto pso = dev->makeMeshPipeline(lib.get(), "gsMesh", lib.get(), "gsFS",
                                      PixelFormat::RGBA8Unorm);
     if (!pso) {
-        printf("test_gs_mesh_apple SKIP: mesh pipeline unsupported (need Apple7+/Metal3 GPU)\n");
-        return 0;
+        printf("test_gs_mesh_apple FAIL: mesh pipeline nil dù supportsMesh()=true\n");
+        return 1;
     }
     auto target = dev->makeRenderTarget(64, 64, PixelFormat::RGBA8Unorm);
     // Input primitive: 3 clip-space verts + màu (đọc qua [[buffer]] trong mesh fn)

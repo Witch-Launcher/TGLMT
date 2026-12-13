@@ -1,13 +1,17 @@
 // Null backend — CPU shadow, chạy mọi nơi (Linux CI, macOS không GPU).
 // Ghi drawTrace để unit test so khớp hành vi mà không cần GPU thật.
 #include "tglmt/MetalInterface.h"
+#include <cstdio>
 #include <cstring>
 namespace tglmt::metal {
 
 class NullBuffer : public IBuffer {
 public:
     explicit NullBuffer(size_t n): data_(n,0) {}
-    NullBuffer(const void* p,size_t n): data_((const uint8_t*)p,(const uint8_t*)p+n) {}
+    NullBuffer(const void* p,size_t n) {
+        // p==nullptr với n>0 là UB nếu dựng vector từ [p, p+n) → coi như rỗng.
+        if (p && n) data_.assign((const uint8_t*)p,(const uint8_t*)p+n);
+    }
     void* contents() override { return data_.data(); }
     const void* contents() const override { return data_.data(); }
     size_t length() const override { return data_.size(); }
@@ -47,6 +51,12 @@ public:
     explicit NullDevice(LogFn l): log_(l) {}
     std::string name() const override { return "TGLMT Null (CPU shadow)"; }
     bool isNull() const override { return true; }
+    uint64_t deviceSerial() const override { return 1; }
+    void setCommandBufferCounters(std::shared_ptr<std::atomic<uint64_t>> committed,
+                                  std::shared_ptr<std::atomic<uint64_t>> completed) override {
+        cbCommitted_ = committed;
+        cbCompleted_ = completed;
+    }
     std::shared_ptr<IBuffer> newBuffer(size_t n,StorageMode) override {
         return std::make_shared<NullBuffer>(n);
     }
@@ -64,6 +74,7 @@ public:
     void clearTrace() override { trace_.clear(); }
 private:
     LogFn log_; std::vector<DrawTrace> trace_;
+    std::shared_ptr<std::atomic<uint64_t>> cbCommitted_, cbCompleted_;
 };
 
 std::shared_ptr<IDevice> CreateDevice(const std::string& backend, LogFn log) {
@@ -72,7 +83,10 @@ std::shared_ptr<IDevice> CreateDevice(const std::string& backend, LogFn log) {
     extern std::shared_ptr<IDevice> CreateAppleDevice(LogFn);
     if (backend == "apple") return CreateAppleDevice(log);
 #endif
-    // fallback trung thực: backend lạ → null + ghi log thay vì crash
+    // fallback trung thực: backend lạ/không có sẵn → null + ghi log thay vì crash
+    fprintf(stderr, "[TGLMT] backend '%s' unknown/unavailable -> fallback Null\n",
+            backend.c_str());
+    fflush(stderr);
     return std::make_shared<NullDevice>(log);
 }
 

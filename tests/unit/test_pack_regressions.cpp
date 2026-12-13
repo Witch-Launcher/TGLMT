@@ -25,6 +25,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <unistd.h>
 #include <utility>
 #include <vector>
 
@@ -39,15 +40,22 @@ static int Count(const std::string& s, const char* sub) {
 }
 // metal -c: extension phải `.metal` (`.msl` → exit 0 nhưng không tạo .air —
 // probe từng vacuous vì lỗi này).
+static bool gMetalSkipped = false; // toolchain thiếu → main trả SKIP (77), không PASS
+
 static bool MetalAvail() {
     static int cached = -1;
     if (cached < 0) {
-        FILE* f = fopen("/tmp/tglmt-packreg-probe.metal", "w");
+        const std::string probeMetal =
+            "/tmp/tglmt-packreg-probe-" + std::to_string((long)getpid()) + ".metal";
+        const std::string probeAir =
+            "/tmp/tglmt-packreg-probe-" + std::to_string((long)getpid()) + ".air";
+        FILE* f = fopen(probeMetal.c_str(), "w");
         if (f) { fputs("#include <metal_stdlib>\nusing namespace metal;\nkernel void probe(){}\n", f); fclose(f); }
         cached = Run("xcrun --sdk macosx --find metal >/dev/null 2>&1") &&
-                 Run("xcrun -sdk macosx metal -c /tmp/tglmt-packreg-probe.metal -o /tmp/tglmt-packreg-probe.air >/dev/null 2>&1")
+                 Run("xcrun -sdk macosx metal -c " + probeMetal + " -o " + probeAir + " >/dev/null 2>&1")
                      ? 1 : 0;
     }
+    if (cached != 1) gMetalSkipped = true;
     return cached == 1;
 }
 // Biên dịch MSL bằng `metal -c`. GHI file .metal ra đĩa, biên dịch TỪNG file
@@ -56,7 +64,7 @@ static bool MetalAvail() {
 static std::vector<std::pair<std::string, std::string>> gMetalJobs; // (file, msg)
 static void MetalCheck(const std::string& tag, const std::string& msl, const char* msg) {
     if (!MetalAvail()) return;
-    std::string p = "/tmp/tglmt-packreg-" + tag + ".metal";
+    std::string p = "/tmp/tglmt-packreg-" + std::to_string((long)getpid()) + "-" + tag + ".metal";
     FILE* f = fopen(p.c_str(), "w");
     if (!f) return;
     fputs(msl.c_str(), f);
@@ -72,7 +80,7 @@ static void MetalCheck(const std::string& tag, const std::string& msl, const cha
 // .air vào thư mục repo (bẩn thư mục làm việc).
 static void MetalCheckAll() {
     if (gMetalJobs.empty()) return;
-    const char* outDir = "/tmp/tglmt-packreg-out";
+    const std::string outDir = "/tmp/tglmt-packreg-out-" + std::to_string((long)getpid());
     std::string mk = "mkdir -p " + std::string(outDir) + " && ";
     std::string cmd = mk + "cd " + std::string(outDir) + " && xcrun -sdk macosx metal -c";
     for (auto& j : gMetalJobs) cmd += " " + j.first;
@@ -656,6 +664,7 @@ int main() {
     MetalCheckAll();
 
     if (gFails) { printf("test_pack_regressions FAIL (%d)\n", gFails); return 1; }
+    if (gMetalSkipped) { printf("test_pack_regressions SKIP: thiếu Metal toolchain\n"); return 77; }
     printf("test_pack_regressions PASS\n");
     return 0;
 }

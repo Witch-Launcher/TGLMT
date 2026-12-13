@@ -55,7 +55,7 @@ int main() {
         GLuint zero[4] = {0, 0, 0, 0};
         glBufferData(0x8892, sizeof(zero), zero, 0x88E4 /*STATIC_DRAW*/);
         GLuint v = 0x11223344u;
-        glClearBufferData(0x8892, 0x8236 /*R32UI*/, 0x1903 /*RED_INTEGER*/,
+        glClearBufferData(0x8892, 0x8236 /*R32UI*/, 0x8D94 /*GL_RED_INTEGER (bản cũ ghi 0x1903=GL_RED)*/,
                           0x1405 /*UNSIGNED_INT*/, &v);
         Check(glGetError() == 0, "ClearBufferData R32UI no error");
         GLuint out[4] = {};
@@ -64,7 +64,7 @@ int main() {
               "ClearBufferData lặp đúng pattern uint32");
 
         GLuint w = 0xAABBCCDDu;
-        glClearBufferSubData(0x8892, 0x8236, 8, 4, 0x1903, 0x1405, &w);
+        glClearBufferSubData(0x8892, 0x8236, 8, 4, 0x8D94 /*GL_RED_INTEGER*/, 0x1405, &w);
         glGetBufferSubData(0x8892, 0, sizeof(out), out);
         Check(out[2] == w && out[3] == v, "ClearBufferSubData đúng offset/size");
 
