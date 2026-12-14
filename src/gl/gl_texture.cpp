@@ -689,7 +689,14 @@ static TextureObject* BoundTex(Context& c, GLenum target) {
 // blit view. Dùng khi app phát sinh level>0 SAU khi base đã lên GPU (legacy
 // glTexImage2D/glTexSubImage2D, không phải immutable glTexStorage2D).
 static bool PromoteGpuMipChain(Context& c, TextureObject& t, uint32_t want) {
-    if (c.device->isNull() || !t.gpu || t.wasRT || !t.w || !t.h) return false;
+    // KHÔNG chặn wasRT (đã có lần là render target): atlas của MC attach
+    // làm RT cho animate pass TRƯỚC khi upload các mip level bằng CPU, nên
+    // chặn wasRT ⇒ GPU thiếu level ⇒ TexSubImage/TexImage level>0 chỉ
+    // ghi shadow, sampler LOD cao đọc level cũ (nước chớp khi đổi LOD —
+    // test_water_holes_apple ca A). An toàn vì promote tự FlushPendingEncoder
+    // + FlushAllTextureStaging và xoá levelViews sau khi swap gpu; FBO giữ
+    // texture id+level nên draw sau tự wrap lại gpu mới.
+    if (c.device->isNull() || !t.gpu || !t.w || !t.h) return false;
     uint32_t oldLevels = t.gpu->levelCount();
     if (oldLevels >= want) return true;
     c.FlushPendingEncoder();
@@ -897,9 +904,10 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, G
         // pixels=NULL (nội dung chưa xác định); GPU phải có đủ level để FBO
         // attach/readback level>0 không assert. Trước đây chỉ nâng khi có data
         // thật nên `TexImage2D(NULL)` + `glFramebufferTexture2D(level=1)` làm
-        // Metal view vượt mipmapLevelCount. Texture đang là render target
-        // (wasRT) thì không realloc giữa pass — vẫn giữ guard đó.
-        if (!c.device->isNull() && tx.gpu && !tx.wasRT &&
+        // Metal view vượt mipmapLevelCount. Texture đã là render target
+        // (wasRT) vẫn promote được: hàm tự flush encoder/staging (xem chú
+        // thích ở PromoteGpuMipChain).
+        if (!c.device->isNull() && tx.gpu &&
             w > 0 && h > 0 && tx.w > 0 && tx.h > 0) {
             PromoteGpuMipChain(c, tx, (uint32_t)tx.levels);
             if (tx.gpu && tx.gpu->levelCount() > (uint32_t)level &&

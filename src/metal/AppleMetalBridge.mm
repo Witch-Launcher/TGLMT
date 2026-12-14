@@ -1602,6 +1602,12 @@ public:
     }
     std::shared_ptr<ITexture> newCompressedTexture(uint32_t w, uint32_t h, PixelFormat f,
             uint32_t levels, const void* data, size_t bytesPerRow) override {
+        // GL cho TexImage level vượt chain tối đa (dims clamp 1x1, VD MC
+        // 16x16 levels 0..5) → Metal validation abort nếu giữ nguyên.
+        // Clamp chain GPU xuống maxLevel hợp lệ; LOD cao hơn sẽ clamp ở
+        // sampler như GL clamp dims 1x1.
+        { uint32_t mx = w > h ? w : h, ml = 1; while (mx > 1) { mx >>= 1; ++ml; }
+          if (levels > ml) levels = ml; }
         CompressedBlockInfo bi = CompressedBlock(f);
         if (!bi.bytes || !w || !h || !levels) return nullptr;
         const NSUInteger maxD = 16384;
@@ -1738,6 +1744,8 @@ public:
                                                       uint32_t levels,
                                                       PixelFormat f) override {
         if (!w || !h || !layers || !levels) return nullptr;
+        { uint32_t mx = w > h ? w : h, ml = 1; while (mx > 1) { mx >>= 1; ++ml; }
+          if (levels > ml) levels = ml; } // clamp như newCompressedTexture
         const NSUInteger maxD = 16384;
         const NSUInteger maxLayers = 2048;
         if (w > maxD || h > maxD || layers > maxLayers) {
@@ -1774,6 +1782,9 @@ public:
     std::shared_ptr<ITexture> newTexture3DLevels(uint32_t w, uint32_t h, uint32_t d,
                                                   uint32_t levels, PixelFormat f) override {
         if (!w || !h || !d || !levels) return nullptr;
+        { uint32_t mx = w > h ? w : h; if (d > mx) mx = d;
+          uint32_t ml = 1; while (mx > 1) { mx >>= 1; ++ml; }
+          if (levels > ml) levels = ml; } // clamp như newCompressedTexture
         // Trần như newTexture3D (maxTextureDimension3D A9+ = 2048).
         const NSUInteger maxD = 2048;
         if (w > maxD || h > maxD || d > maxD) {
@@ -2698,6 +2709,11 @@ public:
     }
     std::shared_ptr<ITexture> newTextureLevels(uint32_t w, uint32_t h, PixelFormat f,
                                                uint32_t levels) override {
+        // App định nghĩa level thừa qua TexImage2D (VD MC 16x16 tới level 5):
+        // GL hợp lệ nhưng Metal abort validation cả process. Clamp xuống
+        // chain tối đa mà dims hỗ trợ (floor(log2(max(w,h)))+1).
+        { uint32_t mx = w > h ? w : h, ml = 1; while (mx > 1) { mx >>= 1; ++ml; }
+          if (levels > ml) levels = ml; }
         const NSUInteger maxD = 16384;
         if (w == 0 || h == 0 || w > maxD || h > maxD || levels == 0) return nullptr;
         MTLTextureDescriptor* d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:ToMTL(f)
@@ -2723,6 +2739,8 @@ public:
     }
     std::shared_ptr<ITexture> newCubeTextureLevels(uint32_t size, uint32_t levels,
                                                     PixelFormat f) override {
+        { uint32_t mx = size, ml = 1; while (mx > 1) { mx >>= 1; ++ml; }
+          if (levels > ml) levels = ml; } // clamp như newTextureLevels
         if (!size || !levels) return nullptr;
         MTLPixelFormat m = ToMTL(f);
         if (m == MTLPixelFormatInvalid) return nullptr;

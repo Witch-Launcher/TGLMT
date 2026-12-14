@@ -5,6 +5,38 @@ Mọi khẳng định phải có bằng chứng `file:line`, test ID, output th�
 
 ---
 
+## Session 2026-12-14 (phiên 17, phần 1) — Harness MC 1.21.11 trên Mac: crash mip-chain 16×16/6-level + 2 lỗ hổng atlas (wasRT-promote, wildcard-clear); IPA fix7
+
+### Harness 1.21.11 (OTHER_GPU, máy Intel này)
+- Assets index 29 tải đủ (4591 objects, 0 lỗi) về `~/Library/Application Support/minecraft/assets` (giữ nguyên).
+- Natives phải lấy từ `versions/Fabric 1.21.11/natives` (LWJGL 3.3.3-**snapshot**; stage cũ 3.3.3 release crash `je_free_sized` missing) + shim glfw/tglmt cũ → `/tmp/mc-run/stage12111/`. Bẫy: interposer dlopen đường dẫn cứng `/tmp/mc-run/natives-stage/libtglmt.dylib` — phải set `TGLMT_DYLIB=<stage>/libtglmt.dylib` nếu không rebuild bao nhiêu cũng chạy bản cũ (đã mất 3 vòng diag vì việc này).
+- Driver điều khiển: ApiBridge bản 1.21.11 (clone `/tmp/api12111`, detached `20fa73d`, JDK21 `./gradlew build` PASS) + endpoint tự thêm `GET /api/client/screenshot` (port từ 26.2, `getMainRenderTarget()` + `NativeImage.getPixel`, màu không tráo R/B — kiểm chứng bằng ảnh thật) và `GET/POST /api/client/shaderpack` (ghi `iris.properties` giữ nguyên khóa khác + `Iris.reload()` qua reflection, thiếu Iris trả 400). Tài liệu driver: `/tmp/mc-run/drive12111.py` (chạy 1 instance, tự dọn mods đã stage).
+- World test tự tạo `TGLMT Water` (copy superflat "New World", thêm 3 lớp `minecraft:water` vào preset → đại dương phẳng, trong `saves/`, tái tạo được bằng cách xoá thư mục).
+
+### Crash chặn đứng mọi lần chạy 1.21.11 trên Mac (đã sửa)
+- Triệu chứng: abort lúc tạo blocks atlas — `MTLTextureDescriptor requests 6 mipmap levels, but the dimensions (16, 16, 1) can only support a maximum of 5`.
+- Gốc: MC định nghĩa TexImage2D level 0..5 cho texture 16×16 (level 5 dims clamp 1×1 — GL hợp lệ). `PromoteGpuMipChain` (`src/gl/gl_texture.cpp:697`) truyền thẳng `levels=6` xuống `newTextureLevels(16,16,6)` (`src/metal/AppleMetalBridge.mm:2699`), bridge gán `mipmapLevelCount = levels` không clamp → Metal validation abort cả process.
+- Fix: clamp `levels` theo `floor(log2(maxDim))+1` ở cả 5 site tạo texture có levels trong bridge (`newTextureLevels`, `newCubeTextureLevels`, `newTexture2DArrayLevels`, `newTexture3DLevels`, `newCompressedTexture`).
+- Test hồi quy `test_mipchain_clamp_apple`: FAIL (abort 134) trước fix → PASS sau (lod4 = xanh dương lv4 `(0,0,255,255)`, FBO attach lv4 vẽ trắng OK, `glTexStorage2D(16×16,6)` vẫn `GL_INVALID_VALUE`). `OTHER_GPU`.
+
+### Hai lỗ hổng atlas liên quan nước nhấp nháy (đã sửa, test FAIL→PASS)
+Cả hai do subagent soi cấu trúc phát hiện + test pixel tái hiện đúng cơ chế, không phải đoán:
+- **A. `wasRT` chặn promote**: `PromoteGpuMipChain` + caller TexImage2D level>0 đều return khi `wasRT` → texture đã attach làm RT (animate mipView của MC) rồi mới upload mip bằng CPU thì GPU thiếu level, sampler LOD cao clamp về level 0. Fix: bỏ `wasRT` khỏi guard ở `src/gl/gl_texture.cpp` (promote tự `FlushPendingEncoder`+`FlushAllTextureStaging` và xoá levelViews sau swap; FBO giữ id+level nên tự wrap lại). Chưa sửa các bản Cube/3D/Array tương tự (ngoài đường atlas 2D) — ghi TODO.
+- **B. Wildcard deferred-clear ăn vào FBO atlas**: Resize/BeginFrame đặt `applePendingClear` với `appleClearFBO=0xFFFFFFFF` (wildcard) và `deferApplies` (`src/gl/gl_apple_draw.cpp:3057` + `pendingClearBlocksReuse` :2932) áp nó lên MỌI FBO → draw đầu tiên sau resize nếu là animate-atlas sẽ `LoadOp::Clear` toàn mip level bằng clearColor hiện tại, trong khi animate chỉ vẽ lại tile động ⇒ tile tĩnh bị xoá theo LOD/thời điểm. Fix: wildcard chỉ còn áp dụng cho default FBO (`curDrawFBO==0`); sai đích giữ pending. Test `test_water_holes_apple`: trước fix A lod1=(0,0,255) xanh dương + B tile tĩnh=(255,0,255) magenta; sau fix A=(0,255,0,255) xanh lá, B giữ xanh lá. PASS, `OTHER_GPU`.
+- Kiểm chứng liên quan 16/16 PASS trên Mac (`OTHER_GPU`): water_holes, mipchain_clamp, atlas_animate_mip, atlas_cpu_repack, water_translucent, deferred_clear_fbo, legacy150_tint, legacy150_mcsetup, mip_storage, mc_mipmap, mc_mipmap_views, get_texture_mip, legacy_mip, pool_stamp_texture_guard, ring_rebind, ring_guard.
+- Đối chứng GL thật (cùng máy, không TGLMT): renderer vanilla — mặt nước/fog wedge ở pitch 35/80 GIỐNG hệt TGLMT (đĩa tối là fog vanilla đúng, không phải bug TGLMT); chuỗi tp liên tiếp 8 shot: diff liên tiếp TGLMT ≤ GL thật ở hầu hết bước ⇒ không tái hiện được flicker ở đường vanilla trên Mac. Với Iris+Sodium+Complementary: GL thật **GPU hang** trên Intel (không có reference — `NOT_VERIFIED`); TGLMT chạy, lộ 2 lỗi hẹp (ghi ở TODO): pipeline `iris_Entity` uint4 đọc bằng Float3 (chỉ 2 prog sky) và `frameCounter` INT/FLOAT (khả năng lệch version pack/Iris, chưa kết luận là lỗi TGLMT).
+
+### Artifact + trạng thái
+- iOS Release arm64 minos 16.0, 2307 symbol `gl*`, 0 symbol spirv/glslang. dylib sha256 `a140d36e…` (9.625.512 byte) → IPA **`Witch-0.0.6-ios-tglmt-fix7.ipa`** (302.010.428 byte, 759 entries, entry đúng hash, testzip sạch, không `.DS_Store`). **Chưa nhãn `A11_DEVICE`** — chờ user cài fix7 xác nhận nước trên iPhone (fix6 tint cũng chưa có nhãn A11).
+- MC 1.21.11 vanilla qua TGLMT trên Mac: chạy tới in-world, pxgrid src==def, không assertion sau fix (driver `/tmp/mc-run/drive-fix7check.log`).
+- Nhiệm vụ 2 (10 shaderpack) làm tiếp ngay sau commit này trong cùng phiên 17.
+
+### Bước tiếp
+1. User cài fix7 → kiểm tra nước 1.21.11 (vanilla + Iris) còn chớp không, gửi log/ảnh. Nếu còn: hai ứng viên còn lại là (i) nội dung mip≥1 của tile động qua đường FBO-attach (đã khoanh bằng diag ở phiên này một phần), (ii) đường Sodium/Iris riêng (iris_Entity/frameCounter ở TODO).
+2. ChunkVisibility/UseRgss của terrain vẫn chưa có số above-water sạch (budget ubodump cháy ở frame đầu dưới nước) — cân nhắc dedupe theo giá trị đổi khi soi tiếp.
+
+---
+
 ## Session 2026-12-14 (phiên 16) — TÌM RA GỐC TINT: writeMask đảo nibble GL↔Metal; dựng harness chạy Minecraft thật trên Mac Intel, fix + test hồi quy, IPA fix6
 
 ### Mốc chính: Minecraft Java 1.20.1 chạy qua TGLMT ngay trên Mac Intel này

@@ -63,6 +63,26 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
 
 ## D-015 — Audit fixes (2026-12-10) — backlog còn lại
 
+- [~] **Nước 1.21.11: crash mip-chain + 2 lỗ hổng atlas đã fix (fix7) — chờ xác nhận `A11_DEVICE`**
+  (session 2026-12-14 (17)): harness Mac chạy MC 1.21.11 thật (assets 29 +
+  stage natives snapshot + ApiBridge 1.21.11 có screenshot/shaderpack endpoint
+  ở `/tmp/api12111`). Crash `16x16 requests 6 mipmap levels` = TexImage level
+  thừa của MC truyền thẳng xuống Metal → clamp levels ở 5 site bridge
+  (`AppleMetalBridge.mm` newTextureLevels/Cube/Array/3D/Compressed);
+  `test_mipchain_clamp_apple` abort→PASS. Hai lỗ hổng nữa chứng minh bằng
+  pixel test `test_water_holes_apple` (FAIL→PASS): (A) `wasRT` chặn
+  `PromoteGpuMipChain` khiến TexImage level>0 sau attach-RT chỉ ghi shadow
+  (fix bỏ guard ở `gl_texture.cpp`); (B) wildcard deferred-clear (Resize)
+  áp lên mọi FBO → xoá tile tĩnh của atlas (fix chỉ cho FBO 0,
+  `gl_apple_draw.cpp` deferApplies). 16 test liên quan PASS (`OTHER_GPU`).
+  GL thật đối chứng: vanilla khớp TGLMT (wedge là fog đúng); Iris+GL thật
+  GPU-hang trên Intel ⇒ đường Iris `NOT_VERIFIED` theo reference. IPA
+  `Witch-0.0.6-ios-tglmt-fix7.ipa` (dylib `a140d36e…`). **Còn nợ `A11_DEVICE`**:
+  user cài fix7 nhìn nước vanilla + Iris. Còn mở: promote wasRT cho
+  Cube/3D/Array chưa sửa; `iris_Entity` uint4 bị descriptor Float3 (2 prog
+  sky khi chạy Iris+Sodium — tái hiện được, chưa sửa); `frameCounter`
+  INT/FLOAT trên Complementary v4.7 (chưa kết luận phía TGLMT);
+  ubodump Fog/ChunkVis budget cháy ở frame đầu dưới nước.
 - [~] **Tint 1.20.1 ĐÃ TÌM RA GỐC (writeMask đảo nibble) + fix6 — chờ xác nhận `A11_DEVICE`**
   (session 2026-12-14 (16)): `MTLColorWriteMask` đảo ngược GL (R=8,G=4,B=2,A=1) nhưng bridge cast
   thẳng ⇒ mask RGB(7) thành A+B+G, kênh R không ghi ⇒ giữ màu clear (239) = tint đỏ. Fix đảo

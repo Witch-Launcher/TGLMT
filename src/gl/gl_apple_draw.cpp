@@ -2930,9 +2930,11 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     // hoặc wildcard Renderer). Deferred đang treo cho FBO khác không liên
     // quan pass hiện tại — chặn reuse vì nó = encoder mới mỗi draw vô ích.
     auto pendingClearBlocksReuse = [&]() -> bool {
+        // Wildcard (Resize/init) chỉ thuộc default FBO: draw vào FBO khác
+        // (vd animate atlas) không được ăn clear này (xem deferApplies).
         return c.applePendingClear &&
-               (c.appleClearFBO == 0xFFFFFFFFu ||
-                c.appleClearFBO == (uint32_t)curDrawFBO);
+               (c.appleClearFBO == (uint32_t)curDrawFBO ||
+                (c.appleClearFBO == 0xFFFFFFFFu && curDrawFBO == 0));
     };
     metal::PixelFormat pipeFmt = target->pixelFormat();
     if (c.pendingEncoder && c.pendingTarget && !pendingClearBlocksReuse() &&
@@ -3048,16 +3050,16 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             const metal::LoadOp* slotLoadsPtr = nullptr;
             const metal::ClearColor* slotColorsPtr = nullptr;
             // Deferred clear chỉ áp dụng khi draw hiện tại ĐÚNG FBO đích của
-            // glClear (hoặc wildcard 0xFFFFFFFF do Renderer tự đặt cho target
-            // mới). Trước đây mọi draw kế tiếp đều "ăn" deferred bất kể đích:
-            // clear của FBO A áp lên pass của FBO B = wipe target B bằng
-            // clearColor (sprite/atlas bị xoá sạch trừ phần vẽ lại sau đó) —
-            // đúng hình dạng triệu chứng atlas nhấp nháy từng nhóm. Sai đích:
-            // GIỮ pending (không tiêu thụ) để draw đúng đích sau này nhận.
+            // glClear. Wildcard 0xFFFFFFFF (Renderer đặt khi tạo/resize
+            // DEFAULT target) chỉ thuộc FBO 0: trước đây nó áp lên MỌI FBO,
+            // nên draw đầu tiên sau resize nếu là animate-atlas sẽ bị
+            // LoadOp::Clear toàn level bằng clearColor hiện tại — tile tĩnh
+            // (animate chỉ vẽ lại tile động) bị xoá sạch = nước/atlas chớp
+            // theo LOD. Sai đích: GIỮ pending cho draw đúng đích sau này.
             const bool deferApplies =
                 c.applePendingClear &&
-                (c.appleClearFBO == 0xFFFFFFFFu ||
-                 c.appleClearFBO == (uint32_t)curDrawFBO);
+                (c.appleClearFBO == (uint32_t)curDrawFBO ||
+                 (c.appleClearFBO == 0xFFFFFFFFu && curDrawFBO == 0));
             if (c.applePendingClear && !deferApplies) {
                 // clrmiss#: giữ deferred treo, chờ draw vào đúng FBO đích.
                 if (c.DiagOn()) {
