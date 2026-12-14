@@ -63,16 +63,90 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
 
 ## D-015 — Audit fixes (2026-12-10) — backlog còn lại
 
-- [~] **Nước đen/chớp + menu ám màu — fix lỗ hổng + diag chốt trên A11**
-  (session 2026-12-13 (9)): cơ chế nước đen = translucent FS xuất RGB≈0
-  (fog UBO nghi phạm số 1); menu 1.21 present/colorspace đã bị loại trừ bằng
-  số đo (GUI Δ=0), cubemap upload loại trừ bằng test exact mới
-  (`test_cube_orientation_apple` pass NULL+TexSub PASS Mac). Đã sửa: rotation
-  window sau endEncoding (`gl_buffer.cpp:191`), UBO memo bỏ nhánh tin-gen
-  (`gl_apple_draw.cpp` ≤4096 memcmp), thêm diag `ubodump`. Còn nợ: nhãn
-  `A11_DEVICE` (cần log máy thật đọc ubodump); 1.19.4 đỏ toàn menu — locus
-  đường `#version 150` handmade runtime-binding, cơ chế con `NOT_VERIFIED`,
-  cần dump MSL prog102/105 từ thiết bị.
+- [~] **Tint 1.20.1 ĐÃ TÌM RA GỐC (writeMask đảo nibble) + fix6 — chờ xác nhận `A11_DEVICE`**
+  (session 2026-12-14 (16)): `MTLColorWriteMask` đảo ngược GL (R=8,G=4,B=2,A=1) nhưng bridge cast
+  thẳng ⇒ mask RGB(7) thành A+B+G, kênh R không ghi ⇒ giữ màu clear (239) = tint đỏ. Fix đảo
+  nibble 2 site (`AppleMetalBridge.mm:3057`, `:3249`) + test hồi quy ca6 PASS trên Mac Intel.
+  Dựng harness chạy MC 1.20.1 thật trên Mac Intel qua TGLMT (`tools/macos-minecraft/`:
+  libglfw shim + interposer) — title đúng màu, pxgrid src==def. IPA
+  `Witch-0.0.6-ios-tglmt-fix6.ipa` (dylib `abf04413…`). **Còn nợ `A11_DEVICE`**: cài fix6
+  xác nhận menu/F3/nước trên iPhone. Squid méo 1.21.11 mở riêng sau.
+- [~] **Tint 1.20.1: ringbindlate sạch ⇒ không ghi đè sau bind; tintprev fix4 lỗi guard — chờ log fix5**
+  (session 2026-12-14 (15)): fix4 (len 7602176) đã chạy; `ringbindlate#`=0 qua
+  3 frame ⇒ loại trừ overwrite. `tintprev#`=0 do guard `cl>=4` sai (cl=0) —
+  đã sửa (`gl_apple_draw.cpp:3729`), log cửa sổ 10 float. Mac Intel (OTHER_GPU)
+  ctest build-metal-lib: 49P/0F/190NotRun (thiếu binary). IPA
+  `Witch-0.0.6-ios-tglmt-fix5.ipa` (dylib `916e6e1b…`). **Còn nợ `A11_DEVICE`**:
+  cài fix5 gửi log, đọc tintprev prog105 (vị trí {2.0,0.41,0} trong cửa sổ).
+- [~] **Tint 1.20.1 còn sau fix3: struct/staged/ringbind sạch, tint R-only đổi pha — diag tintprev+late-verify, chờ log A11**
+  (session 2026-12-14 (14)): đo pixel button xám 111: pha đỏ multiplier
+  (2.01,1.06,1.04), pha teal (0.41,0.98,0.99), F3 cyan R≈0 ⇒ chỉ R sai.
+  `tintstruct#` prog105: CM offset 0 duy nhất; `ringbind#`=0 tới biên frame.
+  Giả thuyết: GPU đọc CM lệch −4B (R=float trước trong ring). Diag v3:
+  `tintprev#` (gl_apple_draw.cpp:3739) + `ringbindlate#` giữ record 3 frame
+  (Context.cpp:378/394). 5 test Metal PASS, Null lib OK. IPA
+  `Witch-0.0.6-ios-tglmt-fix4.ipa` (dylib `e034352b…`). **Còn nợ `A11_DEVICE`**:
+  cài fix4 gửi log, đọc tintprev prog105 + ringbindlate#. Riêng: squid 1.21.11
+  méo (IMG_3772/3777) mở sau.
+- [~] **Tint 1.20.1 còn sau fix2 (staged đúng vẫn tint) — diag ringbind/tintstruct, chờ log A11**
+  (session 2026-12-14 (13)): fix2 đã chạy trên máy; `tintstage#` prog 41/26/23
+  toàn (1,1,1,1) nhưng màn hình vẫn nhân màu ⇒ hỏng sau staging hoặc ở prog105
+  (budget cũ chưa phủ). Thêm: dedupe tintstage theo prog + dump struct FS
+  (`tintstruct#`, gl_apple_draw.cpp:3644) + ring-bind verify đầu NextFrame
+  (`ringbind#`, Context.cpp:334/350/882). Metal tests PASS; Null 142P+4S+93NotRun
+  (thiếu apple binary đã xoá lấy chỗ; 0 fail). IPA `Witch-0.0.6-ios-tglmt-fix3.ipa`
+  (dylib `9a914c70…`). **Còn nợ `A11_DEVICE`**: cài fix3, gửi log — đọc tintstruct
+  prog105 / tintstage prog105 / ringbind#. Nước 1.21.11 vẫn tối-sọc + chớp (chưa ubodump terrain).
+- [~] **Tint 1.20.1 còn sau phiên 11 — thêm fix ring-lifetime + diag tintstage, chờ log A11 mới**
+  (session 2026-12-14 (12)): log máy thật xác nhận dylib phiên 11 đã chạy
+  (`__TEXT filesize` 7585792 khớp artifact) nhưng 1.20.1 vẫn nhân màu toàn khung
+  (đỏ ↔ xanh-teal theo thời điểm, F3 cyan), trong khi 1.21.11 đúng màu.
+  `tintdraw` CPU-side toàn (1,1,1,*). Subagent loại trừ layout/vertex-color/
+  NextFrame-frequency; tìm thấy + chứng minh bằng pixel test lỗ hổng còn sót:
+  gen-hit/memcmp-hit/index/UBO-memo bind lại region ring cũ không đóng dấu ⇒
+  reset cursor ghi đè CB chưa đọc xong (`test_ring_rebind_apple` FAIL→PASS,
+  tắt tạm rào cũng FAIL lại). Fix: `pendingRingRefs` + restamp-at-commit +
+  rào tuyệt đối ở NextFrame (`Context.cpp:334,361,870`). Thêm diag
+  `tintstage#`/`tintgenhit#` (`gl_apple_draw.cpp:3607,3493`) để lần chạy A11
+  kế phân biệt hỏng-trước/sau-staging. Null ctest 239 = 145P+94S+0F.
+  IPA mới `Witch-0.0.6-ios-tglmt-fix2.ipa` (dylib sha256 `ba8b23eb…`).
+  **Còn nợ `A11_DEVICE`**: cài fix2 → gửi log (đọc tintstage/tintgenhit);
+  nước 1.21.11 vẫn chớp (ubodump Fog/Globals terrain vẫn 0 dòng — gate chưa bắt prog shaderpack).
+- [~] **Atlas mất sprite từng nhóm + ám màu — 8 fix đã chứng minh bằng pixel test, chờ chốt A11**
+  (session 2026-12-13 (11), 3 subagent read-only + test FAIL→PASS):
+  (1) encoder reuse không xét color level/layer/view (`gl_apple_draw.cpp`
+  attachmentsMatch) — `test_atlas_animate_mip_apple`;
+  (2) deferred clear áp sai FBO + màu không snapshot
+  (`gl_apple_draw.cpp` deferApplies, `gl_framebuffer.cpp:1169`) +
+  (3) ring guard lệch 1 CB (`Context.cpp` NextFrame `<=`→`<`, hết viện dẫn
+  FIF≤8) — `test_ring_guard_apple`;
+  (4) TexImage2D realloc không xoá levelViews (`gl_texture.cpp:1012`);
+  (5) P1 repack đếm phủ thô (chồng lấn+hở ⇒ zero-fill) → union bitmap
+  (`gl_texture.cpp:265`) — `test_atlas_cpu_repack_apple`;
+  (6) glClear bỏ qua colorMask (`gl_apple_draw.cpp:703` clrmask#, mask!=0xF
+  bỏ clear màu — mask từng phần là sai lệch bảo thủ đã ghi nhận);
+  (7) PipelineKey thiếu depthFmt (`Context.h:1128`) — `test_pipeline_key_depthfmt`;
+  (8) bppOf xét type như Bpp() (chưa có pixel test) + present opaque/writeMask
+  tường minh. Kiểm chứng: 5 test mới FAIL→PASS; 17 test liên quan + device_suite
+  78/78 PASS (OTHER_GPU); Null ctest 238 = 145P+93S+0F. Dylib iOS mới ở
+  `build-iphoneos/` (arm64 minos 16.0). **Còn nợ `A11_DEVICE`**: user chạy máy thật
+  (nước/kelp 1.20.1+1.21.11, menu/F3) rồi gửi log. Chưa sửa: B6 stamp dùng chung
+  render/compute; deferred depth chưa snapshot; ubodump chunkVis/useRgss vẫn vắng.
+- [~] **Nước đen/chớp + menu ám màu — đối chiếu source MC thật, còn tint 1.20.1 chưa chốt**
+  (session 2026-12-13 (10)): commit `7445fcf` theo yêu cầu. Bug spec binding
+  (classic VertexAttribPointer phải đặt binding=i) đã sửa + test khoá
+  (`test_legacy150_tint_apple` FAIL→PASS, `gl_vertex.cpp` + `gl_ext_dsa_state.cpp`).
+  Source thật: `/Volumes/project/mcsrc-out` = MC 26.1.2 full decompile; jar
+  1.20.1 + mojmap tải về thư mục tạm, CFR decompile đối chiếu. Subagent:
+  (a) MC 1.20.1 setup = classic interleaved + BindAttribLocation theo format;
+  test với shader thật (`test_legacy150_mcsetup_apple`) PASS Mac ⇒ B1 không
+  phủ đường này, tint A11 còn trống ở QUADS/EBO-sequential/blend/A11 — đang
+  mở rộng test; (b) prog124 fog-zero = GUI text FogMode.NONE theo thiết kế
+  (emptyBuffer), nước = TRANSLUCENT_TERRAIN prog114/147/220/276/284 fog sane
+  xoay vòng đúng ring — giả thuyết fog-zero cho nước bị bác bỏ.
+  Đã sửa thêm: flush-sync staged trong uploadBlock + ubodump src1/mapped.
+  `ctest` 232 (144P+88S+0F); dylib 09:04. Còn nợ `A11_DEVICE`: nước elip,
+  tint 1.20.1, panorama 1.21.11 — cần log máy thật với dylib mới.
 - [x] **Shader BSL mới + present aspect + compute stamps + tối ưu đợt 2/3**
   (session 2026-12-13 (8), làm bằng subagent theo đợt disrupt file):
   adapter rename `bias/level/gradient*` (kèm sửa get_name mangle `bias(f1;`)

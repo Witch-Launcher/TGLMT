@@ -994,6 +994,13 @@ public:
     // MRT: texture id từng slot glDrawBuffers của pass đang mở (so reuse + hazard).
     GLuint pendingColorIds[8] = {};
     uint8_t pendingColorCount = 0;
+    // Color identity đầy đủ cho reuse-check (đối xứng depth bên dưới): chỉ so
+    // texture id là THIẾU — cùng FBO+texture nhưng đổi level/layer (mip view
+    // animate của atlas) hoặc texture bị realloc (con trỏ view mới) mà vẫn
+    // reuse encoder cũ = vẽ vào level/view cũ, level đích giữ alpha=0.
+    GLint pendingColorLevels[8] = {};
+    GLint pendingColorLayers[8] = {};
+    const metal::ITexture* pendingColorPtrs[8] = {};
     // Depth identity của pass đang mở (so reuse encoder): chỉ so color ids là
     // THIẾU — đổi depth attachment (kể cả cùng FBO đổi depthTex/level/layer
     // qua glFramebufferTexture*) mà vẫn reuse encoder cũ = vẽ vào depth cũ /
@@ -1113,6 +1120,12 @@ public:
         bool depth = false;
         uint32_t samples = 1;
         bool stencil = false;
+        // Format depth THẬT của target (opts.depthFmt): bridge ghi vào PSO
+        // descriptor. Thiếu trong key ⇒ hai target cùng (depth,stencil) bool
+        // nhưng khác depth format (Depth32Float vs Depth24Stencil8) hit nhầm
+        // PSO cũ. Bất biến "(depth,stencil) ⇒ depthFmt" chỉ đúng khi còn 2
+        // format — khoá bằng field tường minh.
+        metal::PixelFormat depthFmt = metal::PixelFormat::Invalid;
         // GL_SAMPLE_ALPHA_TO_COVERAGE (0x8010) → MTLRenderPipelineDescriptor
         // alphaToCoverageEnabled (bridge đọc từ PipelineOpts). Pipeline PSO
         // bake cờ này ⇒ phải nằm trong key, thiếu là tái dùng PSO sai MSAA.
@@ -1130,7 +1143,8 @@ public:
             if (vsLib != o.vsLib || fsLib != o.fsLib ||
                 programGen != o.programGen || fmt != o.fmt ||
                 stride != o.stride || depth != o.depth || samples != o.samples ||
-                stencil != o.stencil || colorCount != o.colorCount ||
+                stencil != o.stencil || depthFmt != o.depthFmt ||
+                colorCount != o.colorCount ||
                 alphaToCoverage != o.alphaToCoverage)
                 return false;
             if (stencil) {
@@ -1181,6 +1195,7 @@ public:
             mix(vsLib); mix(fsLib); mix(programGen);
             mix((uint64_t)(uint32_t)fmt); mix(stride);
             mix(depth ? 1 : 0); mix(samples); mix(stencil ? 1 : 0);
+            mix((uint64_t)(uint32_t)depthFmt);
             mix(colorCount); mix(alphaToCoverage ? 1 : 0);
             if (stencil && stencilDesc.enabled) {
                 auto face = [&mix](const metal::StencilFaceDesc& f) {
@@ -1309,6 +1324,28 @@ public:
     std::vector<UsedRec> pendingUsedTextures;
     void NoteBufferUsed(GLuint buf);
     void StampPoolBuffer(GLuint bufId, BufferObject& bo);
+    // Slot ring (uniform/UBO/index) mà encoder đang mở đã bind vào: mốc
+    // ringUsedGen chỉ ghi lúc RingAlloc, nhưng gen-hit/memcmp-hit/index-cache
+    // bind lại region CŨ vào batch mới mà không alloc ⇒ reader gen thật lệch
+    // mốc. RestampPendingAtBatchCommit đóng lại ringUsedGen[slot] bằng gen
+    // CB THẬT (mirror pendingPoolStamps/pendingTextureStamps), để guard
+    // reset cursor ở NextFrame không bao giờ cho ghi đè region chưa đọc xong.
+    void NoteRingRef(metal::IBuffer* buf);
+    std::vector<uint8_t> pendingRingRefs; // slot indices, khử trùng tại chỗ
+    // Diag ring-bind verify (A11 tint hunt): ghi lại (prog, buf, off, bytes
+    // kỳ vọng của ColorModulator) tại mỗi lần bind plain-uniform; NextFrame
+    // kế tiếp kiểm chứng bytes còn nguyên trong ring. Lệch = bị ghi đè sau
+    // upload (overwrite-after-bind) — phân biệt với lỗi packing/bind.
+    struct RingBindRec {
+        GLuint prog = 0;
+        metal::IBuffer* buf = nullptr;
+        size_t off = 0;
+        float expect[4] = {0, 0, 0, 0};
+        uint64_t frame = 0; // frameSeq lúc bind (late-verify: giữ 3 frame)
+    };
+    std::vector<RingBindRec> pendingRingBinds;
+    void RecordRingBind(GLuint prog, metal::IBuffer* buf, size_t off, const float expect[4]);
+    void VerifyRingBinds();
     void NoteTextureUsed(GLuint tex);
     // Đóng dấu "texture này sắp được CB chứa draw hiện tại đọc": ghi gen dự
     // đoán (cbCommitted+1) ngay, và ghi vào pendingTextureStamps để
@@ -1357,11 +1394,10 @@ public:
     // lấy từ đây → 0 MTLBuffer alloc trong frame. Trả (buf, offset); nullptr
     // khi chưa init/size quá lớn (caller fallback newBuffer + đếm tempAllocs).
     static constexpr size_t kRingSize = 4 * 1024 * 1024;
-    // p6: 5 → 16 slot. LoadOptions cho framesInFlight tới 8; cửa sổ tái dùng
-    // cùng slot ring là kRingFrames frame sau, và mốc ringUsedGen ghi lệch
-    // 1 CB (xem Context::NextFrame) — với 16 slot và tối đa 8 frame đang bay
-    // thì slot không bao giờ bị ghi đè khi GPU còn đọc (an toàn thực tế, cộng
-    // với guard ringUsedGen<=cbCompleted ở NextFrame).
+    // p6: 5 → 16 slot. Cửa sổ tái dùng cùng slot ring là kRingFrames frame
+    // sau; mốc ringUsedGen ghi lệch 1 CB về phía sớm (xem Context::NextFrame)
+    // ⇒ guard reset dùng so sánh NGHIÊM ngặt ringUsedGen<cbCompleted. Không
+    // dựa vào giả định framesInFlight (LoadOptions cho tới 256 CB).
     static constexpr size_t kRingFrames = 16;
     std::shared_ptr<metal::IBuffer> ringBuf[kRingFrames];
     size_t ringCursor[kRingFrames] = {};

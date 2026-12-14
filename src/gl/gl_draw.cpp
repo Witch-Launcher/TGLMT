@@ -16,7 +16,7 @@ bool LegacyDrawClientArrays(Context& c, GLenum mode, GLint first, GLsizei count,
 } }
 
 // GL 4.6 §10.1: các primitive type hợp lệ cho mode của Draw*.
-static bool IsValidPrimitiveMode(GLenum m) {
+static bool IsValidPrimitiveMode(GLenum m, const Context& c) {
     switch (m) {
         case 0x0000: // POINTS
         case 0x0001: // LINES
@@ -31,6 +31,9 @@ static bool IsValidPrimitiveMode(GLenum m) {
         case 0x000D: // TRIANGLE_STRIP_ADJACENCY
         case 0x000E: // PATCHES
             return true;
+        case 0x0007: // QUADS — chỉ Compatibility Profile (≥3.2) và mọi context <3.2
+            return c.glProfile != GlProfile::Core || c.glMajor < 3 ||
+                   (c.glMajor == 3 && c.glMinor < 2);
         default:
             return false;
     }
@@ -49,6 +52,7 @@ static metal::PrimitiveType ToPrim(GLenum m, Context& c) {
         case 0x0004: return metal::PrimitiveType::Triangle;
         case 0x0005: return metal::PrimitiveType::TriangleStrip;
         case 0x0006: return metal::PrimitiveType::Fan;
+        case 0x0007: return metal::PrimitiveType::Triangle; // QUADS: mở rộng ở EmitDraw
         case 0x000E: return metal::PrimitiveType::Patches;
         // Adjacency: map về topology gốc cho trace encoder. LƯU Ý: grouping
         // đỉnh kề (adjacency vertices) bị mất ở đường này — chỉ assembly
@@ -120,6 +124,7 @@ static uint64_t PrimCount(GLenum mode, GLsizei count) {
             return (count == 2) ? 1u : (uint64_t)count;                  // n>=3: n cạnh khép
         case 0x0003: return count >= 2 ? (uint64_t)count - 1 : 0;        // LINE_STRIP
         case 0x0004: return (uint64_t)count / 3;                         // TRIANGLES
+        case 0x0007: return (uint64_t)count / 4;                         // QUADS
         case 0x0005:                                                     // TRIANGLE_STRIP
         case 0x0006: return count >= 3 ? (uint64_t)count - 2 : 0;        // TRIANGLE_FAN
         case 0x000A: return (uint64_t)count / 4;                         // LINES_ADJACENCY
@@ -143,6 +148,8 @@ static bool XfbDrawModeCompatible(GLenum beginMode, GLenum drawMode) {
         case 0x0004: // TRIANGLES
             return drawMode == 0x0004 || drawMode == 0x0005 || drawMode == 0x0006 ||
                    drawMode == 0x000C || drawMode == 0x000D;
+        case 0x0007: // QUADS (Compatibility)
+            return drawMode == 0x0007;
         default: return false;
     }
 }
@@ -160,7 +167,7 @@ static void EmitDraw(GLenum mode, GLsizei count, GLenum type, const void* idx, G
     //  • mode lạ → ToPrim ghi INVALID_ENUM nhưng vẫn vẽ bằng Triangle;
     //  • type lạ → ToIndex() chỉ được gọi trong `if (enc)` nên đường Metal
     //    (đường dùng thật) KHÔNG hề sinh lỗi, draw bị bỏ âm thầm.
-    if (!IsValidPrimitiveMode(mode)) { c.errors.Record(0x0500); return; }
+    if (!IsValidPrimitiveMode(mode, c)) { c.errors.Record(0x0500); return; }
     if (type != 0 && !IsValidIndexType(type)) { c.errors.Record(0x0500); return; }
     if (count == 0) return; // no-op đúng spec (không encode draw-0)
     // Spec §13.2: draw mode phải tương thích với primitive mode của
@@ -200,6 +207,63 @@ static void EmitDraw(GLenum mode, GLsizei count, GLenum type, const void* idx, G
     if (inst == 1 && tglmt::gl::LegacyClientArrayDrawApplies(c)) {
         tglmt::gl::LegacyDrawClientArrays(c, mode, first, count, type, idx,
                                           baseVertex);
+        return;
+    }
+    // GL_QUADS (Compatibility/pre-3.2): Metal không có quad → khai triển
+    // (a,b,c,d) → (a,b,c)(a,c,d) thành index list rồi vẽ TRIANGLES.
+    // Phần dư count%4 bị loại theo spec §10.4.2. Hạn chế đã biết: GS (nếu có)
+    // nhận tam giác thay vì quad — GS+QUADS không tồn tại trong app thật.
+    if (mode == 0x0007) {
+        if (type == 0 && first < 0) { c.errors.Record(0x0501); return; }
+        const GLsizei nquad = count / 4;
+        if (nquad == 0) return;
+        std::vector<uint32_t> quadIdx;
+        quadIdx.reserve((size_t)nquad * 6);
+        bool okQ = true;
+        if (type == 0) {
+            for (GLsizei q = 0; q < nquad; ++q) {
+                const uint32_t b = (uint32_t)(first + q * 4);
+                quadIdx.push_back(b);     quadIdx.push_back(b + 1); quadIdx.push_back(b + 2);
+                quadIdx.push_back(b);     quadIdx.push_back(b + 2); quadIdx.push_back(b + 3);
+            }
+        } else {
+            GLuint eboQ = 0;
+            auto vaoItQ = c.vaos.find(c.state.BoundVAO());
+            if (vaoItQ != c.vaos.end()) eboQ = vaoItQ->second.elementBuffer;
+            if (!eboQ) eboQ = c.state.BoundBuffer(0x8893);
+            const void* cliQ = eboQ ? nullptr : idx;
+            const size_t byteOffQ = eboQ ? (size_t)idx : 0;
+            if (!cliQ && (eboQ == 0 || c.buffers.find(eboQ) == c.buffers.end())) {
+                c.errors.Record(0x0502); return;
+            }
+            for (GLsizei q = 0; q < nquad * 4 && okQ; q += 4) {
+                uint32_t a4[4] = {0, 0, 0, 0};
+                for (int k = 0; k < 4; ++k)
+                    if (!ReadIndex(c, eboQ, cliQ, type, byteOffQ, (GLsizei)(q + k), a4[k])) { okQ = false; break; }
+                if (!okQ) break;
+                quadIdx.push_back(a4[0]); quadIdx.push_back(a4[1]); quadIdx.push_back(a4[2]);
+                quadIdx.push_back(a4[0]); quadIdx.push_back(a4[2]); quadIdx.push_back(a4[3]);
+            }
+        }
+        if (!okQ) { c.errors.Record(0x0501); return; }
+        c.pipeStats.vertsSubmitted += (uint64_t)count * (uint64_t)inst;
+        c.pipeStats.primsSubmitted += (uint64_t)nquad * (uint64_t)inst;
+        c.pipeStats.vsInvocations += (uint64_t)count * (uint64_t)inst;
+        bool isAppleQ = c.device && !c.device->isNull();
+        if (!isAppleQ) {
+            auto ibQ = c.device->newBufferWithBytes(quadIdx.data(),
+                                                    quadIdx.size() * 4, metal::StorageMode::Shared);
+            if (ibQ) {
+                auto encQ = c.device->makeEncoder();
+                if (encQ) encQ->drawIndexed(metal::PrimitiveType::Triangle,
+                                            (uint32_t)quadIdx.size(), metal::IndexType::UInt32,
+                                            ibQ.get(), 0, (uint32_t)inst);
+            }
+        } else {
+            ++c.appleStats.traceSkipped;
+        }
+        AppleDrawGL(0x0004 /*TRIANGLES*/, (GLsizei)quadIdx.size(), 0x1405 /*UNSIGNED_INT*/,
+                    quadIdx.data(), true, 0, 0, inst, baseVertex, baseInstance, 0);
         return;
     }
     // Software pipeline-statistics (spec §18.4.2): đếm draw hợp lệ đã submit

@@ -80,7 +80,12 @@ void glVertexAttribPointer(GLuint i, GLint size, GLenum type, GLboolean norm, GL
     a.relativeOffset = (size_t)ptr;
     a.buffer = c.state.BoundBuffer(0x8892); // ARRAY_BUFFER tại thời điểm gọi (spec §10.3)
     a.isInt = false; a.isLong = false;
-    // Legacy: binding giữ nguyên (mặc định 0), offset binding = 0 → effective = ptr.
+    // Spec §10.3.1: VertexAttribPointer đặt binding index của attrib = chính
+    // attrib index (mô hình binding: mỗi attrib mặc định binding riêng của nó;
+    // glVertexAttribBinding mới đổi). Trước đây giữ binding=0 → mọi attrib
+    // classic-path (buffer riêng từng attrib) cùng trỏ binding 0, fetch sai
+    // buffer (tint 1.20.1 + test_legacy150_tint ca tách buffer).
+    a.binding = i;
     if (a.binding < v->bindings.size()) {
         v->bindings[a.binding].buffer = a.buffer;
         v->bindings[a.binding].offset = 0;
@@ -96,6 +101,7 @@ void glVertexAttribIPointer(GLuint i, GLint size, GLenum type, GLsizei stride, c
     auto& a = v->attribs[i];
     a.size = size; a.type = type; a.stride = stride; a.relativeOffset = (size_t)ptr;
     a.buffer = c.state.BoundBuffer(0x8892); a.isInt = true;
+    a.binding = i; // spec §10.3.1 (như VertexAttribPointer)
     // Format integer: normalized/isLong của lần gọi trước không còn ý nghĩa
     // (VAO tái dùng cho format khác → descriptor sai âm thầm, như IFormat).
     a.normalized = 0; a.isLong = false;
@@ -114,6 +120,7 @@ void glVertexAttribLPointer(GLuint i, GLint size, GLenum type, GLsizei stride, c
     auto& a = v->attribs[i];
     a.size = size; a.type = type; a.stride = stride; a.relativeOffset = (size_t)ptr;
     a.buffer = c.state.BoundBuffer(0x8892); a.isLong = true;
+    a.binding = i; // spec §10.3.1 (như VertexAttribPointer)
     // Như IPointer: reset flag format cũ (tái dùng VAO khác format).
     a.normalized = 0; a.isInt = false;
     if (a.binding < v->bindings.size()) {

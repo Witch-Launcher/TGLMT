@@ -2218,6 +2218,12 @@ public:
             static CGColorSpaceRef srgbSpace = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
             if (srgbSpace && layer.colorspace != srgbSpace) layer.colorspace = srgbSpace;
         }
+        // Opaque tường minh: nguồn của ta không bao giờ có alpha "thật"
+        // (default FB alpha theo clear/draw), mà compositor chỉ trộn với nền
+        // sau cửa sổ khi layer.opaque==NO và alpha<1 ở vùng nào đó → ám màu
+        // theo nền hệ thống. Ép YES để alpha không còn ý nghĩa hiển thị,
+        // không đổi dữ liệu pixel (flip vẫn byte-exact như cũ).
+        if (!layer.opaque) layer.opaque = YES;
         @try {
             flushClearBatch(); // p7: clear đang dồn phải commit TRƯỚC present CB
             id<CAMetalDrawable> drawable = [layer nextDrawable];
@@ -3041,9 +3047,19 @@ public:
             PixelFormat pf = slotFmt(i);
             d.colorAttachments[i].pixelFormat = ToMTL(pf);
             const AttachmentBlend& b = slotBlend(i);
-            // glColorMask bits R=1 G=2 B=4 A=8 khớp MTLColorWriteMask (Red=1 ...).
-            d.colorAttachments[i].writeMask =
-                (MTLColorWriteMask)(b.writeMask & 0xFu);
+            // GL colorMask bits R=1 G=2 B=4 A=8; MTLColorWriteMask ĐẢO nibble
+            // (Red=1<<3, Green=1<<2, Blue=1<<1, Alpha=1<<0 — MTLRenderPipeline.h).
+            // Cast thẳng như bản cũ ⇒ mask RGB(7) thành Alpha+Blue+Green: kênh
+            // R không bao giờ được ghi (tint đỏ menu + nước chớp trên máy thật;
+            // đo được trên Mac Intel: FBO đích giữ màu clear ở kênh R).
+            {
+                uint32_t g = b.writeMask & 0xFu;
+                d.colorAttachments[i].writeMask = (MTLColorWriteMask)(
+                    ((g & 1u) ? MTLColorWriteMaskRed : 0) |
+                    ((g & 2u) ? MTLColorWriteMaskGreen : 0) |
+                    ((g & 4u) ? MTLColorWriteMaskBlue : 0) |
+                    ((g & 8u) ? MTLColorWriteMaskAlpha : 0));
+            }
             if (b.enabled) {
                 d.colorAttachments[i].blendingEnabled = YES;
                 d.colorAttachments[i].sourceRGBBlendFactor = ToMTLBlend(b.srcRGB);
@@ -3078,6 +3094,7 @@ public:
             log_("[TGLMT] customPSO #" + std::to_string(nCustomPSO) + " " + vsFn + "+" +
                  fsFn + " attrs=" + std::to_string(nAttribs) + " " + std::to_string(ms) +
                  "ms" + (pso ? "" : " NIL"));
+
         if (!pso) {
             if (log_ && e) log_("custom pipeline error: " + std::string([[e localizedDescription] UTF8String]));
             return nullptr;
@@ -3225,6 +3242,16 @@ public:
             d.colorAttachments[i].destinationAlphaBlendFactor = ToMTLBlend(b.dstAlpha);
             d.colorAttachments[i].rgbBlendOperation = ToMTLBlendOp(b.rgbOp);
             d.colorAttachments[i].alphaBlendOperation = ToMTLBlendOp(b.alphaOp);
+            // writeMask: đảo nibble GL→Metal như site chính (trước đây site này
+            // không set → default All, sai với draw có glColorMask hạn chế).
+            {
+                uint32_t g = b.writeMask & 0xFu;
+                d.colorAttachments[i].writeMask = (MTLColorWriteMask)(
+                    ((g & 1u) ? MTLColorWriteMaskRed : 0) |
+                    ((g & 2u) ? MTLColorWriteMaskGreen : 0) |
+                    ((g & 4u) ? MTLColorWriteMaskBlue : 0) |
+                    ((g & 8u) ? MTLColorWriteMaskAlpha : 0));
+            }
         }
         NSError* e = nil;
         id<MTLRenderPipelineState> pso = [dev_ newRenderPipelineStateWithDescriptor:d error:&e];
@@ -3584,6 +3611,11 @@ public:
             MTLRenderPipelineDescriptor* d = [[MTLRenderPipelineDescriptor alloc] init];
             d.vertexFunction = vs; d.fragmentFunction = fs;
             d.colorAttachments[0].pixelFormat = ToMTL(fmt);
+            // Present là copy thuần: tắt blend + ghi đủ 4 kênh tường minh,
+            // không trông cậy default của descriptor (tránh PSO kế thừa
+            // state lạ sau này nếu descriptor được tái dùng).
+            d.colorAttachments[0].blendingEnabled = NO;
+            d.colorAttachments[0].writeMask = MTLColorWriteMaskAll;
             id<MTLRenderPipelineState> pso =
                 [dev_ newRenderPipelineStateWithDescriptor:d error:&e];
             if (!pso) {

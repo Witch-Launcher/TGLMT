@@ -1166,6 +1166,15 @@ void glClear(GLbitfield m) {
     c.applePendingClear = true; // M5b: draw Apple kế tiếp clear, sau đó LOAD
     c.appleClearMask |= m;
     c.appleClearFBO = fbo; // clrmiss#: so với fbo của draw tiêu thụ
+    // Snapshot màu clear NGAY lúc gọi: deferred có thể treo qua nhiều draw
+    // của FBO khác (chỉ tiêu thụ khi đúng đích) — dùng clearColor hiện tại
+    // lúc tiêu thụ = màu của lệnh clear khác chen giữa (ám màu theo clear
+    // gần nhất). Ghi vào mọi slot + bật bit để đường tiêu thụ dùng snapshot.
+    if (m & 0x00004000u) {
+        for (int s = 0; s < 8; ++s)
+            for (int k = 0; k < 4; ++k) c.appleClearColorSlot[s][k] = c.clearColor[k];
+        c.appleClearColorSlots |= 0xFFu;
+    }
 }
 void glClearColor(GLfloat r, GLfloat g, GLfloat b, GLfloat a) {
     Context& c = Context::Current();

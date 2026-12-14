@@ -161,8 +161,9 @@ bool GLFWShim::SwapBuffers(TGLMT_Window* w, void* metalLayer) {
             // khởi động). Trước đây nó chạy vô điều kiện trong block log này.
             if (st.renderer->context().DiagOn() || first12) {
                 unsigned char one[4] = {0, 0, 0, 0};
+                GLuint savedRead = 0;
                 if (tw > 0 && th > 0) {
-                    GLuint savedRead = st.renderer->context().state.BoundReadFBO();
+                    savedRead = st.renderer->context().state.BoundReadFBO();
                     tglmt::gl::glBindFramebuffer(0x8CA8, 0); // READ_FRAMEBUFFER → default
                     tglmt::gl::glReadPixels((GLint)(tw / 2), (GLint)(th / 2), 1, 1, 0x1908,
                                             0x1401, one);
@@ -172,6 +173,43 @@ bool GLFWShim::SwapBuffers(TGLMT_Window* w, void* metalLayer) {
                     center[1] = one[1];
                     center[2] = one[2];
                     center[3] = one[3];
+                }
+                // Diag tint: lưới pixel (button1/panorama/góc) từ default
+                // target VÀ từ FBO nguồn của game (savedRead, trước blit của
+                // game) — phân định tint sinh ở draw hay ở blit/present.
+                // Tại điểm này READ đã được trả lại savedRead ở trên.
+                if (tw > 0 && th > 0) {
+                    // Nguồn của game: READ lúc swap thường đã về 0 (game blit
+                    // xong) → fallback FBO chính hay gặp ở log (fbo=18).
+                    const GLuint srcFbo = savedRead ? savedRead : 18;
+                    static const float kPts[5][2] = {
+                        {0.5f, 0.525f}, // button1 centre (GL y từ đáy)
+                        {0.5f, 0.43f},  // button2 centre
+                        {0.08f, 0.92f}, // góc trên-trái (panorama)
+                        {0.08f, 0.08f}, // góc dưới-trái
+                        {0.5f, 0.85f},  // logo area
+                    };
+                    auto readGrid = [&](const char* tag) {
+                        char buf[384] = {};
+                        int len = 0;
+                        for (auto& p : kPts) {
+                            unsigned char q[4] = {0, 0, 0, 0};
+                            tglmt::gl::glReadPixels((GLint)(tw * p[0]), (GLint)(th * p[1]),
+                                                    1, 1, 0x1908, 0x1401, q);
+                            len += snprintf(buf + len, sizeof(buf) - len,
+                                            " (%u,%u,%u)", q[0], q[1], q[2]);
+                        }
+                        fprintf(stderr, "[TGLMT] pxgrid#%llu %s%s\n",
+                                (unsigned long long)nSwap, tag, buf);
+                    };
+                    // READ hiện tại = savedRead (=0: default) — bind nguồn trước.
+                    fprintf(stderr, "[TGLMT] pxgridsrc fbo=%u", srcFbo);
+                    tglmt::gl::glBindFramebuffer(0x8CA8, srcFbo);
+                    readGrid("src=");
+                    tglmt::gl::glBindFramebuffer(0x8CA8, 0);
+                    readGrid("def=");
+                    tglmt::gl::glBindFramebuffer(0x8CA8, savedRead);
+                    fflush(stderr);
                 }
             }
             // Tag build: force-diag nhận diện được ngay dòng frame=1 trong log

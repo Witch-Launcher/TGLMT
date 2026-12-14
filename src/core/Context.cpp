@@ -1,4 +1,5 @@
 #include "tglmt/Context.h"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <thread>
@@ -331,6 +332,80 @@ void Context::SyncComputeWritesTo(GLuint buf) {
 // pendingComputeUsedBuffers không thuộc batch (FlushPendingCompute lo).
 // Cũng dùng làm fallback khi observer không bắn (Null backend / batch rỗng):
 // gen khi đó là counter hiện tại — đúng semantics đóng dấu cũ sau own-CB commit.
+void Context::RecordRingBind(GLuint prog, metal::IBuffer* buf, size_t off,
+                             const float expect[4]) {
+    if (!buf || pendingRingBinds.size() >= 32768) return;
+    // Chỉ ring buffer mới có nguy cơ bị ghi đè bởi upload sau (fallback
+    // newBuffer là riêng tư theo draw, không tái sử dụng).
+    bool isRing = false;
+    for (size_t i = 0; i < kRingFrames; ++i)
+        if (ringBuf[i] && ringBuf[i].get() == buf) { isRing = true; break; }
+    if (!isRing) return;
+    RingBindRec r;
+    r.prog = prog;
+    r.buf = buf;
+    r.off = off;
+    r.frame = frameSeq;
+    memcpy(r.expect, expect, sizeof(r.expect));
+    pendingRingBinds.push_back(r);
+}
+void Context::VerifyRingBinds() {
+    if (pendingRingBinds.empty()) return;
+    static uint64_t nMis = 0;
+    static uint64_t nMisLate = 0;
+    if (device && !device->isNull()) {
+        for (const auto& r : pendingRingBinds) {
+            void* base = r.buf ? r.buf->contents() : nullptr;
+            if (!base) continue;
+            float got[4] = {0, 0, 0, 0};
+            memcpy(got, (const uint8_t*)base + r.off, sizeof(got));
+            if (memcmp(got, r.expect, sizeof(got)) != 0) {
+                // lag 0 = verify ngay frame kế (bản cũ, xoá record luôn);
+                // lag>=1 = ghi đè xảy ra SAU lần verify đầu (guard reset sớm /
+                // slot reuse khi GPU chưa xong) — vẫn giữ record để bắt.
+                const uint64_t lag = (frameSeq >= r.frame) ? (frameSeq - r.frame) : 0;
+                if (lag == 0) {
+                    if (++nMis <= 64) {
+                        fprintf(stderr,
+                                "[TGLMT] ringbind#%llu prog=%u off=%zu expect=(%.4f %.4f %.4f %.4f) "
+                                "got=(%.4f %.4f %.4f %.4f) (ring bị ghi đè sau bind)\n",
+                                (unsigned long long)nMis, r.prog, r.off, r.expect[0], r.expect[1],
+                                r.expect[2], r.expect[3], got[0], got[1], got[2], got[3]);
+                        fflush(stderr);
+                    }
+                } else if (++nMisLate <= 64) {
+                    fprintf(stderr,
+                            "[TGLMT] ringbindlate#%llu lag=%llu prog=%u off=%zu "
+                            "expect=(%.4f %.4f %.4f %.4f) got=(%.4f %.4f %.4f %.4f) "
+                            "(ghi đè trễ sau verify đầu)\n",
+                            (unsigned long long)nMisLate, (unsigned long long)lag, r.prog, r.off,
+                            r.expect[0], r.expect[1], r.expect[2], r.expect[3],
+                            got[0], got[1], got[2], got[3]);
+                    fflush(stderr);
+                }
+            }
+        }
+    }
+    // Giữ record 3 frame (đủ qua vòng slot kRingFrames=3) rồi mới xoá:
+    // verify đầu ở NextFrame chỉ chứng minh bytes nguyên vẹn tới biên frame,
+    // chưa chứng minh tới lúc GPU execute xong.
+    pendingRingBinds.erase(std::remove_if(pendingRingBinds.begin(), pendingRingBinds.end(),
+                                          [this](const RingBindRec& r) {
+                                              return frameSeq >= r.frame + 3;
+                                          }),
+                           pendingRingBinds.end());
+}
+void Context::NoteRingRef(metal::IBuffer* buf) {
+    if (!buf) return;
+    for (size_t i = 0; i < kRingFrames; ++i) {
+        if (ringBuf[i] && ringBuf[i].get() == buf) {
+            for (uint8_t s : pendingRingRefs)
+                if (s == i) return;
+            pendingRingRefs.push_back((uint8_t)i);
+            return;
+        }
+    }
+}
 void Context::RestampPendingAtBatchCommit() {
     if (cbCommitted) {
         const uint64_t gen = cbCommitted->load(std::memory_order_relaxed);
@@ -344,9 +419,15 @@ void Context::RestampPendingAtBatchCommit() {
             auto tit = textures.find(texId);
             if (tit != textures.end()) tit->second.lastReadGen = gen;
         }
+        // Ring: mọi slot được bind (kể cả rebind không alloc) vào batch vừa
+        // commit phải đóng dấu gen THẬT này — mốc alloc cũ nhỏ hơn reader
+        // gen thật khi có commit xen giữa alloc/bind và batch commit.
+        for (uint8_t s : pendingRingRefs)
+            if (s < kRingFrames) ringUsedGen[s] = gen;
     }
     pendingPoolStamps.clear();
     pendingTextureStamps.clear();
+    pendingRingRefs.clear();
     pendingUsedBuffers.clear();
     pendingUsedTextures.clear();
 }
@@ -380,6 +461,12 @@ void Context::EndPendingEncoderOnly() {
     pendingDrawFBO = 0xFFFFFFFFu;
     pendingColorTex = 0xFFFFFFFFu;
     pendingColorCount = 0;
+    for (int i = 0; i < 8; ++i) {
+        pendingColorIds[i] = 0;
+        pendingColorLevels[i] = 0;
+        pendingColorLayers[i] = 0;
+        pendingColorPtrs[i] = nullptr;
+    }
     pendingDepthTex = 0;
     pendingDepthLevel = 0;
     pendingDepthLayer = -1;
@@ -413,6 +500,7 @@ void Context::FlushPendingEncoder() {
     // + xoá list như semantics cũ để không rò sang frame sau. Khi observer đã
     // bắn thì cả 4 list đã rỗng → nhánh này bỏ qua (đóng dấu đúng 1 lần).
     if (!pendingPoolStamps.empty() || !pendingTextureStamps.empty() ||
+        !pendingRingRefs.empty() ||
         !pendingUsedBuffers.empty() || !pendingUsedTextures.empty())
         RestampPendingAtBatchCommit();
     // uniformCache giữ trong cùng frame (bytes so sánh vẫn đúng sau flush).
@@ -818,6 +906,7 @@ std::pair<metal::IBuffer*, size_t> Context::RingAlloc(size_t n, size_t align) {
     return {ringBuf[slot].get(), aligned};
 }
 void Context::NextFrame() {
+    VerifyRingBinds(); // diag: bytes ring của frame trước còn nguyên?
     ++frameSeq;
     // uniformCache chỉ an toàn TRONG một frame: buffer+offset trỏ vào ring của
     // frame trước, ring đó sẽ bị reset/tái sử dụng sau kRingFrames → shader đọc
@@ -829,14 +918,23 @@ void Context::NextFrame() {
     uint64_t slot = frameSeq % kRingFrames;
     // p6: chỉ tái dùng slot khi GPU đã execute xong frame đã dùng nó. Mốc
     // ringUsedGen ghi ở RingAlloc bằng cbCommitted HIỆN TẠI — tức trước khi
-    // CB chứa dữ liệu ring này được commit ⇒ mốc lệch 1 CB về phía thận trọng
-    // (gen ghi nhỏ hơn gen của CB đọc thật 1). Guard dưới đây
-    // (ringUsedGen <= cbCompleted) do đó có thể reset sớm hơn tối đa 1 CB.
-    // Với kRingFrames=16 và framesInFlight ≤ 8 (LoadOptions clamp [1..8]),
-    // cùng một slot chỉ được tái dùng sau 16 frame ⇒ CB đọc nó đã xong từ lâu
-    // (an toàn thực tế); nếu GPU còn đọc → GIỮ cursor → RingAlloc tràn →
+    // CB chứa dữ liệu ring này được commit ⇒ mốc ghi NHỎ HƠN gen CB đọc thật
+    // đúng 1 (CB đọc là commit kế tiếp sau alloc). Guard phải so sánh NGHIÊM
+    // ngặt ringUsedGen < cbCompleted: completed == mốc ghi nghĩa là CB đọc
+    // (mốc+1) CHƯA xong, reset lúc đó = ghi đè vùng GPU còn đọc (uniform xé:
+    // ám màu / sprite UBO hỏng). Bản cũ dùng <= và viện dẫn
+    // "framesInFlight ≤ 8" — LoadOptions thực tế cho tới 256 CB nên viện dẫn
+    // đó không còn đúng. Không reset được → giữ cursor → RingAlloc tràn →
     // fallback newBuffer (đúng, chậm hơn 1 chút nhưng không vỡ).
-    if (ringUsedGen[slot] <=
+    // Thêm rào tuyệt đối: slot đang được batch CHƯA commit tham chiếu
+    // (pendingRingRefs — gồm cả gen-hit/memcmp-hit bind lại không alloc,
+    // và mọi bind có commit xen giữa bind và batch-commit) thì không bao
+    // giờ reset, bất kể mốc gen: mốc chỉ đúng sau restamp-at-commit, còn
+    // cửa sổ nguy hiểm nằm TRƯỚC commit đó. Refs được xoá khi batch commit.
+    bool slotRefPending = false;
+    for (uint8_t s : pendingRingRefs)
+        if (s == slot) { slotRefPending = true; break; }
+    if (!slotRefPending && ringUsedGen[slot] <
         (cbCompleted ? cbCompleted->load(std::memory_order_relaxed) : 0))
         ringCursor[slot] = 0;
     if (frameSeq > 0 && (frameSeq % kRingFrames) == 0) ++appleStats.ringWraps;

@@ -28,9 +28,12 @@ static void SetPtr(GLuint va, GLuint buffer, GLuint attrib, GLint size, GLenum t
     if (attrib >= 16 || size < 0 || stride < 0 || offset < 0) { c.errors.Record(0x0501); return; }
     auto& a = v->attribs[attrib];
     a.buffer = buffer; a.size = size; a.type = type; a.normalized = normalized;
-    a.stride = stride; a.binding = 0; a.relativeOffset = 0; a.offset = (size_t)offset;
+    // Binding = chính attrib (như VertexAttribPointer): trước đây mọi attrib
+    // EXT-DSA dùng chung binding 0 → bindings[0] bị ghi đè lẫn nhau, offset
+    // sync sai cho mọi attrib trừ attrib cuối.
+    a.stride = stride; a.binding = attrib; a.relativeOffset = 0; a.offset = (size_t)offset;
     a.isInt = false; a.isLong = false;
-    v->bindings[0].buffer = buffer; v->bindings[0].offset = offset; v->bindings[0].stride = stride;
+    v->bindings[attrib].buffer = buffer; v->bindings[attrib].offset = offset; v->bindings[attrib].stride = stride;
     VAOSyncAttribOffset(*v, attrib);
 }
 static GLuint AttribForArray(GLenum array, GLuint index) {

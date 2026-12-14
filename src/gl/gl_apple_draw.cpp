@@ -679,6 +679,33 @@ static bool AppleClearNowCore(GLbitfield m, GLuint fbo, GLint slotOnly,
                                                            : metal::LoadOp::Load;
     metal::LoadOp sl = ((m & 0x00000400u) && slotOnly < 0) ? metal::LoadOp::Clear
                                                            : metal::LoadOp::Load;
+    // glClear tôn trọng color mask (GL: clear chịu ảnh hưởng của color mask
+    // như mọi phép ghi màu). Metal loadAction=Clear không có writeMask ở
+    // tầng pass ⇒ clear ghi cả 4 kênh bất kể mask: mask tắt kênh R mà vẫn
+    // clear = xoá dữ liệu hợp lệ (chữ trắng nhân màu xoá đỏ → cyan).
+    // Bảo thủ: mask của bất kỳ slot màu nào != 0xF ⇒ bỏ clear màu (mask=0
+    // đúng spec tuyệt đối; mask từng phần: kênh bật không được clear lần
+    // này — sai lệch có ghi nhận ở PROGRESS, thà thiếu còn hơn phá dữ liệu
+    // GPU). Chỉ áp cho glClear (slotOnly<0); glClearBuffer* là lệnh clear
+    // tường minh từng buffer, giữ nguyên.
+    if (cl == metal::LoadOp::Clear && slotOnly < 0) {
+        bool maskFull = true;
+        uint32_t nColSlots = target->colorCount();
+        if (nColSlots == 0) nColSlots = 1;
+        for (uint32_t s = 0; s < nColSlots && s < 8; ++s)
+            if (c.state.ColorMask(s) != 0xF) { maskFull = false; break; }
+        if (!maskFull) {
+            cl = metal::LoadOp::Load;
+            if (c.DiagOn()) {
+                static int nMaskSkip = 0;
+                if (nMaskSkip++ < 8)
+                    fprintf(stderr,
+                            "[TGLMT] clrmask# bỏ clear màu vì colorMask!=0xF "
+                            "(mask0=0x%x fbo=%u)\n",
+                            c.state.ColorMask(0), fbo);
+            }
+        }
+    }
     // Màu clear: slotRGBA (glClearBufferfv) ưu tiên, else clearColor chung (glClear).
     metal::ClearColor cc{(double)c.clearColor[0], (double)c.clearColor[1],
                          (double)c.clearColor[2], (double)c.clearColor[3]};
@@ -2679,6 +2706,10 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     GLuint drawColorTexId = 0; // texture att0 (so hazard feedback ở dưới)
     metal::ITexture* colPtrs[8] = {};
     GLuint colIds[8] = {};
+    // Level/layer từng slot cho identity reuse (đối xứng depth): default FB
+    // giữ 0/-1; FBO lấy từ colorLevel/colorLayer của attachment.
+    GLint colLevels[8] = {};
+    GLint colLayers[8] = {-1, -1, -1, -1, -1, -1, -1, -1};
     // Depth identity cho reuse-check (xem pendingDepth* trong Context.h):
     // default FB giữ mặc định (id=0/ptr=nullptr), FBO lấy từ attachment thật.
     metal::ITexture* depPtr = nullptr;
@@ -2713,6 +2744,8 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             }
             colPtrs[s] = dstTex;
             colIds[s] = cit->second;
+            colLevels[s] = fboLevel;
+            colLayers[s] = fboLayer;
             slotFmts[s] = dstTex->pixelFormat();
             if (s == 0) drawColorTexId = cit->second;
         }
@@ -2874,8 +2907,16 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     // MRT: encoder cũ chỉ reuse khi đúng bộ attachment (id từng slot khớp).
     auto attachmentsMatch = [&]() -> bool {
         if (c.pendingColorCount != nSlots) return false;
-        for (uint32_t s = 0; s < nSlots; ++s)
+        for (uint32_t s = 0; s < nSlots; ++s) {
             if (c.pendingColorIds[s] != colIds[s]) return false;
+            // Cùng texture nhưng khác level/layer/view = pass khác: reuse
+            // encoder cũ ghi vào view cũ (atlas animate mip: level đích giữ
+            // số 0). Con trỏ view bắt luôn trường hợp texture realloc dưới
+            // encoder đang mở. (Trước đây chỉ so id — bất đối xứng với depth.)
+            if (c.pendingColorLevels[s] != colLevels[s]) return false;
+            if (c.pendingColorLayers[s] != colLayers[s]) return false;
+            if (c.pendingColorPtrs[s] != colPtrs[s]) return false;
+        }
         // Depth identity: đổi depthTex/level/layer/samples mà chỉ so color
         // thì reuse encoder cũ trên pass depth khác ⇒ vẽ sai/fault.
         if (c.pendingDepthTex != curDepthTexId) return false;
@@ -2885,8 +2926,16 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         if (c.pendingSamples != target->sampleCount()) return false;
         return true;
     };
+    // Deferred clear chỉ chặn reuse khi nó THUỘC pass này (đúng FBO đích
+    // hoặc wildcard Renderer). Deferred đang treo cho FBO khác không liên
+    // quan pass hiện tại — chặn reuse vì nó = encoder mới mỗi draw vô ích.
+    auto pendingClearBlocksReuse = [&]() -> bool {
+        return c.applePendingClear &&
+               (c.appleClearFBO == 0xFFFFFFFFu ||
+                c.appleClearFBO == (uint32_t)curDrawFBO);
+    };
     metal::PixelFormat pipeFmt = target->pixelFormat();
-    if (c.pendingEncoder && c.pendingTarget && !c.applePendingClear &&
+    if (c.pendingEncoder && c.pendingTarget && !pendingClearBlocksReuse() &&
         c.pendingDrawFBO == curDrawFBO && attachmentsMatch() &&
         c.pendingHasDepth == passHasDepth) {
         pipeFmt = c.pendingTarget->pixelFormat();
@@ -2906,6 +2955,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         want.samples = opts.samples;
         want.alphaToCoverage = opts.alphaToCoverageEnabled;
         want.stencil = opts.stencil;
+        want.depthFmt = opts.depthFmt;
         want.stencilDesc = opts.stencilDesc;
         want.colorCount = opts.colorCount;
         for (uint32_t i = 0; i < opts.colorCount && i < 8; ++i) {
@@ -2970,7 +3020,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     std::shared_ptr<metal::IRenderEncoder> enc;
     bool isNewEncoder = false;
     {
-        bool canReuse = c.pendingEncoder && c.pendingTarget && !c.applePendingClear &&
+        bool canReuse = c.pendingEncoder && c.pendingTarget && !pendingClearBlocksReuse() &&
                         c.pendingDrawFBO == curDrawFBO && attachmentsMatch() &&
                         c.pendingHasDepth == passHasDepth;
         if (canReuse) {
@@ -2997,30 +3047,46 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             }
             const metal::LoadOp* slotLoadsPtr = nullptr;
             const metal::ClearColor* slotColorsPtr = nullptr;
-            if (c.applePendingClear) {
-                // clrmiss#: glClear ghi vào fbo A nhưng draw tiêu thụ đang bound
-                // fbo B → clear áp sai target (Metal loadAction gắn theo encoder
-                // của draw này; clear cho A mất). Nguyên nhân nghi ngờ sky-blue
-                // clear bị lightmap/GUI draw "ăn" → world không clear → đen.
-                if (c.DiagOn() && c.appleClearFBO != 0xFFFFFFFFu &&
-                    c.appleClearFBO != (uint32_t)curDrawFBO) {
+            // Deferred clear chỉ áp dụng khi draw hiện tại ĐÚNG FBO đích của
+            // glClear (hoặc wildcard 0xFFFFFFFF do Renderer tự đặt cho target
+            // mới). Trước đây mọi draw kế tiếp đều "ăn" deferred bất kể đích:
+            // clear của FBO A áp lên pass của FBO B = wipe target B bằng
+            // clearColor (sprite/atlas bị xoá sạch trừ phần vẽ lại sau đó) —
+            // đúng hình dạng triệu chứng atlas nhấp nháy từng nhóm. Sai đích:
+            // GIỮ pending (không tiêu thụ) để draw đúng đích sau này nhận.
+            const bool deferApplies =
+                c.applePendingClear &&
+                (c.appleClearFBO == 0xFFFFFFFFu ||
+                 c.appleClearFBO == (uint32_t)curDrawFBO);
+            if (c.applePendingClear && !deferApplies) {
+                // clrmiss#: giữ deferred treo, chờ draw vào đúng FBO đích.
+                if (c.DiagOn()) {
                     static uint64_t nMiss = 0;
                     if (nMiss++ < 32)
                         fprintf(stderr,
                                 "[TGLMT] clrmiss# clearFbo=%u drawFbo=%u mask=0x%x "
-                                "rgba=(%.3f,%.3f,%.3f,%.3f)\n",
+                                "rgba=(%.3f,%.3f,%.3f,%.3f) (deferred giữ nguyên)\n",
                                 c.appleClearFBO, (uint32_t)curDrawFBO, c.appleClearMask,
                                 c.clearColor[0], c.clearColor[1], c.clearColor[2],
                                 c.clearColor[3]);
                 }
+            }
+            if (deferApplies) {
                 if (c.appleClearMask & 0x00004000u) { // COLOR_BUFFER_BIT
                     bool all = c.appleClearColorAll;
                     uint8_t bits = (uint8_t)(c.appleClearColorSlots & 0xFFu);
-                    cl = metal::LoadOp::Clear; // pass-level (đường không-MRT giữ nguyên)
+                    // glClear (all) tôn trọng color mask: mask != 0xF ở slot
+                    // thì slot đó Load (bảo thủ như đường immediate). Đường
+                    // pass-level (không all/bits, vd wildcard khởi tạo) chỉ
+                    // Clear khi slot 0 mask đủ.
+                    bool passLevelMaskOk = (all || bits) || c.state.ColorMask(0) == 0xF;
+                    if (passLevelMaskOk)
+                        cl = metal::LoadOp::Clear; // pass-level (đường không-MRT giữ nguyên)
                     if (all || bits) {
                         bool anyLoad = false;
                         for (uint32_t s = 0; s < nSlots && s < 8; ++s) {
                             bool doS = all || ((bits >> s) & 1u);
+                            if (all && c.state.ColorMask(s) != 0xF) doS = false;
                             if (doS && (bits >> s & 1u))
                                 slotColors[s] = metal::ClearColor{
                                     (double)c.appleClearColorSlot[s][0],
@@ -3030,8 +3096,11 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                             slotLoads[s] = doS ? metal::LoadOp::Clear : metal::LoadOp::Load;
                             anyLoad |= !doS;
                         }
-                        if (anyLoad || !all) {
-                            // Có slot phải giữ nội dung → per-slot arrays bắt buộc.
+                        if (anyLoad || !all || bits) {
+                            // Có slot phải giữ nội dung, hoặc màu đến từ
+                            // snapshot per-slot (glClear deferred): pass-level
+                            // clearColor là giá trị HIỆN TẠI, không phải lúc
+                            // gọi glClear — bắt buộc đi đường per-slot.
                             slotLoadsPtr = slotLoads;
                             slotColorsPtr = slotColors;
                         }
@@ -3100,8 +3169,12 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             c.pendingDrawFBO = curDrawFBO;
             c.pendingColorTex = curColorTex;
             c.pendingColorCount = (uint8_t)(nSlots > 8 ? 8 : nSlots);
-            for (uint32_t s = 0; s < nSlots && s < 8; ++s)
+            for (uint32_t s = 0; s < nSlots && s < 8; ++s) {
                 c.pendingColorIds[s] = colIds[s];
+                c.pendingColorLevels[s] = colLevels[s];
+                c.pendingColorLayers[s] = colLayers[s];
+                c.pendingColorPtrs[s] = colPtrs[s];
+            }
             // Depth identity của pass vừa tạo (attachmentsMatch so ở draw sau).
             c.pendingDepthTex = curDepthTexId;
             c.pendingDepthLevel = curDepthLevel;
@@ -3362,6 +3435,56 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             c.appleStats.stateSkipped++;
         }
     }
+    // Diag tint (Mac+iOS): dump attribute THẬT sẽ bind cho prog có
+    // ColorModulator — loc/buffer/offset/stride/type/norm + 16 byte đầu
+    // element của vertex `first`. Tint R-only mà CM staged trắng ⇒ nghi
+    // vertex-color attribute fetch (format/offset/buffer sai). Cap 24 draw.
+    if (dgPhase) {
+        bool hasCM = false;
+        for (auto& e : pr.uniformLayout)
+            if (!e.isVS && e.name == "ColorModulator") { hasCM = true; break; }
+        if (hasCM && casN >= 3) { // POSITION_TEX_COLOR (prog105 kiểu) — bỏ qua dirt 2-attrib
+            static int nAttrDump = 0;
+            if (++nAttrDump <= 24) {
+                fprintf(stderr,
+                        "[TGLMT] tintattr#%d prog=%u first=%d count=%d indexed=%d\n",
+                        nAttrDump, prog, (int)first, (int)count, indexed ? 1 : 0);
+                for (uint32_t k = 0; k < casN; ++k) {
+                    const metal::CustomAttrib& ca = cas[k];
+                    if (ca.bufferIndex >= 16 || !(bindMask & (1u << ca.bufferIndex))) continue;
+                    const uint8_t* src = nullptr;
+                    size_t base = 0;
+                    if (expandedBufs[ca.bufferIndex]) {
+                        src = (const uint8_t*)expandedBufs[ca.bufferIndex]->contents();
+                    } else if (bindMap[ca.bufferIndex].id != 0 &&
+                               bindMap[ca.bufferIndex].id != 0xFFFFFFFFu) {
+                        auto bit2 = c.buffers.find(bindMap[ca.bufferIndex].id);
+                        if (bit2 != c.buffers.end() && bit2->second.gpu) {
+                            src = (const uint8_t*)bit2->second.gpu->contents();
+                            base = bindMap[ca.bufferIndex].off;
+                        }
+                    }
+                    char hex[256] = {};
+                    if (src) {
+                        // indexed draw: vertex thật đầu tiên ~ index đầu; dump 4 vertex đầu để thấy pattern
+                        for (int vtx = 0; vtx < 4; ++vtx) {
+                            size_t off = base + ca.offset + (size_t)vtx * ca.stride;
+                            snprintf(hex + vtx * 48, 48, "[v%d]", vtx);
+                            for (int i = 0; i < 16; ++i)
+                                snprintf(hex + vtx * 48 + 4 + i * 3, 4, "%02x ", src[off + i]);
+                        }
+                    }
+                    fprintf(stderr,
+                            "[TGLMT]   attr loc=%d bufIdx=%d off=%u stride=%u size=%u "
+                            "type=0x%x norm=%d bytes[v0]=%s\n",
+                            (int)ca.loc, (int)ca.bufferIndex, (unsigned)ca.offset,
+                            (unsigned)ca.stride, (unsigned)ca.size, ca.type,
+                            ca.normalized ? 1 : 0, src ? hex : "(nosrc)");
+                }
+                fflush(stderr);
+            }
+        }
+    }
     // Vertex buffers theo binding + ghi nhận cho conditional-flush.
     // Giải shared_ptr ĐỘT NÀY (sau mọi flush) để bind đúng buffer vừa ghi.
     for (int bi = 0; bi < 16; ++bi) {
@@ -3401,6 +3524,21 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
     size_t vsUoff = 0, fsUoff = 0;
     {
         Context::DiagPhase _dp(c.appleStats, &Context::AppleStats::nsUniform, dgPhase);
+        // Diag ring-bind: local offset của ColorModulator trong fsb (cache theo prog).
+        auto cmLocalOf = [&]() -> int {
+            static std::map<GLuint, int> cmCache;
+            auto cit = cmCache.find(prog);
+            if (cit != cmCache.end()) return cit->second;
+            int res = -1;
+            for (auto& e : pr.uniformLayout) {
+                if (e.isVS || e.name != "ColorModulator" || e.loc < 0) continue;
+                size_t base = (pr.vsUBSize + 15) & ~((size_t)15);
+                res = (int)((e.offset >= base) ? e.offset - base : e.offset);
+                break;
+            }
+            cmCache[prog] = res;
+            return res;
+        };
         // Gen-cache: không setter nào chạy từ lần staging trước (cùng frame,
         // cache bị invalidate ở NextFrame) → tái dùng buffer+offset cũ, bỏ
         // hẳn zero-fill + dựng staging + memcmp. (uniformReused vẫn đếm.)
@@ -3408,6 +3546,29 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             auto& uc0 = c.uniformCache;
             if (uc0.valid && uc0.prog == prog && uc0.stagedGen == pr.uniformGen &&
                 uc0.vsBuf && uc0.fsBuf) {
+                // Rebind region cũ vào batch này: đóng dấu ring ref để
+                // batch-commit restamp mốc gen THẬT (xem NoteRingRef).
+                c.NoteRingRef(uc0.vsBuf.get());
+                c.NoteRingRef(uc0.fsBuf.get());
+                if (dgPhase) {
+                    int cl = cmLocalOf();
+                    if (cl >= 0 && uc0.fsBytes.size() >= (size_t)cl + 16) {
+                        float expv[4];
+                        memcpy(expv, uc0.fsBytes.data() + cl, 16);
+                        c.RecordRingBind(prog, uc0.fsBuf.get(), uc0.fsOff, expv);
+                    }
+                }
+                if (dgPhase) {
+                    static std::set<GLuint> seenGenHit;
+                    static uint64_t nGenHit = 0;
+                    if (seenGenHit.insert(prog).second && ++nGenHit <= 64) {
+                        fprintf(stderr,
+                                "[TGLMT] tintgenhit#%llu prog=%u fsOff=%zu "
+                                "(gen-cache hit, không restage)\n",
+                                (unsigned long long)nGenHit, prog, uc0.fsOff);
+                        fflush(stderr);
+                    }
+                }
                 enc->setVertexBuffer(uc0.vsBuf.get(), uc0.vsOff, 16);
                 enc->setFragmentBuffer(uc0.fsBuf.get(), uc0.fsOff, 16);
                 ++c.appleStats.uniformReused;
@@ -3495,6 +3656,86 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
                                " vuot staging buffer, bo qua");
             }
         }
+        // Diag tint (A11): bytes THẬT đã pack vào fsb tại local của
+        // ColorModulator + đường bind sẽ dùng (memcmp-hit hay upload mới).
+        // Đối chiếu với hình chụp: staged=(1,1,1,1) mà màn hình vẫn tint ⇒
+        // hỏng sau staging (bind/ring/overwrite); staged khác (1,1,1,1) ⇒
+        // hỏng ở packing/offset. Cap riêng, dedupe theo (prog,bytes).
+        if (dgPhase) {
+            for (auto& e : pr.uniformLayout) {
+                if (e.isVS || e.name != "ColorModulator" || e.loc < 0) continue;
+                size_t base = (pr.vsUBSize + 15) & ~((size_t)15);
+                size_t local = (e.offset >= base) ? e.offset - base : e.offset;
+                if (local + 16 <= fsb.size()) {
+                    // Dedupe THEO TỪNG prog (bản 1-entry trước kia bị đốt
+                    // budget bởi prog xoay vòng, không tới prog hay dùng nhất).
+                    static uint64_t nStageTint = 0;
+                    static std::map<GLuint, std::array<float, 4>> seenStaged;
+                    float sv[4];
+                    memcpy(sv, fsb.data() + local, 16);
+                    auto sit = seenStaged.find(prog);
+                    bool firstSeen = sit == seenStaged.end();
+                    bool sameStaged = !firstSeen && memcmp(sit->second.data(), sv, 16) == 0;
+                    if (!sameStaged && ++nStageTint <= 2000) {
+                        fprintf(stderr,
+                                "[TGLMT] tintstage#%llu prog=%u off=%zu staged="
+                                "%.4f %.4f %.4f %.4f fsSize=%zu\n",
+                                (unsigned long long)nStageTint, prog, e.offset, sv[0], sv[1],
+                                sv[2], sv[3], fsb.size());
+                        fflush(stderr);
+                        if (firstSeen && nStageTint <= 2000) {
+                            // Dump struct FS của prog lần đầu: đối chiếu thứ tự
+                            // member với offset reflection (layout phía GPU).
+                            const std::string& fmsl = pr.fragmentMSL;
+                            size_t sp = fmsl.find("struct TGLMTUniforms");
+                            if (sp != std::string::npos) {
+                                size_t se = fmsl.find("};", sp);
+                                if (se != std::string::npos && se > sp && se - sp < 2048) {
+                                    fprintf(stderr, "[TGLMT] tintstruct# prog=%u\n%.*s\n",
+                                            prog, (int)(se + 2 - sp), fmsl.c_str() + sp);
+                                    fflush(stderr);
+                                }
+                                // Diag Mac: dump cả chữ ký hàm FS (buffer index +
+                                // thứ tự param) — nghi FS đọc buffer(16) nhưng
+                                // converter đặt param khác/thiếu.
+                                size_t fp = fmsl.find("fragment ", se);
+                                if (fp == std::string::npos) fp = fmsl.find("fragment\n", se);
+                                if (fp == std::string::npos) fp = se;
+                                size_t fe = fmsl.find("\n", fp + 400);
+                                if (fe == std::string::npos) fe = fmsl.size();
+                                fprintf(stderr, "[TGLMT] tintfssig# prog=%u\n%.*s\n",
+                                        prog, (int)(fe - fp), fmsl.c_str() + fp);
+                                fflush(stderr);
+                                // Thân FS (nơi tính fragColor) — soi phép toán kênh R.
+                                size_t bp = fmsl.find("{", fp);
+                                if (bp != std::string::npos) {
+                                    size_t be = std::min(fmsl.size(), bp + 2200);
+                                    fprintf(stderr, "[TGLMT] tintfsbody# prog=%u\n%.*s\n",
+                                            prog, (int)(be - bp), fmsl.c_str() + bp);
+                                    fflush(stderr);
+                                }
+                                // Thân VS (vertexColor có bị sửa ở VS không?).
+                                {
+                                    const std::string& vmsl = pr.vertexMSL;
+                                    size_t vp2 = vmsl.find("vertex ");
+                                    if (vp2 != std::string::npos) {
+                                        size_t vb = vmsl.find("{", vp2);
+                                        if (vb != std::string::npos) {
+                                            size_t ve = std::min(vmsl.size(), vb + 2200);
+                                            fprintf(stderr, "[TGLMT] tintvsbody# prog=%u\n%.*s\n",
+                                                    prog, (int)(ve - vb), vmsl.c_str() + vb);
+                                            fflush(stderr);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    seenStaged[prog] = {sv[0], sv[1], sv[2], sv[3]};
+                }
+                break;
+            }
+        }
         auto& uc = c.uniformCache;
         bool sameProg = uc.valid && uc.prog == prog;
         bool sameVS = sameProg && uc.vsBytes.size()==vsb.size() &&
@@ -3504,11 +3745,14 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         if (sameVS && sameFS) {
             vsUbuf = uc.vsBuf; vsUoff = uc.vsOff;
             fsUbuf = uc.fsBuf; fsUoff = uc.fsOff;
+            c.NoteRingRef(vsUbuf.get());
+            c.NoteRingRef(fsUbuf.get());
             c.appleStats.uniformReused++;
         } else {
             // Chỉ upload stage đã đổi (stage còn lại tái dùng nếu giống).
             if (sameVS) {
                 vsUbuf = uc.vsBuf; vsUoff = uc.vsOff;
+                c.NoteRingRef(vsUbuf.get());
                 c.appleStats.uniformReused++;
             } else {
                 metal::IBuffer* raw = nullptr;
@@ -3526,6 +3770,7 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             }
             if (sameFS) {
                 fsUbuf = uc.fsBuf; fsUoff = uc.fsOff;
+                c.NoteRingRef(fsUbuf.get());
                 c.appleStats.uniformReused++;
             } else {
                 metal::IBuffer* raw = nullptr;
@@ -3547,6 +3792,46 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             // (RingUpload đã push pendingKeep cho fallback).
         }
         if (!vsUbuf || !fsUbuf) { c.appleStats.miscFail++; return false; }
+        c.NoteRingRef(vsUbuf.get());
+        c.NoteRingRef(fsUbuf.get());
+        if (dgPhase) {
+            int cl = cmLocalOf();
+            if (cl >= 0 && fsb.size() >= (size_t)cl + 16) {
+                float expv[4];
+                memcpy(expv, fsb.data() + cl, 16);
+                c.RecordRingBind(prog, fsUbuf.get(), fsUoff, expv);
+                // Diag v3 (tint R-only lệch {2.0,0.41,0} trên máy, G/B≈1):
+                // nếu GPU đọc CM tại fsUoff+(cl-4) thay vì fsUoff+cl thì hiệu
+                // ứng đúng pattern quan sát (R=lũy thừa float liền trước trong
+                // ring, G/B = CM.R/CM.G ≈1). Log float ngay trước vùng CM
+                // trong ring THẬT sau upload + CM đọc lại từ ring, dedupe
+                // theo (prog, prevf bits). Xuất hiện prevf ∈ {2.0,0.41,...}
+                // ⇒ lệch -4 xác nhận; prevf toàn 0/1 ⇒ giả thuyết chết.
+                // Lỗi bản fix4: guard `cl>=4` chặn hết vì prog105 cl=0
+                // (tintprev=0 giả) — guard đúng: fsUoff+cl>=8 để đọc cửa sổ.
+                if (fsUoff + (size_t)cl >= 8 && fsUbuf && fsUbuf->contents()) {
+                    const uint8_t* wnd = (const uint8_t*)fsUbuf->contents() +
+                                         (fsUoff + (size_t)cl - 8);
+                    float win[10];
+                    memcpy(win, wnd, sizeof(win)); // [-8,-4, CM0..3, +16,+20,+24,+28]
+                    static uint64_t nPrev = 0;
+                    static std::map<GLuint, std::set<uint32_t>> seenPrev;
+                    uint32_t pb;
+                    memcpy(&pb, &win[1], 4);
+                    if (seenPrev[prog].insert(pb).second && ++nPrev <= 500) {
+                        fprintf(stderr,
+                                "[TGLMT] tintprev#%llu prog=%u fsOff=%zu cl=%d "
+                                "win=(%.4f | %.4f %.4f %.4f %.4f | %.4f %.4f %.4f %.4f) "
+                                "ringCM=(%.4f %.4f %.4f %.4f)\n",
+                                (unsigned long long)nPrev, prog, fsUoff, cl,
+                                win[0], win[1], win[2], win[3], win[4],
+                                win[5], win[6], win[7], win[8],
+                                win[2], win[3], win[4], win[5]);
+                        fflush(stderr);
+                    }
+                }
+            }
+        }
         enc->setVertexBuffer(vsUbuf.get(), vsUoff, 16);
         enc->setFragmentBuffer(fsUbuf.get(), fsUoff, 16);
     }
@@ -3685,6 +3970,12 @@ uniformBound:;
             size_t padded = (len + 15) & ~((size_t)15);
             // Không bao giờ upload ngắn hơn minSize (shader đọc tới đó → OOB A11).
             if (need > padded) padded = (need + 15) & ~((size_t)15);
+            // Nguồn UBO ghi qua SubData staged (shadow rỗng P1): xả staged ranges
+            // của CHÍNH buffer này trước khi đọc. Flush tổng ở đầu draw không
+            // phủ payload stage SAU khi encoder đã mở (MC ghi Fog của lớp
+            // translucent ngay trước draw của lớp đó → đọc trúng GPU cũ toàn 0
+            // → nước đen elip trên A11, ubodump prog124/buf52 src0=(0,0,0,0)).
+            if (!t->second.mapped) c.FlushBufferStaging(bit->second.buffer);
             const uint8_t* srcPtr = nullptr;
             if (t->second.mapped && t->second.gpu) {
                 const uint8_t* g = (const uint8_t*)t->second.gpu->contents();
@@ -3709,17 +4000,44 @@ uniformBound:;
                 else if (nm == "Globals") budget = &budgetGlobals;
                 else if (nm == "DynamicTransforms") budget = &budgetDyn;
                 else if (nm == "Projection") budget = &budgetProj;
+                // Fog/Globals chỉ dump cho prog terrain (có ChunkSection):
+                // prog GUI-text dùng emptyBuffer (fog=0/FLT_MAX theo thiết kế)
+                // từng đốt hết budget ở menu trước khi vào world (log 09:47).
+                if (budget && (nm == "Fog" || nm == "Globals")) {
+                    bool terrain = false;
+                    for (auto& b : pr.uniformBlocks)
+                        if (b.name == "ChunkSection") { terrain = true; break; }
+                    if (!terrain) budget = nullptr;
+                }
                 if (budget && *budget > 0) {
                     --*budget;
-                    float f0 = 0, f1 = 0, f2 = 0, f3 = 0;
+                    float f0 = 0, f1 = 0, f2 = 0, f3 = 0, f4 = 0, f5 = 0, f6 = 0, f7 = 0;
                     if (len >= 16) {
                         memcpy(&f0, srcPtr, 4); memcpy(&f1, srcPtr + 4, 4);
                         memcpy(&f2, srcPtr + 8, 4); memcpy(&f3, srcPtr + 12, 4);
                     }
+                    if (len >= 32) {
+                        memcpy(&f4, srcPtr + 16, 4); memcpy(&f5, srcPtr + 20, 4);
+                        memcpy(&f6, srcPtr + 24, 4); memcpy(&f7, srcPtr + 28, 4);
+                    }
+                    // ChunkSection: ChunkVisibility@64 (float), TextureSize@68/72 (ivec2);
+                    // Globals: UseRgss@48 (int). Đọc theo float-index tương ứng.
+                    float chunkVis = 0, useRgssF = 0;
+                    int32_t texSize0 = 0, texSize1 = 0;
+                    if (len >= 80) {
+                        memcpy(&chunkVis, srcPtr + 64, 4);
+                        memcpy(&texSize0, srcPtr + 68, 4);
+                        memcpy(&texSize1, srcPtr + 72, 4);
+                    }
+                    if (len >= 52) memcpy(&useRgssF, srcPtr + 48, 4);
+                    int32_t useRgssI = 0;
+                    memcpy(&useRgssI, &useRgssF, 4);
                     fprintf(stderr,
-                            "[TGLMT] ubodump# frame=%llu prog@%u %s buf=%u off=%zu len=%zu pad=%zu src0=(%.4g,%.4g,%.4g,%.4g)\n",
+                            "[TGLMT] ubodump# frame=%llu prog@%u %s buf=%u off=%zu len=%zu pad=%zu src0=(%.4g,%.4g,%.4g,%.4g) src1=(%.4g,%.4g,%.4g,%.4g) mapped=%d chunkVis=%.4g texSize=(%d,%d) useRgss=%d\n",
                             (unsigned long long)c.frameSeq, prog, nm.c_str(),
-                            bit->second.buffer, off, len, padded, f0, f1, f2, f3);
+                            bit->second.buffer, off, len, padded, f0, f1, f2, f3,
+                            f4, f5, f6, f7, t->second.mapped ? 1 : 0,
+                            chunkVis, texSize0, texSize1, useRgssI);
                     fflush(stderr);
                 }
             }
@@ -3795,6 +4113,7 @@ uniformBound:;
                         enc->setFragmentBuffer(zb.get(), 0, (uint32_t)slot);
                     }
                 } else {
+                    c.NoteRingRef(ub.buf); // memo-hit có thể bind lại region cũ
                     enc->setVertexBuffer(ub.buf, ub.off, (uint32_t)slot);
                     enc->setFragmentBuffer(ub.buf, ub.off, (uint32_t)slot);
                 }
@@ -3842,7 +4161,7 @@ uniformBound:;
                 }
                 if (sb.isStorage) { bindStorage(sb, true); continue; }
                 auto ub = uploadBlock(sb.name);
-                if (ub.buf) enc->setVertexBuffer(ub.buf, ub.off, (uint32_t)sb.slot);
+                if (ub.buf) { c.NoteRingRef(ub.buf); enc->setVertexBuffer(ub.buf, ub.off, (uint32_t)sb.slot); }
                 else bindZeroV(sb.slot, BlockNeedBytes(pr, sb.name));
             }
             for (auto& sb : pr.fsShaderBlocks) {
@@ -3855,7 +4174,7 @@ uniformBound:;
                 }
                 if (sb.isStorage) { bindStorage(sb, false); continue; }
                 auto ub = uploadBlock(sb.name);
-                if (ub.buf) enc->setFragmentBuffer(ub.buf, ub.off, (uint32_t)sb.slot);
+                if (ub.buf) { c.NoteRingRef(ub.buf); enc->setFragmentBuffer(ub.buf, ub.off, (uint32_t)sb.slot); }
                 else bindZeroF(sb.slot, BlockNeedBytes(pr, sb.name));
             }
         }
@@ -4562,12 +4881,57 @@ uniformBound:;
         for (size_t i = 0; i < Context::kRingFrames; ++i)
             if (c.ringBuf[i] && ibHold == c.ringBuf[i]) { isRing = true; break; }
         if (!isRing) c.pendingKeep.push_back(ibHold);
+        if (ibRaw) c.NoteRingRef(ibRaw); // index cache-hit bind lại ring cũ
     }
     // Occlusion ANY_SAMPLES: nếu có query active, bật Metal visibility result
     // mode trên encoder (buffer đã đính ở render pass descriptor qua attachVis).
     // Tắt lại ngay sau draw để draw khác trong cùng encoder không ghi vào slot.
     bool occOn = (c.occlActiveQ != 0 && c.device && !c.device->isNull());
     if (occOn) enc->setVisibilityResult(c.device->visibilityBuffer(), c.occlSlot, true);
+    // Diag tint: đọc lại ring CM NGAY TRƯỚC draw encode (sau mọi bind của
+    // draw này) — phân định ghi-đè-trong-frame vs FS đọc khác buffer.
+    if (dgPhase) {
+        static int nDrawCM = 0;
+        int cl2 = -1;
+        for (auto& e : pr.uniformLayout) {
+            if (e.isVS || e.name != "ColorModulator" || e.loc < 0) continue;
+            size_t base2 = (pr.vsUBSize + 15) & ~((size_t)15);
+            cl2 = (int)((e.offset >= base2) ? e.offset - base2 : e.offset);
+            break;
+        }
+        if (cl2 >= 0 && ++nDrawCM <= 60) {
+            metal::IBuffer* bf = fsUbuf ? fsUbuf.get() : c.uniformCache.fsBuf.get();
+            size_t of2 = fsUbuf ? fsUoff : c.uniformCache.fsOff;
+            float nowv[4] = {0, 0, 0, 0};
+            bool have = false;
+            if (bf && bf->contents()) {
+                memcpy(nowv, (const uint8_t*)bf->contents() + of2 + (size_t)cl2, 16);
+                have = true;
+            }
+            fprintf(stderr,
+                    "[TGLMT] tintdrawcm#%d prog=%u fbo=%u fsOff=%zu genhit=%d "
+                    "ringCMNow=(%.4f %.4f %.4f %.4f)%s\n",
+                    nDrawCM, prog, c.state.BoundDrawFBO(), of2,
+                    fsUbuf ? 0 : 1, nowv[0], nowv[1], nowv[2], nowv[3],
+                    have ? "" : " (nobuf)");
+            fflush(stderr);
+            // Pipeline/blend/format thật tại draw này (so với dump state GL).
+            {
+                const metal::AttachmentBlend& ab = opts.blends[0];
+                uint64_t ph = c.pendingPipeline ? c.pendingPipeline->nativeHandle() : 0;
+                fprintf(stderr,
+                        "[TGLMT] tintpipe#%d prog=%u fbo=%u pipeH=0x%llx blendEn=%d "
+                        "mask=%u srcRGB=%u dstRGB=%u srcA=%u dstA=%u rgbOp=0x%x aOp=0x%x "
+                        "tgtFmt=%d\n",
+                        nDrawCM, prog, c.state.BoundDrawFBO(),
+                        (unsigned long long)ph, ab.enabled ? 1 : 0, ab.writeMask,
+                        ab.srcRGB, ab.dstRGB, ab.srcAlpha, ab.dstAlpha, ab.rgbOp,
+                        ab.alphaOp,
+                        target ? (int)target->pixelFormat() : -1);
+                fflush(stderr);
+            }
+        }
+    }
     if (baseInstance != 0) {
         if (indexed) enc->drawIndexedBaseInstance(prim, (uint32_t)count, ity,
                                                   ibGet() ? ibGet() : ibHold.get(), ioff,

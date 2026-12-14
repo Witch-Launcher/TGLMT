@@ -179,17 +179,34 @@ void Context::FlushTextureStaging(GLuint texId) {
         return a.type < b.type;
     });
     size_t i = 0;
-    // Bpp/format helpers cục bộ (tránh phụ thuộc hàm static dưới).
+    // Bpp/format helpers cục bộ (tránh phụ thuộc hàm static dưới). PHẢI khớp
+    // Bpp(format,type) ở dưới: stride/shadow đều tính theo Bpp đầy đủ (xét
+    // type), bản cũ bỏ qua type ⇒ RGBA/USHORT đọc stride 4 thay vì 8 → dữ
+    // liệu lệch hàng. Giữ đúng cả packed-type và format lạ (mặc định 4).
     auto bppOf = [](GLenum f, GLenum t) -> size_t {
-        (void)t;
+        switch (t) {
+            case 0x8035: case 0x8367: case 0x8368: case 0x8036:
+            case 0x8C3B: case 0x8C3E:
+            case 0x84FA: case 0x8DAD:
+                return 4;
+            default: break;
+        }
+        size_t comps;
         switch (f) {
-            case 0x1907: return 3;
-            case 0x1908: return 4;
-            case 0x80E1: return 4;
-            case 0x1903: case 0x1906: case 0x1904: case 0x1905: case 0x1902:
-            case 0x1901: case 0x1909: return 1;
-            case 0x8227: return 2;
-            default: return 4;
+            case 0x1907: comps = 3; break;                    // RGB
+            case 0x1908: case 0x80E1: comps = 4; break;       // RGBA / BGRA
+            case 0x8227: case 0x190A: comps = 2; break;       // RG / LUMINANCE_ALPHA
+            case 0x84F9: comps = 2; break;                    // DEPTH_STENCIL
+            case 0x1902: case 0x1901: case 0x1909: case 0x1903:
+            case 0x1906: case 0x1904: case 0x1905: comps = 1; break;
+            default: return 4; // lạ/nén: mặc định như Bpp()
+        }
+        switch (t) {
+            case 0x1400: case 0x1401: return comps;
+            case 0x1402: case 0x1403: case 0x140B: return comps * 2;
+            case 0x1404: case 0x1405: case 0x1406: return comps * 4;
+            case 0x140A: return comps * 8;
+            default: return comps;
         }
     };
     while (i < regs.size()) {
@@ -245,8 +262,16 @@ void Context::FlushTextureStaging(GLuint texId) {
                             cover += (uint64_t)std::min(r.w, tx.w - r.x) *
                                      (uint64_t)std::min(r.h, tx.h - r.y);
                     }
-                    if (allBytes && cover == (uint64_t)bw * (uint64_t)bh) {
+                    bool boxFull = allBytes && cover == (uint64_t)bw * (uint64_t)bh;
+                    if (boxFull) {
                         std::vector<uint8_t> box((size_t)bw * bh * bpp, 0);
+                        // cover đếm tổng diện tích THÔ (đếm trùng phần chồng
+                        // lấn): regions chồng lấn + hở góc vẫn đạt
+                        // cover==bbox ⇒ phần hở trong box là số 0 ghi đè lên
+                        // pixel GPU thật (alpha=0). Đánh dấu HỢP thật từng
+                        // pixel; thiếu bất kỳ pixel nào ⇒ bỏ box, fallback
+                        // upload từng region (chỉ đụng vùng đã staged).
+                        std::vector<uint8_t> seen((size_t)bw * bh, 0);
                         for (size_t k = i; k <= j; ++k) {
                             const TexRegion& r = regs[k];
                             uint32_t cw = std::min(r.w, tx.w - r.x);
@@ -261,11 +286,22 @@ void Context::FlushTextureStaging(GLuint texId) {
                                               (r.x - x0)) * bpp;
                                 memcpy(d, r.bytes.data() + (size_t)rr * rStride,
                                        (size_t)cw * bpp);
+                                uint8_t* sm = seen.data() +
+                                              ((size_t)(r.y - y0) + rr) * bw +
+                                              (r.x - x0);
+                                for (uint32_t xx = 0; xx < cw; ++xx) sm[xx] = 1;
                             }
                         }
-                        UploadTexRect(*this, tx, texId, x0, y0, bw, bh, fmt, typ,
-                                      box.data(), (size_t)bw * bpp);
-                    } else {
+                        uint64_t filled = 0;
+                        for (uint8_t v : seen) filled += v;
+                        if (filled == (uint64_t)bw * (uint64_t)bh) {
+                            UploadTexRect(*this, tx, texId, x0, y0, bw, bh, fmt, typ,
+                                          box.data(), (size_t)bw * bpp);
+                        } else {
+                            boxFull = false;
+                        }
+                    }
+                    if (!boxFull) {
                         for (size_t k = i; k <= j; ++k) {
                             const TexRegion& r = regs[k];
                             if (r.bytes.empty()) continue; // không nguồn → bỏ (đúng)
@@ -969,6 +1005,12 @@ void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei w, G
     // thẳng các updateTexture* ở dưới (không qua FlushTextureStaging).
     c.WaitTextureInflightRead(tx);
     tx.gpu = c.device->newTexture(w, h, ToMetalFormat(internalformat));
+    // Mọi MTLTextureView cache trỏ vào gpu ĐỜI CŨ: không xoá ⇒ FBO attach
+    // level>0/layer sau realloc nhận view cũ (vẽ vào texture đã bị thay,
+    // texture mới level đó rỗng). Các đường realloc khác (TexStorage,
+    // PromoteGpuMipChain...) đều xoá — đường này trước đây sót.
+    tx.levelViews.clear();
+    tx.layerViews.clear();
     c.pendingTexRegions.erase(tp->id); // realloc GPU mới đã có full data → staging cũ vô nghĩa
     // Upload base level lên GPU (bug cũ: tạo texture rỗng → sampling đen).
     // Vanilla atlas RGBA/UBYTE tight; JPG panorama là RGB/UBYTE → expand alpha 255.
