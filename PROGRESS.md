@@ -37,6 +37,46 @@ Cả hai do subagent soi cấu trúc phát hiện + test pixel tái hiện đún
 
 ---
 
+## Session 2026-12-14 (phiên 17, phần 2) — Tự động test 11 shaderpack Iris 1.21.11 qua ApiBridge; sửa 4 lỗi adapter/GetProcAddress; IPA fix8
+
+### Cách chạy (OTHER_GPU — Mac Intel qua TGLMT, 1 instance MC/lần)
+- Mod build từ clone `/tmp/api12111` (origin/1.21.11, detached `20fa73d`, JDK21 `./gradlew build`): ApiBridge + 2 endpoint tự thêm (`GET /api/client/screenshot`, `GET/POST /api/client/shaderpack` — ghi `iris.properties` giữ khóa khác + `Iris.reload()` qua reflection, thiếu Iris trả 400; đã dùng thật trong mọi lần chạy dưới đây). Mods kèm: Iris 1.10.8 + Sodium 0.8.14 (cặp pinned Modrinth) + Fabric API 0.141.4.
+- Driver `/tmp/mc-run/drive12111.py` + runner `/tmp/shaderpacks-run/run_packs.py`: mỗi pack — đặt zip vào `shaderpacks/`, set `iris.properties`, POST shaderpack (reload), spectator + `time set day` + tp 2 góc nhìn cố định, chụp framebuffer qua API, lưu `tglmt.log` + `latest.log` + ảnh vào `/tmp/shaderpacks-run/runs/<pack>/`. World dùng chung `TGLMT Water` (phẳng, 3 lớp nước) để so sánh được giữa các pack. Nguồn pack: Modrinth API/CDN chính thức (index ở `/tmp/shaderpacks-run/packs/index.json`); Better Voxels không tìm thấy trên Modrinth lúc chạy (project 404/search rỗng) nên thay bằng Complementary v4.7 có sẵn — tổng 11 pack.
+
+### Kết quả từng pack (nhãn `OTHER_GPU`; ảnh + log ở `/tmp/shaderpacks-run/runs/<tên pack>/`)
+| Pack | Version | Kết quả | Lỗi chính → đã fix? |
+|---|---|---|---|
+| MakeUp Ultra Fast | 9.6b | **Chạy** (sky/clouds pack hiện rõ, 0 lỗi pipeline) | — |
+| Complementary Reimagined | r5.10.1 | **Chạy** (compile lâu: shot đầu timeout 408 của endpoint; down-view sáng fog) | — |
+| Complementary Unbound | r5.10.1 | **Chạy** (frame đầu tối lúc đang compile, sau đó bình thường) | — |
+| BSL | v10.1.9 | **Chạy**, 0 lỗi | — |
+| Bliss | v2.1.2 | **Chạy**, 0 lỗi | — |
+| Sildur's Vibrant (Extreme) | v2.02 | **Chạy** | — |
+| Super Duper Vanilla | 1.3.9.h | **Chạy sau fix** (trước fix: 83 pipeline error, màn trắng fog) | FS `out vec3` → pad vec4 (dưới) |
+| Photon | v1.4 | **Bị chặn rõ ràng, không crash**: sau 2 fix adapter, `deferred4` dùng 17 sampler > giới hạn Metal 16/stage → preflight link-fail `HARDWARE_LIMITED` | Cấu trúc IO + `length_squared` đã fix; sampler cần argument-buffer fallback (chưa làm) → `HARDWARE_LIMITED` có phương án emulation đã ghi ở D14.8 |
+| Solas | 3.9 | **Fail lúc tạo pipeline**: NPE `GL44C.glClearTexImage` (LWJGL capability pointer = 0) trong Iris `GlImage.setup` | GetProcAddress fallback đã sửa + test PASS ở mức unit; nhưng LWJGL **không hề hỏi** qua GetProcAddress của TGLMT trong harness Mac (đã diag: 0 query cả 2 tầng shim/core) — pointer nạp qua JNI provider riêng. iOS (dlsym trực tiếp) `NOT_VERIFIED`, cần soi tiếp đường JNI-provider của LWJGL |
+| IterationVX | 2.1 | **Iris không load nổi pack**: `ClosedFileSystemException` trong `IdMap.readProperties` ngay lúc init (trước mọi lệnh GL), zip kiểm tra toàn vẹn/sạch cấu trúc | Không phải lỗi TGLMT (chưa chạm GL); GL thật không đối chứng được (GPU hang với Iris trên Intel) ⇒ ghi `NOT_VERIFIED` phía reference |
+| Complementary (bonus) | v4.7 cũ | **Chạy** với lỗi hẹp: `frameCounter` INT/FLOAT ×4 (Iris tự báo — nghi lệch version pack 2022 với Iris 1.10.8, chưa kết luận thuộc TGLMT) + `iris_Entity` uint4 đọc bằng Float3 ×4 (2 prog sky_basic, chưa sửa — đã ghi TODO từ phần 1) | Chưa fix |
+
+### Bốn fix trong phần này (mỗi fix kèm test FAIL trước → PASS sau)
+1. **SPIRV struct-IO** (`src/gl/glsl_to_msl_spirv.cpp`): adapter từ chối `flat out CloudsParameters` (Photon) vì `TypeFromMslText` không xử lý Struct. Fix: `fillIO` mở rộng struct thành từng member (`cha.member`, location liên tiếp theo slot), `remap.fromOf` tính base+offset theo đường member, và vòng decoration finalLocs đặt base cho resource cha từ member đầu. SPIRV-Cross vốn đã flatten member thành field riêng trong MSL nên không phải sửa text thân hàm. Test mới `test_spirv_struct_io` (ca struct PASS cả cổng `xcrun metal`; trước fix "output kiểu lạ"). `REFERENCE_ONLY` + cổng Metal.
+2. **`length_squared` rename**: Photon tự định nghĩa `length_squared` đụng `metal::length_squared` → "ambiguous" ở deferred. Thêm `length_squared`/`distance_squared` vào tập rename IR (`kMetalKeywords`). Test ca F trong `test_spirv_bias_shadow` (FAIL trước → PASS kể cả cổng metal).
+3. **FS output <4 component**: SDV khai `out vec3` vào buffer RGBA → Metal từ chối tạo PSO (83 lần). Adapter pad field trong `TGLMT_FOut` lên vec4 + bọc mọi gán `out.field =/op=` bằng constructor `vec4(expr, <pad>)` đúng luật điền GL `(0,0,1)`. Test ca B trong `test_spirv_struct_io` (MSL ra `float4 col` + `out.col = float4(..., 1.0)`, cổng metal PASS). Chạy lại SDV: pipeline error 83 → 0, render đúng cảnh.
+4. **GetProcAddress extension fallback** (`src/gl/gl_context_api.cpp`): hàm core version cao hơn (vd `glClearTexImage` 4.4) ở context 3.3 phải lấy được qua extension đã advertise (`GL_EXT_clear_texture`) như GLX/WGL spec — trước đây trả nullptr cứng. Test ca mới trong `test_context_version` (3.3 Core lấy được `glClearTexImage`); ca cũ GL2.0/`glBufferStorage` vẫn null vì `GL_EXT_buffer_storage` không advertise. **Lưu ý trung thực:** fix này đúng spec và PASS ở mức unit, nhưng **không** chữa được Solas trong harness Mac (LWJGL không đi qua đường này — bằng chứng diag 0 query ở cả `GLFWShim::GetProcAddress` lẫn `tglmtGetProcAddress`); Solas vẫn `NOT_VERIFIED` cho tới khi soi JNI provider.
+
+### Kiểm chứng + artifact
+- Test PASS (`OTHER_GPU`/`REFERENCE_ONLY` như ghi từng test): struct_io, bias_shadow (gồm ca F mới), keyword_constref, uniform_tail_rewrite, adapter_docs_fixes, context_version.
+- iOS Release lần 2: arm64 minos 16.0, 2307 symbol `gl*`, 0 spirv/glslang. dylib sha256 `0fb9bc16…` (9.625.512 byte) → IPA **`Witch-0.0.6-ios-tglmt-fix8.ipa`** (302.015.519 byte, 759 entries, entry đúng hash, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Dọn cuối phiên: gỡ 9 zip pack đã copy khỏi `shaderpacks/` của game (chỉ giữ 3 pack gốc của user: Bliss 2.1.2, Complementary v4.7, MakeUp 9.6a), khôi phục `iris.properties` về `ComplementaryShaders_v4.7.zip`; xoá `build-mac-tglmt/` trong repo (tái tạo theo README harness). Toàn bộ ảnh/log/pack chạy thử nằm ở `/tmp/shaderpacks-run/` + `/tmp/mc-run/` — **không commit** (ngoài repo). World test `TGLMT Water` còn trong `saves/` (nhỏ, xoá tay nếu muốn).
+- Phần dở còn lại: Solas (JNI provider), Photon (cần argument-buffer cho sampler thứ 17), IterationVX (Iris tự lỗi lúc load — cần tái kiểm chứng trên GL thật khi có máy khác), iris_Entity Float3 + frameCounter (Complementary v4.7).
+
+### Bước tiếp
+1. User cài fix8 → thử lần lượt: nước vanilla 1.21.11, rồi Iris + Complementary/BSL (đã chạy trên Mac), Photon (sẽ báo sampler limit rõ ràng), Solas (xem còn NPE không trên đường dlsym của launcher iOS).
+2. Nếu muốn Photon chạy: làm argument-buffer fallback cho sampler/texture vượt bảng 16/96 (D14.8 còn nợ) — việc lớn, làm riêng một phiên.
+3. Solas: soi đường nạp pointer JNI của LWJGL trong harness (log provider) hoặc bỏ qua nếu iOS chạy ngon.
+
+---
+
 ## Session 2026-12-14 (phiên 16) — TÌM RA GỐC TINT: writeMask đảo nibble GL↔Metal; dựng harness chạy Minecraft thật trên Mac Intel, fix + test hồi quy, IPA fix6
 
 ### Mốc chính: Minecraft Java 1.20.1 chạy qua TGLMT ngay trên Mac Intel này

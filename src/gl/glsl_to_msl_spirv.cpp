@@ -1493,6 +1493,10 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
             // để đổi tên cả biến Function lẫn hàm.
             "bias", "level", "gradient2d", "gradient3d", "gradientcube",
             "min_lod_clamp", "lod_clamp", "max_anisotropy",
+            // Photon tự định nghĩa length_squared(vec2/vec3) (global.glsl) →
+            // đụng metal::length_squared: "call to 'length_squared' is
+            // ambiguous" khi Metal compile deferred (log Photon 1.21.11).
+            "length_squared", "distance_squared",
             // Tier-2: tên address-space/builtin của Metal.
             "thread", "threadgroup", "device", "constant", "compute", "select",
         };
@@ -1684,13 +1688,24 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
                 if (v.name == name) return &v;
             return nullptr;
         };
+        // Struct-typed IO: finalLocs chứa từng member ("cha.member"), không
+        // có var tên cha. SPIRV-Cross cấp location liên tiếp từ base của
+        // resource cha ⇒ đặt decoration cha = location của member đầu tiên.
+        auto baseFor = [&](const std::vector<GLSLVar>& vars, const std::string& name) -> const GLSLVar* {
+            const GLSLVar* fv = findVar(vars, name);
+            if (fv) return fv;
+            std::string prefix = name + ".";
+            for (auto& v : vars)
+                if (v.name.rfind(prefix, 0) == 0) return &v;
+            return nullptr;
+        };
         for (auto& r : res.stage_inputs) {
-            const GLSLVar* fv = findVar(finalLocs->inputs, r.name);
+            const GLSLVar* fv = baseFor(finalLocs->inputs, r.name);
             if (fv && fv->location >= 0)
                 msl.set_decoration(r.id, spv::DecorationLocation, (uint32_t)fv->location);
         }
         for (auto& r : res.stage_outputs) {
-            const GLSLVar* fv = findVar(finalLocs->outputs, r.name);
+            const GLSLVar* fv = baseFor(finalLocs->outputs, r.name);
             if (fv && fv->location >= 0)
                 msl.set_decoration(r.id, spv::DecorationLocation, (uint32_t)fv->location);
             if (!isVertex && fv && fv->index > 0)
@@ -2382,6 +2397,51 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
 
     // Hàm điền chung cho varyings/attributes.
     auto fillIO = [&](const Resource& r, std::vector<GLSLVar>& dst, int ordinal) {
+        // Struct-typed IO (vd Photon `flat out CloudsParameters clouds_params`):
+        // TypeFromMslText từ chối struct ⇒ cả shaderpack fail load. Mở rộng
+        // từng member thành một GLSLVar tên `cha.member`, location = base +
+        // slot tích luỹ (đúng cách glslang cấp location liên tiếp cho member;
+        // LocationSlotCount đã tính slot từng member). Chỉ struct không mảng;
+        // mảng struct vẫn từ chối như trước.
+        {
+            const SPIRType& fullT = msl.get_type(r.type_id);
+            if (fullT.basetype == SPIRType::Struct && fullT.array.empty()) {
+                std::function<bool(spirv_cross::TypeID, const std::string&, int&)> expand =
+                    [&](spirv_cross::TypeID tid, const std::string& prefix, int& nextLoc) -> bool {
+                    const SPIRType& t = msl.get_type(tid);
+                    if (t.basetype == SPIRType::Struct) {
+                        for (size_t mi = 0; mi < t.member_types.size(); ++mi) {
+                            std::string mn = msl.get_member_name(tid, (uint32_t)mi);
+                            if (mn.empty()) mn = "_" + std::to_string(mi);
+                            if (!expand(t.member_types[mi], prefix + "." + mn, nextLoc))
+                                return false;
+                        }
+                        return true;
+                    }
+                    GLSLVar mv;
+                    mv.name = prefix;
+                    int ma = 0;
+                    if (!TypeFromMslText(msl, t, &mv.glslType, &mv.mslType, &ma)) return false;
+                    mv.arraySize = ma;
+                    mv.location = nextLoc;
+                    nextLoc += LocationSlotCount(msl, tid);
+                    SrcLoc pl = locOf(r.name, ordinal);
+                    mv.index = pl.index;
+                    mv.hasExplicitLocation =
+                        explicitLocs.count(r.name) && pl.location < kTempLocBase;
+                    if (msl.has_decoration(r.id, spv::DecorationFlat)) mv.interpolation = "flat";
+                    else if (msl.has_decoration(r.id, spv::DecorationNoPerspective))
+                        mv.interpolation = "noperspective";
+                    else if (msl.has_decoration(r.id, spv::DecorationCentroid))
+                        mv.interpolation = "centroid";
+                    dst.push_back(std::move(mv));
+                    return true;
+                };
+                SrcLoc baseL = locOf(r.name, ordinal);
+                int nextLoc = baseL.location;
+                return expand(r.type_id, r.name, nextLoc);
+            }
+        }
         GLSLVar v;
         v.name = r.name;
         int arrSize = 0;
@@ -2541,6 +2601,41 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
                     return msl.has_decoration(r.id, spv::DecorationLocation)
                                ? (int)msl.get_decoration(r.id, spv::DecorationLocation)
                                : -1;
+            // Member đã mở rộng ("cha.member..."): base của resource cha +
+            // slot tích luỹ theo đường dẫn member trong struct SPIRV.
+            size_t dot = name.find('.');
+            if (dot != std::string::npos) {
+                std::string parent = name.substr(0, dot);
+                for (auto& r : src) {
+                    if (r.name != parent) continue;
+                    if (!msl.has_decoration(r.id, spv::DecorationLocation)) return -1;
+                    int base = (int)msl.get_decoration(r.id, spv::DecorationLocation);
+                    spirv_cross::TypeID cur = r.type_id;
+                    int off = 0;
+                    size_t p = dot + 1;
+                    bool ok = true;
+                    while (ok) {
+                        size_t nd = name.find('.', p);
+                        std::string seg = name.substr(p, nd == std::string::npos ? nd : nd - p);
+                        const SPIRType& t = msl.get_type(cur);
+                        if (t.basetype != SPIRType::Struct) { ok = false; break; }
+                        size_t mi = 0;
+                        bool found = false;
+                        for (; mi < t.member_types.size(); ++mi) {
+                            spirv_cross::TypeID mt = t.member_types[mi];
+                            std::string mn = msl.get_member_name(cur, (uint32_t)mi);
+                            if (mn.empty()) mn = "_" + std::to_string(mi);
+                            if (mn == seg) { found = true; break; }
+                            off += LocationSlotCount(msl, mt);
+                        }
+                        if (!found) { ok = false; break; }
+                        cur = t.member_types[mi];
+                        if (nd == std::string::npos) break;
+                        p = nd + 1;
+                    }
+                    return ok ? base + off : -1;
+                }
+            }
             return -1;
         };
         auto skip = [&](const GLSLVar& v) {
@@ -3075,6 +3170,144 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
         (void)best;
         // Link path P6g tự gán slot = samplerCount + index nếu không có;
         // để im.imageBinding giữ layout binding, slot để backend gán như cũ.
+    }
+    // FS output <4 component (SDV khai `out vec3` khắp nơi vào buffer RGBA):
+    // GL điền phần thiếu = (0,0,1); Metal bắt buộc khớp component với
+    // attachment ⇒ PSO creation fail hàng loạt ("fragment shader color
+    // output does not have enough components") và cả pack trắng màn hình.
+    // Pad type của field trong TGLMT_FOut lên vec4 + bọc mọi gán
+    // `out.<field> =` bằng constructor vec4(expr, <pad>) đúng luật GL.
+    if (isFragment) {
+        struct PadField {
+            std::string name, vec4Type, pad, swizzle;
+        };
+        auto padFor = [](const std::string& ty, PadField& pf) -> bool {
+            if (ty == "float")  { pf.vec4Type = "float4"; pf.pad = "0.0, 0.0, 1.0"; pf.swizzle = "x"; }
+            else if (ty == "float2") { pf.vec4Type = "float4"; pf.pad = "0.0, 1.0"; pf.swizzle = "xy"; }
+            else if (ty == "float3") { pf.vec4Type = "float4"; pf.pad = "1.0"; pf.swizzle = "xyz"; }
+            else if (ty == "half")   { pf.vec4Type = "half4";  pf.pad = "0.0, 0.0, 1.0"; pf.swizzle = "x"; }
+            else if (ty == "half2")  { pf.vec4Type = "half4";  pf.pad = "0.0, 1.0"; pf.swizzle = "xy"; }
+            else if (ty == "half3")  { pf.vec4Type = "half4";  pf.pad = "1.0"; pf.swizzle = "xyz"; }
+            else return false;
+            return true;
+        };
+        std::vector<PadField> pads;
+        std::vector<std::pair<size_t, size_t>> declSpans; // (pos,len) của type token
+        std::vector<std::string> declTypes;
+        {
+            size_t blk = out->msl.find("struct TGLMT_FOut");
+            if (blk != std::string::npos) {
+                size_t ob = out->msl.find('{', blk);
+                size_t cb = (ob == std::string::npos) ? std::string::npos
+                                                     : out->msl.find("};", ob);
+                if (ob != std::string::npos && cb != std::string::npos) {
+                    size_t p = ob + 1;
+                    while (p < cb) {
+                        size_t semi = out->msl.find(';', p);
+                        if (semi == std::string::npos || semi > cb) break;
+                        std::string decl = out->msl.substr(p, semi - p);
+                        size_t col = decl.find("[[color");
+                        if (col != std::string::npos) {
+                            // token đầu = type, ident cuối trước [[ = tên field
+                            size_t t0 = decl.find_first_not_of(" \t\r\n", 0);
+                            size_t t1 = decl.find_first_of(" \t\r\n", t0);
+                            size_t n1 = col;
+                            while (n1 > t1 && std::isspace((unsigned char)decl[n1 - 1])) --n1;
+                            size_t n0 = n1;
+                            while (n0 > t1 && IsIdentChar(decl[n0 - 1], false)) --n0;
+                            bool isArray = (n1 < col && decl[n1] == '[');
+                            if (!isArray && t0 < t1 && n0 > t1) {
+                                std::string ty = decl.substr(t0, t1 - t0);
+                                PadField pf;
+                                pf.name = decl.substr(n0, n1 - n0);
+                                if (padFor(ty, pf)) {
+                                    pads.push_back(pf);
+                                    declSpans.push_back({p + t0, t1 - t0});
+                                    declTypes.push_back(pf.vec4Type);
+                                }
+                            }
+                        }
+                        p = semi + 1;
+                    }
+                }
+            }
+        }
+        // Đổi type khai báo (từ cuối lên đầu để giữ offset).
+        for (size_t i = declSpans.size(); i-- > 0;) {
+            out->msl.replace(declSpans[i].first, declSpans[i].second, declTypes[i]);
+        }
+        // Bọc gán `out.<field> =` / `op=` (quét từ cuối lên đầu mỗi field).
+        for (auto& pf : pads) {
+            std::string needle = "out." + pf.name;
+            size_t limit = std::string::npos;
+            for (;;) {
+                size_t q = out->msl.rfind(needle, limit);
+                if (q == std::string::npos) break;
+                size_t after = q + needle.size();
+                if (q > 0 && IsIdentChar(out->msl[q - 1], false)) {
+                    if (q == 0) break;
+                    limit = q - 1; continue;
+                }
+                size_t r = after;
+                while (r < out->msl.size() && std::isspace((unsigned char)out->msl[r])) ++r;
+                if (r < out->msl.size() && out->msl[r] == '.') { if (q == 0) break; limit = q - 1; continue; }
+                char op = 0;
+                size_t opEnd = 0;
+                if (r < out->msl.size() && out->msl[r] == '=') { opEnd = r + 1; op = '='; }
+                else if (r + 1 < out->msl.size() &&
+                         (out->msl[r] == '+' || out->msl[r] == '-' ||
+                          out->msl[r] == '*' || out->msl[r] == '/') &&
+                         out->msl[r + 1] == '=' &&
+                         (r + 2 >= out->msl.size() || out->msl[r + 2] != '=')) {
+                    op = out->msl[r]; opEnd = r + 2;
+                } else { if (q == 0) break; limit = q - 1; continue; }
+                if (opEnd < out->msl.size() && out->msl[opEnd] == '=') { if (q == 0) break; limit = q - 1; continue; }
+                // Tìm ';' kết thúc (đếm ngoặc, bỏ qua comment/string/char).
+                size_t e = opEnd;
+                int depth = 0;
+                bool found = false;
+                while (e < out->msl.size()) {
+                    char ch = out->msl[e];
+                    if (ch == '/' && e + 1 < out->msl.size() && out->msl[e + 1] == '/') {
+                        size_t nl = out->msl.find('\n', e); e = (nl == std::string::npos) ? out->msl.size() : nl;
+                        continue;
+                    }
+                    if (ch == '/' && e + 1 < out->msl.size() && out->msl[e + 1] == '*') {
+                        size_t ce = out->msl.find("*/", e + 2); e = (ce == std::string::npos) ? out->msl.size() : ce + 2;
+                        continue;
+                    }
+                    if (ch == '"' || ch == '\'') {
+                        ++e;
+                        while (e < out->msl.size() && out->msl[e] != ch) {
+                            if (out->msl[e] == '\\') ++e;
+                            ++e;
+                        }
+                        ++e; continue;
+                    }
+                    if (ch == '(' || ch == '[' || ch == '{') ++depth;
+                    else if (ch == ')' || ch == ']' || ch == '}') --depth;
+                    else if (ch == ';' && depth == 0) { found = true; break; }
+                    ++e;
+                }
+                if (!found) break;
+                size_t rhs0 = opEnd;
+                while (rhs0 < e && std::isspace((unsigned char)out->msl[rhs0])) ++rhs0;
+                size_t rhs1 = e;
+                while (rhs1 > rhs0 && std::isspace((unsigned char)out->msl[rhs1 - 1])) --rhs1;
+                std::string rhs = out->msl.substr(rhs0, rhs1 - rhs0);
+                std::string stmt;
+                if (op == '=') {
+                    stmt = needle + " = " + pf.vec4Type + "(" + rhs + ", " + pf.pad + ");";
+                } else {
+                    stmt = needle + " = " + pf.vec4Type + "(" + needle + "." + pf.swizzle +
+                           ", " + pf.pad + ") " + std::string(1, op) + " " +
+                           pf.vec4Type + "(" + rhs + ", " + pf.pad + ");";
+                }
+                out->msl.replace(q, e + 1 - q, stmt);
+                limit = q - 1;
+                if (limit == std::string::npos) break;
+            }
+        }
     }
     return true;
 #endif

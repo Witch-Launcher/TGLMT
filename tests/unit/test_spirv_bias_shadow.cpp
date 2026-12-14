@@ -156,6 +156,19 @@ const char* kFSTglmtU =
     "    fragColor = vec4(acc);\n"
     "}\n";
 
+// Ca F: hàm helper `length_squared` tự định nghĩa (Photon global.glsl) đụng
+// metal::length_squared → "call to 'length_squared' is ambiguous" ở MSL.
+const char* kFSLengthSq =
+    "#version 330 core\n"
+    "in vec2 texCoord;\n"
+    "out vec4 fragColor;\n"
+    "float length_squared(vec2 v) { return dot(v, v); }\n"
+    "float length_squared(vec3 v) { return dot(v, v); }\n"
+    "void main(){\n"
+    "    vec3 p = vec3(texCoord, 1.0);\n"
+    "    fragColor = vec4(length_squared(p) + length_squared(texCoord));\n"
+    "}\n";
+
 struct GateCase { const char* name; std::string vs; std::string fs; };
 
 } // namespace
@@ -280,6 +293,27 @@ int main() {
             TGLMT_CHECK(msl.find("tglmt_u.frameCounter") != std::string::npos,
                         "E: use thật của uniform vẫn thành tglmt_u.frameCounter");
             gates.push_back({"tglmtu", ctx.programs[p].vertexMSL, msl});
+        }
+    }
+
+    // ---- Ca F: hàm `length_squared` tự định nghĩa (Photon) ----
+    {
+        CompileResult vs = Compile(0x8B31, kVS);
+        CompileResult fs = Compile(0x8B30, kFSLengthSq);
+        TGLMT_CHECK(vs.ok && fs.ok, "F: VS/FS compile PASS ở glslang");
+        if (!fs.ok) printf("  FS log: %s\n", fs.log.c_str());
+        bool ok = false;
+        std::string log;
+        GLuint p = LinkProgram(vs.shader, fs.shader, &ok, &log);
+        TGLMT_CHECK(ok, "F: link PASS");
+        if (!ok) printf("  LINK log: %s\n", log.c_str());
+        if (ok) {
+            const std::string& msl = ctx.programs[p].fragmentMSL;
+            TGLMT_CHECK(msl.find("float length_squared(") == std::string::npos,
+                        "F: MSL không còn khai báo hàm trần `float length_squared(`");
+            TGLMT_CHECK(msl.find("length_squared0") != std::string::npos,
+                        "F: hàm length_squared được đổi tên (length_squared0)");
+            gates.push_back({"lengthsq", ctx.programs[p].vertexMSL, msl});
         }
     }
 

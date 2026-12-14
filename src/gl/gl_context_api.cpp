@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstring>
 #include <new>
+#include <string>
 
 using tglmt::Context;
 using tglmt::GlProfile;
@@ -163,6 +164,17 @@ void* tglmtGetProcAddress(const char* name) {
                 // cho đường resolve core không cần context).
                 if (ctx && !tglmt::VersionGateAllows(gi, ctx->glVersionSlot,
                                                      ctx->glProfile)) {
+                    // Extension fallback (đúng GLX/WGL getProcAddress): hàm
+                    // core của version cao hơn vẫn lấy được khi extension
+                    // tương ứng được advertise cho context hiện tại. Thiếu
+                    // nhánh này: context 3.3 của MC khiến LWJGL nhận
+                    // capability glClearTexImage = 0 → Iris GlImage.setup
+                    // NPE khi gọi (Solas chết lúc tạo pipeline). Biến thể
+                    // EXT (glClearTexImageEXT→GL_EXT_clear_texture) có trong
+                    // bảng alias sinh từ gl.xml; core name cũng tra trực tiếp.
+                    if (ExtensionAdvertisedForFn(name)) return fn;
+                    std::string extName = std::string(name) + "EXT";
+                    if (ExtensionAdvertisedForFn(extName.c_str())) return fn;
                     return nullptr;
                 }
                 return fn;

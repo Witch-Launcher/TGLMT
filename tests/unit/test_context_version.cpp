@@ -235,6 +235,18 @@ int main() {
         tglmtDestroyContext(c);
     }
 
+    {
+        // Hồi quy Solas/Iris: context 3.3 Core (MC tạo qua GLFW) phải lấy được
+        // glClearTexImage (core 4.4) qua GL_EXT_clear_texture đã advertise;
+        // trả null khiến LWJGL capability = 0 → NPE ở GlImage.setup.
+        TGLMTContext* c = MakeCtx(3, 3, TGLMT_PROFILE_CORE);
+        tglmtMakeCurrent(c);
+        TGLMT_CHECK(tglmtGetProcAddress("glClearTexImage") != nullptr,
+                    "getProcAddress(glClearTexImage) ở 3.3 Core ⇒ khác null qua GL_EXT_clear_texture");
+        tglmtMakeCurrent(nullptr);
+        tglmtDestroyContext(c);
+    }
+
     // ---- 7. Attribs không hợp lệ bị từ chối --------------------------------
     {
         TGLMTContext* c = MakeCtx(5, 0, TGLMT_PROFILE_CORE);

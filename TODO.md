@@ -63,6 +63,22 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
 
 ## D-015 — Audit fixes (2026-12-10) — backlog còn lại
 
+- [~] **Shaderpack Iris 1.21.11 qua ApiBridge: 11 pack đã test trên Mac, 4 fix adapter — chờ xác nhận `A11_DEVICE`** (session 2026-12-14 (17) phần 2)
+  (chi tiết bảng kết quả trong PROGRESS phiên 17 phần 2; ảnh/log ở `/tmp/shaderpacks-run/runs/`):
+  chạy ngon: MakeUp 9.6b, Complementary Reimagined/Unbound r5.10.1 (compile lâu), BSL 10.1.9,
+  Bliss 2.1.2, Sildur's v2.02, SDV 1.3.9.h (sau fix pad FS output), Complementary v4.7 (lỗi hẹp).
+  Fix kèm test FAIL→PASS: struct-IO expansion (`test_spirv_struct_io`), `length_squared`
+  rename (ca F `test_spirv_bias_shadow`), pad FS output <4 comp → vec4 `(0,0,1)`
+  (ca B `test_spirv_struct_io`; SDV pipeline error 83→0), GetProcAddress extension
+  fallback (`test_context_version` ca mới). IPA fix8 (dylib `0fb9bc16…`).
+  Còn mở: **Solas** — LWJGL capability `glClearTexImage`=0 trong harness Mac (JNI
+  provider không qua GetProcAddress của TGLMT, đã diag 0 query; unit fallback PASS
+  nhưng không chữa được harness ⇒ `NOT_VERIFIED` cho iOS); **Photon** — chặn ở
+  sampler thứ 17 > giới hạn Metal 16/stage (cần argument-buffer fallback D14.8);
+  **IterationVX** — Iris `ClosedFileSystemException` lúc load (trước GL, không phải
+  TGLMT; GL thật GPU-hang trên Intel nên không đối chứng được);
+  `iris_Entity` Float3 (2 prog sky của Complementary v4.7) + `frameCounter`
+  INT/FLOAT chưa kết luận phía.
 - [~] **Nước 1.21.11: crash mip-chain + 2 lỗ hổng atlas đã fix (fix7) — chờ xác nhận `A11_DEVICE`**
   (session 2026-12-14 (17)): harness Mac chạy MC 1.21.11 thật (assets 29 +
   stage natives snapshot + ApiBridge 1.21.11 có screenshot/shaderpack endpoint
