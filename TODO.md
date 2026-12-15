@@ -99,6 +99,10 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
   sky khi chạy Iris+Sodium — tái hiện được, chưa sửa); `frameCounter`
   INT/FLOAT trên Complementary v4.7 (chưa kết luận phía TGLMT);
   ubodump Fog/ChunkVis budget cháy ở frame đầu dưới nước.
+  **Follow-up cùng phiên:** user test tay trên Mac interactive qua TGLMT xác nhận
+  nước ổn (bản trước là bản cũ đóng gói nhầm) — `OTHER_GPU`; burst 80+140 frame
+  ngoài biển (đứng yên + bay) không thấy vanish. Vẫn nợ nhãn `A11_DEVICE`:
+  cài fix8 trên iPhone xác nhận lại nước vanilla + Iris.
 - [~] **Tint 1.20.1 ĐÃ TÌM RA GỐC (writeMask đảo nibble) + fix6 — chờ xác nhận `A11_DEVICE`**
   (session 2026-12-14 (16)): `MTLColorWriteMask` đảo ngược GL (R=8,G=4,B=2,A=1) nhưng bridge cast
   thẳng ⇒ mask RGB(7) thành A+B+G, kênh R không ghi ⇒ giữ màu clear (239) = tint đỏ. Fix đảo

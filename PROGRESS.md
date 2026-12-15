@@ -77,6 +77,17 @@ Cả hai do subagent soi cấu trúc phát hiện + test pixel tái hiện đún
 
 ---
 
+## Session 2026-12-14 (phiên 17, phần 3) — Follow-up: burst-check nước ngoài biển + user test tay trên Mac interactive: ổn
+
+- Sau khi user báo fix8 vẫn chớp (nước + texture dưới nước), đã burst-check lại trên Mac (`OTHER_GPU`, world `TGLMT Water`, driver `/tmp/mc-run/drive12111.py` có chế độ burst + bay giữ phím):
+  - Đứng yên pitch 25 trên mặt biển, 80 frame liên tiếp: không có vanish event (surface-fraction ROI ổn định 79–100%, spike lớn nhất 15% là bước animation của texture nước). Ảnh: `/tmp/mc-run/bursts/vstay25/`.
+  - Bay liên tục (spectator giữ W, pitch 2) 140 frame: không vanish (surf 97–100% ở dải dưới), diff liên frame ~0 vì vùng đó toàn fog+nước đồng nhất; kiểm chứng bằng mắt ở frame đầu/giữa/cuối: mặt nước hiện diện liên tục, texture sóng thấy rõ khi đến gần. Ảnh: `/tmp/mc-run/bursts/vmove/`.
+- Mở cửa sổ MC interactive qua TGLMT (title screen, Iris+Sodium+ApiBridge) để user tự tạo map/test tay: **user xác nhận giờ ổn** (bản trước đó là bản cũ đóng gói nhầm). Nhãn ghi nhận: `OTHER_GPU` (test trên Mac này) — nhãn `A11_DEVICE` cho fix8 vẫn chờ user cài IPA trên iPhone và xác nhận.
+- Log phiên interactive (`/tmp/mc-run/interactive.log`): 32× `custom pipeline error iris_Entity Float3` (lỗi hẹp đã ghi ở TODO, không ảnh hưởng nước), 10× `clrmiss#` với `clearFbo=4294967295` — đúng thiết kế sau fix B (wildcard giữ nguyên chờ default FBO, không còn bị draw atlas ăn mất).
+- Kết luận phiên: cả 3 fix của nhiệm vụ 1 + 4 fix của nhiệm vụ 2 đều nằm trong fix8; bản user test tay trùng code HEAD. Nếu trên A11 vẫn còn chớp, cần log máy thật tại đúng đoạn chớp (đứng yên/bay, trên/dưới mặt nước) để khoanh tiếp — các ứng viên còn lại đã liệt kê ở phần 1 (nội dung mip≥1 qua FBO-attach, đường Sodium riêng).
+
+---
+
 ## Session 2026-12-14 (phiên 16) — TÌM RA GỐC TINT: writeMask đảo nibble GL↔Metal; dựng harness chạy Minecraft thật trên Mac Intel, fix + test hồi quy, IPA fix6
 
 ### Mốc chính: Minecraft Java 1.20.1 chạy qua TGLMT ngay trên Mac Intel này
