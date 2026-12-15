@@ -53,6 +53,14 @@ include_directories(${CMAKE_BINARY_DIR}/generated)
 file(GLOB TGLMT_CORE CONFIGURE_DEPENDS src/core/*.cpp)
 file(GLOB TGLMT_GL CONFIGURE_DEPENDS src/gl/*.cpp)
 list(FILTER TGLMT_GL EXCLUDE REGEX ".*AppleMetalBridge.*")
+file(GLOB TGLMT_COMPILER CONFIGURE_DEPENDS src/compiler/*.cpp)
+file(GLOB TGLMT_COMPILER_IR CONFIGURE_DEPENDS src/compiler/ir/*.cpp)
+file(GLOB TGLMT_COMPILER_PASSES CONFIGURE_DEPENDS src/compiler/passes/*.cpp)
+file(GLOB TGLMT_COMPILER_BACKEND CONFIGURE_DEPENDS src/compiler/backend/metal/*.cpp)
+if(TGLMT_GLSLANG_SPIRV_CROSS)
+  file(GLOB TGLMT_COMPILER_BACKEND_GLSLANG CONFIGURE_DEPENDS src/compiler/backend/glslang/*.cpp)
+  list(APPEND TGLMT_COMPILER_BACKEND ${TGLMT_COMPILER_BACKEND_GLSLANG})
+endif()
 
 # glslang + SPIRV-Cross (D-013): đường dịch GLSL→SPIR-V→MSL thật nằm ở
 # src/gl/glsl_to_msl_spirv.cpp (đi qua glob src/gl/*.cpp như mọi file src/gl
@@ -125,7 +133,7 @@ endif()
 # từng target với cùng danh sách source → MỖI file .cpp biên dịch HAI LẦN
 # (một cho tglmt static, một cho tglmt_shared) → build sạch tốn ~2× thời gian.
 # Giờ biên dịch 1 lần, link ra 2 target.
-add_library(tglmt_objs OBJECT ${TGLMT_CORE} ${TGLMT_GL} ${TGLMT_METAL})
+add_library(tglmt_objs OBJECT ${TGLMT_CORE} ${TGLMT_GL} ${TGLMT_METAL} ${TGLMT_COMPILER} ${TGLMT_COMPILER_IR} ${TGLMT_COMPILER_PASSES} ${TGLMT_COMPILER_BACKEND})
 target_include_directories(tglmt_objs PUBLIC include)
 if(TGLMT_GLSLANG_SPIRV_CROSS)
   target_include_directories(tglmt_objs PUBLIC
@@ -235,6 +243,11 @@ if(TGLMT_BUILD_TESTS)
     # ⇒ CTest báo Skipped thay vì Passed giả.
     set_tests_properties(${NAME} PROPERTIES SKIP_RETURN_CODE 77)
   endforeach()
+
+  if(TARGET test_mc_corpus)
+    set_tests_properties(test_mc_corpus PROPERTIES
+      ENVIRONMENT "TGLMT_NEW_COMPILER_SHADOW=1")
+  endif()
 
   # Diagnostic runtime probe for known static gaps (not a CTest gate).
   add_executable(truth_probe tests/truth/probe_gaps.cpp)
