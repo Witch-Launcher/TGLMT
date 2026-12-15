@@ -342,6 +342,24 @@ Cả hai do subagent soi cấu trúc phát hiện + test pixel tái hiện đún
 
 ---
 
+## Session 2026-12-15 (phiên 18) — Mây cắt hình thoi khi nhìn lên: khung texture-buffer phải là 4096 + unmap không tăng contentGen; IPA fix9
+
+- User báo fix8 trên iOS: nhìn lên mây bị cắt hình thoi (`IMG_3784.png` — vòng thoi đồng tâm trên nền đen), kelp vệt ngang (`IMG_3789.png`); gợi ý tái hiện bằng map trống xuống sâu nhìn lên.
+- Harness Mac dựng lại sau khi `/tmp` bị xoá (`OTHER_GPU`): driver `/tmp/mc-run/drive12111.py`, stage `/tmp/mc-run/stage12111`. World `TGLMT Void` tự chế bằng sửa `level.dat` (NBT editor `/tmp/mc-run/make_void.py` + `make_flat1.py`, không commit) — **world này bẩn**: chứa vật thể đĩa lạ + item entity méo lưu trong dữ liệu copy, render **giống hệt pixel-for-pixel ở cả REFERENCE lẫn TGLMT** tại nhiều điểm (kể cả nhiễu "bedrock" ở y=-60) ⇒ không dùng world tự chế để kết luận; burst ngay sau teleport chỉ bắt được lúc client đang lerp xoay/load chunk.
+- Đọc code vanilla 1.21.11 thật (CFR decompile vào `/tmp/lr`, không commit): `hnv.java` = CloudRenderer mới — mây là **một draw indexed** đọc `isamplerBuffer CloudFaces` (3 byte/face, điền theo vòng tròn bán kính từ `cloudRange`), shader `rendertype_clouds.vsh` dùng `texelFetch`. Không còn VBO theo section như bản cũ.
+- **Gốc 1 — khung texture-buffer sai W**: dump MSL kiểm chứng SPIRV-Cross phát `texture2d<int>` + helper `spvTexelBufferCoord(i)=(i%4096, i/4096)`, nhưng `BindBufTex` (`src/gl/gl_readpixels_dsa.cpp`) đóng khung `W=min(n,16384)` ⇒ texel index ≥4096 đọc sai hàng; buffer mây thực tế 710178 byte (`cloudRange=128` → 171 ô) nên mặt mây ở bán kính lớn đọc sai/0 → vòng thoi. Fix: `kMaxW` 16384→4096 (log MC sau fix: `samp CloudFaces tex=… 4096x174` đúng khung SPIRV-Cross). Converter cũ đọc theo `get_width()` động nên không ảnh hưởng.
+- **Gốc 2 — unmap không hết hạn cache**: `glUnmapBuffer`/`glUnmapNamedBuffer` (`src/gl/gl_buffer.cpp`) không tăng `contentGen` trong khi mọi đường ghi khác đều tăng (kể cả `FlushBufferStaging` cũng return sớm không tăng khi không có range staged) ⇒ cache `glTexBuffer` giữ dữ liệu lần đầu dù Blaze3D map-ghi lại mỗi lần regenerate mây. Fix: tăng `contentGen` ở cả hai unmap. Phụ: `glNamedBufferData` thiếu `storageFlags` như `glBufferData` ⇒ `glMapNamedBufferRange` bị `0x0502` oan — đã bổ sung.
+- Test mới (FAIL trước → PASS sau, `OTHER_GPU`): `tests/integration/test_texbuffer_unmap_apple.cpp` (ca B map/unmap bound + ca D named: trước fix đọc đỏ cũ, sau fix đúng xanh lá; ca A/A0/A2/C đối chứng upload đầu/FS-fetch/SubData) và `tests/integration/test_texbuffer_metal_apple.cpp` (upload→read()/sample() tầng Metal cho R8Sint/R8Uint/R32Sint — lưu ý byte 255 theo int8 là −1 nên ca R8Sint dùng 127). 12 test liên quan PASS: mc_namedbuffer, buffer_dsa_p5, buffer_storage_flags, ring_guard, ring_rebind, sodium_vertex, sodium_fulldraw, texel_fetch, water_holes, mipchain_clamp, water_translucent, mc_copytobuffer_real.
+- MC harness sau fix: log xác nhận khung `4096x174`; REFERENCE vs TGLMT giống hệt ở các điểm đã thử trong world tự chế (artifact dữ liệu world, không phải hồi quy); mây vắng ở surface vanilla là fog vanilla (`FogCloudsEnd`) giống cả hai engine — không dùng làm tiêu chí. **Chưa nhãn `A11_DEVICE`** cho mây: chờ user cài fix9 nhìn lên trời.
+- **Nước iOS vẫn chớp (báo cáo fix8): chưa tái hiện được trên Mac** (REFERENCE ≡ TGLMT ở mọi điểm đã thử sau fix7) — fix9 này nhắm đường texture-buffer (mây/kelp fetch), chưa khẳng định chữa nước; cần log/ảnh máy thật sau fix9 tại đoạn chớp để khoanh tiếp.
+- Artifact: dylib iOS arm64 minos 16.0 sha256 `7258cc5e…` (10.297.264 byte), 2307 symbol `gl*`, 0 symbol thư viện spirv_cross/glslang → IPA **`Witch-0.0.6-ios-tglmt-fix9.ipa`** (302.265.628 byte, 766 entries, entry đúng hash, testzip sạch) trong artifacts launcher; `Payload/Witch.app/Frameworks/libtglmt.dylib` trên đĩa đã thay bản mới. **Chưa nhãn `A11_DEVICE`**.
+
+### Bước tiếp
+1. User cài fix9 → nhìn lên trời (mây còn cắt hình thoi không), xuống nước/nổi lên (còn chớp không), gửi log/ảnh giống `IMG_3784/3785/3786/3789` để đối chiếu.
+2. Nếu mây hết mà nước còn chớp: khoanh theo log máy thật tại đúng frame chớp (điểm đã liệt kê ở phiên 17 phần 3).
+
+---
+
 ## Session 2026-12-14 (phiên 17, phần 2) — Tự động test 11 shaderpack Iris 1.21.11 qua ApiBridge; sửa 4 lỗi adapter/GetProcAddress; IPA fix8
 
 ### Cách chạy (OTHER_GPU — Mac Intel qua TGLMT, 1 instance MC/lần)

@@ -176,7 +176,18 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
   **Follow-up cùng phiên:** user test tay trên Mac interactive qua TGLMT xác nhận
   nước ổn (bản trước là bản cũ đóng gói nhầm) — `OTHER_GPU`; burst 80+140 frame
   ngoài biển (đứng yên + bay) không thấy vanish. Vẫn nợ nhãn `A11_DEVICE`:
-  cài fix8 trên iPhone xác nhận lại nước vanilla + Iris.
+  cài fix9 trên iPhone xác nhận lại nước vanilla + Iris (fix8 user báo vẫn chớp
+  trên máy thật — Mac không tái hiện được, REFERENCE ≡ TGLMT ở các điểm đã thử).
+- [~] **Mây cắt hình thoi khi nhìn lên trên iOS (fix8) — khung texture-buffer + unmap gen; IPA fix9 — chờ xác nhận `A11_DEVICE`**
+  (session 2026-12-15 (18)): mây 1.21.11 là 1 draw `isamplerBuffer CloudFaces`;
+  SPIRV-Cross khung `spvTexelBufferCoord` W=4096 nhưng `BindBufTex` đóng khung
+  W=16384 (`src/gl/gl_readpixels_dsa.cpp`) ⇒ index ≥4096 đọc sai hàng (vòng thoi);
+  cộng `glUnmapBuffer`/`glUnmapNamedBuffer` không tăng `contentGen`
+  (`src/gl/gl_buffer.cpp`) ⇒ cache `glTexBuffer` giữ mặt mây lần đầu. Đã fix cả hai
+  + `glNamedBufferData` thiếu `storageFlags`; test hồi quy
+  `test_texbuffer_unmap_apple` (B/D FAIL→PASS) + `test_texbuffer_metal_apple`;
+  12 test liên quan PASS (`OTHER_GPU`). IPA fix9 (dylib `7258cc5e…`).
+  **Còn nợ `A11_DEVICE`**: cài fix9 nhìn lên trời chụp lại đối chiếu `IMG_3784`.
 - [~] **Tint 1.20.1 ĐÃ TÌM RA GỐC (writeMask đảo nibble) + fix6 — chờ xác nhận `A11_DEVICE`**
   (session 2026-12-14 (16)): `MTLColorWriteMask` đảo ngược GL (R=8,G=4,B=2,A=1) nhưng bridge cast
   thẳng ⇒ mask RGB(7) thành A+B+G, kênh R không ghi ⇒ giữ màu clear (239) = tint đỏ. Fix đảo

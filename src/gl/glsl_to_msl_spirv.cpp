@@ -1951,6 +1951,9 @@ static bool ConvertImpl(const std::string& glsl, uint32_t stage,
     // sau compile, trước mọi text-patch khác, ở cả đường compile lần đầu
     // lẫn re-emit lúc link (cùng đi qua ConvertImpl).
     PatchConstRefParams(mslText);
+    // texelFetch buffer: SPIRV-Cross tự phát texture2d + helper
+    // spvTexelBufferCoord(i)=(i%4096, i/4096) — BindBufTex phải đóng
+    // khung W=4096 cho khớp (xem gl_readpixels_dsa.cpp).
 
     // ---- entry + params ----
     size_t ep = mslText.find(" main0(");

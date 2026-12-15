@@ -381,9 +381,12 @@ static void BindBufTex(GLuint tex, GLenum inf, GLuint buf) {
         if (n == 0) n = 1;
         // Metal giới hạn width 16384 (A11 validate → abort). n=710178 từng crash:
         // `MTLTextureDescriptor has width (710178) greater than ... 16384`.
-        // Đóng khung W=min(n,16384) hàng, H=ceil(n/W) — shader đọc theo
-        // (i%W, i/W) (xem glsl_to_msl texelFetch buffer) nên index < n vẫn đúng.
-        const size_t kMaxW = 16384;
+        // Đóng khung W=min(n,4096) hàng, H=ceil(n/W). W=4096 KHÔNG phải tuỳ ý:
+        // đường SPIRV-Cross phát texture2d + helper
+        // spvTexelBufferCoord(i)=(i%4096, i/4096) — khung khác 4096 làm
+        // index >= 4096 đọc sai hàng (mây CloudFaces n=710178 vỡ thành
+        // vòng/nhiễu). Converter cũ đọc theo get_width() động nên hợp mọi W.
+        const size_t kMaxW = 4096;
         uint32_t W = (uint32_t)std::min<size_t>(n, kMaxW);
         uint32_t H = (uint32_t)((n + W - 1) / W);
         itt->second.w = W;

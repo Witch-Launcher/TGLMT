@@ -576,6 +576,10 @@ void glNamedBufferData(GLuint b, GLsizeiptr size, const void* data, GLenum usage
     // trực tiếp không qua target
     it->second.size = (size_t)size;
     it->second.usage = usage;
+    // Như glBufferData: storage flags mặc định để Map*BufferRange hợp lệ
+    // (thiếu → MapNamedBufferRange bị 0x0502 oan — xem MapAccessOk).
+    it->second.storageFlags = 0x0001u /*MAP_READ_BIT*/ | 0x0002u /*MAP_WRITE_BIT*/ |
+                              0x0100u /*DYNAMIC_STORAGE_BIT*/;
     c.MaybeTrimForAllocation((size_t)size);
     it->second.gpu = data ? c.device->newBufferWithBytes(data, (size_t)size, metal::StorageMode::Shared)
                           : c.device->newBuffer((size_t)size, metal::StorageMode::Shared);
@@ -869,6 +873,11 @@ GLboolean glUnmapBuffer(GLenum target) {
             memcpy(bo->data.data() + bo->mapOffset,
                    (const uint8_t*)bo->gpu->contents() + bo->mapOffset, end - bo->mapOffset);
     }
+    // Ghi qua map đổi nội dung thật như BufferData/SubData: PHẢI tăng
+    // contentGen, nếu không cache glTexBuffer (và các cache theo gen
+    // khác) giữ dữ liệu cũ vĩnh viễn — mây CloudFaces của MC ghi bằng
+    // mapBuffer mỗi lần regenerate rồi glTexBuffer lại mỗi draw.
+    ++bo->contentGen;
     return 1;
 }
 GLboolean glUnmapNamedBuffer(GLuint b) {
@@ -888,6 +897,7 @@ GLboolean glUnmapNamedBuffer(GLuint b) {
                    (const uint8_t*)it->second.gpu->contents() + it->second.mapOffset,
                    end - it->second.mapOffset);
     }
+    ++it->second.contentGen; // như glUnmapBuffer: ghi qua map hết hạn cache theo gen
     return 1;
 }
 // GL 4.6 §6.3 — FlushMapped*BufferRange:
