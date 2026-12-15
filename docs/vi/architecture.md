@@ -261,8 +261,9 @@ trên GPU khi định dạng khớp, và rơi về copy CPU khi không khớp.
 `ErrorTracker` là hàng đợi FIFO mã lỗi GL bảo vệ bằng mutex. `glGetError` lấy từ đầu
 hàng, đúng đặc tả. Mười lỗi đầu tiên được ghi kèm backtrace để định vị người gọi sai.
 
-`glGetString` báo vendor `TGLMT`, renderer `Apple GPU (Metal)`, version
-`4.6 (TGLMT Metal port, build <N>.<hash>)` — hậu tố số bản dựng sinh từ git lúc
+`glGetString` báo vendor `TGLMT`, renderer
+`DuyAnh662, Za_d626, Apple GPU <chip>, Metal <tầng>, iOS <ver>`, version
+`4.6 TLGMT, build <N>.<hash>` — hậu tố số bản dựng sinh từ git lúc
 configure (`cmake/tglmt_buildinfo.h.in`), hiện trên F3 qua `GpuDevice.getVersion` —
 và shading-language version `4.60 (TGLMT MSL)`. Danh sách extension
 cố ý giữ cố định sáu mục; danh sách trả về chính là thứ mà LWJGL dựng tập khả năng của nó.

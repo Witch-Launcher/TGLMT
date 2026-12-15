@@ -3183,6 +3183,28 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             c.pendingDepthLayer = curDepthLayer;
             c.pendingDepthPtr = depPtr;
             c.pendingSamples = target->sampleCount();
+            // R1: ghi qua attachment cũng là chạm texture đang bay — đóng dấu
+            // gen như sampler-bind để CPU ghi sau (TexImage/TexSubImage
+            // level>0, staged flush) chờ CB này xong qua
+            // WaitTextureInflightRead, thay vì ghi đè lên pass còn bay
+            // (atlas animate của MC: ghi RT không stamp → upload thắng/thua
+            // theo timing = nước/kelp chớp trên A11). Batch commit đóng lại
+            // gen thật qua pendingTextureStamps như sampler.
+            for (uint32_t s = 0; s < nSlots && s < 8; ++s) {
+                if (!colIds[s]) continue;
+                auto tit = c.textures.find(colIds[s]);
+                if (tit != c.textures.end()) {
+                    c.StampTextureRead(tit->second, colIds[s]);
+                    c.NoteTextureUsed(colIds[s]);
+                }
+            }
+            if (curDepthTexId) {
+                auto dit = c.textures.find(curDepthTexId);
+                if (dit != c.textures.end()) {
+                    c.StampTextureRead(dit->second, curDepthTexId);
+                    c.NoteTextureUsed(curDepthTexId);
+                }
+            }
             // Encoder mới đã có pipeline (bridge set ở creation) + chưa có state nào:
             // đánh dấu mọi shadow là invalid để lần set đầu luôn encode.
             c.pendingViewportValid = false;

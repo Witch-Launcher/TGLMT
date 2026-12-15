@@ -328,7 +328,10 @@ static bool AttachToFBO(Context& c, GLuint fbo, GLenum attach, GLuint tex,
     if (txt != c.textures.end() && tex) {
         GLint lw = (GLint)txt->second.w >> level, lh = (GLint)txt->second.h >> level;
         f.w = lw > 0 ? lw : 1; f.h = lh > 0 ? lh : 1;
-        if (level == 0) txt->second.wasRT = true;
+        // R6: attach BẤT KỲ level nào cũng là GPU-only content (shadow cấp
+        // level đó bị xoá ngay dưới) → wasRT để staged-flush không gộp bbox
+        // zero-fill đè vùng đã bake (trước đây chỉ level 0 đặt cờ).
+        txt->second.wasRT = true;
         // Attach mip level>0 → nội dung level do GPU pass sinh ra; shadow level
         // cũ (thường zero từ TexImage NULL) không còn là nguồn đúng. Cube xóa
         // riêng face; texture khác xóa mipData[level].

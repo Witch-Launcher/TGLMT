@@ -1811,6 +1811,13 @@ void glGenerateMipmap(GLenum target) {
     GLuint id = c.state.BoundTexture(unit, target); // per-target (cube/buffer không clobber 2D)
     auto it = c.textures.find(id);
     if (it == c.textures.end()) { c.errors.Record(0x0502); return; }
+    // R2: mipgen CB (bridge commit+wait) phải chạy SAU draws đã encode —
+    // không flush thì nó thắng hàng đợi trước batch CB chưa commit và sinh
+    // mip từ dữ liệu cũ (mirror glCopyTexSubImage2D).
+    if (it->second.gpu) {
+        c.FlushPendingEncoder();
+        c.FlushAllTextureStaging();
+    }
     if (it->second.gpu && c.device->generateMipmaps(it->second.gpu.get())) return;
     c.LogDebug(0,0,0,0,"glGenerateMipmap: base-level giữ (texture non-mipmapped, render được)");
     (void)target;
@@ -1819,6 +1826,10 @@ void glGenerateTextureMipmap(GLuint t) {
     Context& c = Context::Current();
     auto it = c.textures.find(t);
     if (it == c.textures.end()) { c.errors.Record(0x0502); return; }
+    if (it->second.gpu) { // R2: như glGenerateMipmap — flush trước mipgen CB
+        c.FlushPendingEncoder();
+        c.FlushAllTextureStaging();
+    }
     if (it->second.gpu && c.device->generateMipmaps(it->second.gpu.get())) return;
     c.LogDebug(0,0,0,0,"glGenerateTextureMipmap: base-level giữ (non-mipmapped)");
 }
@@ -2225,6 +2236,10 @@ void glCopyTexImage2D(GLenum target, GLint level, GLenum internalformat,
         tx.gpu = c.device->newTexture(w, h, ToMetalFormat(internalformat));
     else
         tx.gpu.reset(); // NULL image (spec: w/h = 0 → NULL texture), không copy
+    // R5: gpu mới → view cache đời trước (level/layer) là view của texture đã
+    // chết; giữ lại thì FBO attach sau vẽ vào hư không (như ca B TexImage2D).
+    tx.levelViews.clear();
+    tx.layerViews.clear();
     c.pendingTexRegions.erase(tp->id);
     if (w <= 0 || h <= 0) return;
     if (depthFmt) {
@@ -2688,6 +2703,8 @@ static void CompressedSyncGpu(Context& c, TextureObject& tx) {
             return;
         }
         tx.gpu = std::move(gpu);
+        tx.levelViews.clear(); // R5: gpu thay mới (xem glCopyTexImage2D)
+        tx.layerViews.clear();
         // Level 0 đã được nạp lúc tạo; các level >0 nạp ở dưới.
     } else if (!tx.pixels.empty()) {
         // Nạp lại CẢ level 0: vùng con có thể lệch block, Metal replaceRegion

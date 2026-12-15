@@ -10,23 +10,57 @@ namespace tglmt::gl {
 GLenum glGetError() { return Context::Current().errors.GetError(); }
 const GLubyte* glGetString(GLenum n) {
     static const GLubyte kVendor[] = "TGLMT";
-    static const GLubyte kRenderer[] = "Apple GPU (Metal)";
     static const GLubyte kEmpty[] = "";
     Context& c = Context::Current();
     switch (n) {
         case 0x1F00: return kVendor;    // VENDOR
-        case 0x1F01: return kRenderer;  // RENDERER
+        case 0x1F01: {
+            // RENDERER cho F3: "DuyAnh662, Za_d626, Apple GPU <chip>, Metal <tầng>,
+            // iOS <ver>" (dòng renderer của DebugEntrySystemSpecs). Chip/tầng/OS
+            // lấy từ MTLDevice + NSProcessInfo qua IDevice; backend không biết
+            // (Null) → fallback "Apple GPU (Metal)". Device không phải Apple
+            // (Mac Intel) hiện tên thô để không nói dối.
+            static thread_local std::string s;
+            s = "DuyAnh662, Za_d626, ";
+            std::string gpu, os;
+            int tier = 0;
+            if (c.device && !c.device->isNull()) {
+                gpu = c.device->gpuModelName();
+                tier = c.device->metalFamilyTier();
+                os = c.device->osVersionString();
+            }
+            if (gpu.rfind("Apple ", 0) == 0) {
+                std::string chip = gpu.substr(6); // bỏ "Apple "
+                if (chip.size() > 4 && chip.compare(chip.size() - 4, 4, " GPU") == 0)
+                    chip.resize(chip.size() - 4);
+                s += "Apple GPU ";
+                s += chip;
+            } else if (!gpu.empty()) {
+                s += gpu;
+            } else {
+                s += "Apple GPU (Metal)";
+            }
+            if (tier > 0) {
+                s += ", Metal ";
+                s += std::to_string(tier);
+            }
+            if (!os.empty()) {
+                s += ", ";
+                s += os;
+            }
+            return reinterpret_cast<const GLubyte*>(s.c_str());
+        }
         case 0x1F02: {
             // GL_VERSION phải phản ánh version THẬT của context (spec §22.2):
             // "<major>.<minor> <vendor specific>". Số bản dựng chèn vào phần
             // vendor-specific để launcher biết dylib nào đang chạy trên máy
-            // (F3 → DebugEntrySystemSpecs → GpuDevice.getVersion).
+            // (F3 hiện "OpenGL " + chuỗi này qua GpuDevice.getVersion).
             static thread_local std::string s;
             s.clear();
             s.append(std::to_string(c.glMajor).c_str());
             s.push_back('.');
             s.append(std::to_string(c.glMinor).c_str());
-            s.append(" (TGLMT Metal port, build " TGLMT_BUILD_STRING ")");
+            s.append(" TLGMT, build " TGLMT_BUILD_STRING);
             return reinterpret_cast<const GLubyte*>(s.c_str());
         }
         case 0x8B8C: {

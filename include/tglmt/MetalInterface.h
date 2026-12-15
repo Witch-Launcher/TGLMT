@@ -513,6 +513,14 @@ class IDevice {
 public:
     virtual ~IDevice() = default;
     virtual std::string name() const = 0;
+    // Thông tin hiển thị F3 (GL_RENDERER): tên model thô từ MTLDevice
+    // ("Apple A11 GPU" / "Intel UHD Graphics 630"); "" = backend không biết.
+    virtual std::string gpuModelName() const { return ""; }
+    // Tầng GPU family cao nhất device hỗ trợ (Apple1.. / Mac1..) cho nhãn
+    // "Metal N" trên F3; 0 = không xác định được.
+    virtual int metalFamilyTier() const { return 0; }
+    // Phiên bản OS chủ ("iOS 16.7.16" / "macOS 15.7.7") cho F3; "" nếu lạ.
+    virtual std::string osVersionString() const { return ""; }
     virtual bool isNull() const = 0;
     // Serial ổn định theo từng device object (phân biệt device trong cache
     // key phía GL). Apple: bộ đếm toàn cục tăng mỗi lần tạo device; Null: 1.

@@ -360,6 +360,25 @@ Cả hai do subagent soi cấu trúc phát hiện + test pixel tái hiện đún
 
 ---
 
+## Session 2026-12-15 (phiên 19) — Nước/kelp ẩn hiện: 4 lỗ hổng hazard atlas + chuỗi F3 mới; IPA fix10
+
+- User báo trên iOS (log build `151.5a69ab3+dirty`, ảnh `IMG_3794/3801/3804/3807`): nước + kelp/tảo ẩn hiện từng frame; giả thuyết texture hoạt ảnh. 2 subagent read-only audit: đường animate (UBO slice offset, `gl_VertexID`, rebind sampler) ĐÚNG; còn lại 4 lỗ hổng thứ tự/hazard quanh atlas — đã tự kiểm chứng từng cái trong code và sửa kèm test FAIL→PASS.
+- **R1 — ghi RT không đóng dấu gen**: `StampTextureRead` chỉ chạy ở sampler-bind, attachment ghi không stamp (`src/gl/gl_apple_draw.cpp:4333,4455`); `WaitTextureInflightRead` (`src/gl/gl_texture.cpp:143`) vì thế không chờ pass animate đang bay, CPU ghi tức thì đè/xé (iOS Shared `replaceRegion` `AppleMetalBridge.mm:1471` không qua queue). Fix: đóng dấu + `NoteTextureUsed` cho color/depth attachment lúc tạo encoder (`src/gl/gl_apple_draw.cpp:3186`), batch commit đóng lại gen thật qua `pendingTextureStamps` như sampler.
+- **R2 — mipgen chạy trước draw**: `glGenerateMipmap`/`glGenerateTextureMipmap` không flush encoder (`src/gl/gl_texture.cpp:1814,1829`); bridge mipgen commit+wait (`AppleMetalBridge.mm:2675`) thắng hàng đợi trước batch CB chưa commit → mip từ dữ liệu cũ. Fix: `FlushPendingEncoder` + `FlushAllTextureStaging` trước (mirror `glCopyTexSubImage2D`).
+- **R5 — view cache sót sau swap**: `glCopyTexImage2D` thay `tx.gpu` không xoá `levelViews/layerViews` (`src/gl/gl_texture.cpp:2239`), `CompressedSyncGpu` tương tự (`:2706`). Đã bổ sung clear ở cả hai site gán gpu.
+- **R6 — wasRT chỉ level 0**: attach level>0 không đặt `wasRT` (`src/gl/gl_framebuffer.cpp:331`) → staged flush gộp bbox zero-fill đè vùng GPU-only (`gl_texture.cpp:218`). Fix: đặt `wasRT` mọi level attach.
+- Test mới `tests/integration/test_atlas_hazard_apple` (4 ca A–D, `OTHER_GPU`): trước fix FAIL cả 4 (A `lastReadGen=0` + level1 đỏ đè xanh; B lod1 đỏ cũ; C view sót; D wasRT sai) → sau fix PASS. 15 test liên quan (water_holes, atlas_animate_mip, atlas_cpu_repack, mipchain_clamp, water_translucent, mc_mipmap(_views), legacy_mip, get_texture_mip, pool_stamp, ring_guard/rebind, deferred_clear, copy_tex_image) + 14 test (texbuffer×2, texel_fetch, namedbuffer, sodium_vertex/fulldraw/chunk, copytobuffer_real, buffer_dsa/storage) PASS.
+- Harness Mac (`OTHER_GPU`, MC 1.21.11 vanilla + ApiBridge, world `TGLMT Water`): chạy tới in-world, burst 40 shot không vanish event nào (surface-fraction min 0.70, |Δsurf|>0.35 = 0) — như các phiên trước, flicker không tái hiện trên Intel Mac; fix R1 nhắm đúng bất đẳng thức timing Shared/A11 nên nhãn `A11_DEVICE` vẫn chờ user cài fix10 trên iPhone xác nhận (đứng yên dưới nước nhìn kelp + mặt nước).
+- **F3 strings** (yêu cầu user + bổ sung iOS version): `GL_RENDERER` = `DuyAnh662, Za_d626, Apple GPU <chip>, Metal <tầng>, iOS <ver>` (`src/gl/gl_error_string_debug.cpp:24`), chip/tầng/OS từ MTLDevice+NSProcessInfo qua `IDevice::gpuModelName/metalFamilyTier/osVersionString` (`include/tglmt/MetalInterface.h:518`, `src/metal/AppleMetalBridge.mm:1265`); `GL_VERSION` = `4.6 TLGMT, build <số>` (giữ nguyên chữ "TLGMT" như user ghi); `GL_VENDOR` giữ `TGLMT`. Test `test_f3_strings_apple` mới + `test_core_registry` cập nhật PASS; trên Mac thật: renderer=`DuyAnh662, Za_d626, Intel(R) KBL Unknown, Metal 2, macOS 15.7.7`, version=`4.6 TLGMT, build 152.793c1f4+dirty` (ảnh F3 trong harness `/tmp/mc-run/shots-fix10/burst_020.png`).
+- Artifact: dylib iOS arm64 sha256 `deb38989…` (10.298.176 byte, 2307 symbol `gl*`) → IPA **`Witch-0.0.6-ios-tglmt-fix10.ipa`** (759 entries, testzip sạch) ở artifacts launcher; `Payload/.../libtglmt.dylib` đã thay bản mới (bản fix9 giữ ở `/tmp/libtglmt.fix9.dylib.bak`). **Chưa nhãn `A11_DEVICE`** — chờ user cài fix10: (1) nước/kelp còn chớp không, (2) F3 hiện đúng chuỗi + iOS version.
+- Commit mây phiên trước: thực tế ĐÃ commit+push `793c1f4` (fix9) và `main` đã sync `origin/main`, working tree sạch trước phiên này — không tạo commit rỗng; phiên này commit phần fix mới theo yêu cầu trực tiếp của user.
+
+### Bước tiếp
+1. User cài fix10 trên iPhone 8 Plus: chụp F3 (đọc chuỗi renderer/version) + đoạn nước/kelp; nếu còn chớp, gửi log đúng đoạn đó để khoanh tiếp (ứng viên còn lại: R3 observer-gen, R4 `contentUndefined` per-level — chưa sửa, xem TODO).
+2. Nếu F3 đúng mà muốn đổi "TLGMT" → "TGLMT" trong GL_VERSION: sửa 1 chuỗi ở `gl_error_string_debug.cpp` + test.
+
+---
+
 ## Session 2026-12-14 (phiên 17, phần 2) — Tự động test 11 shaderpack Iris 1.21.11 qua ApiBridge; sửa 4 lỗi adapter/GetProcAddress; IPA fix8
 
 ### Cách chạy (OTHER_GPU — Mac Intel qua TGLMT, 1 instance MC/lần)

@@ -31,8 +31,15 @@ int main() {
     // GetString chân lý + số bản dựng (F3 hiện chuỗi này qua GpuDevice.getVersion)
     const char* ver = (const char*)glGetString(0x1F02);
     TGLMT_CHECK((strstr(ver, "4.6") != nullptr), "strstr(ver, \"4.6\") != nullptr");
-    TGLMT_CHECK((strstr(ver, "TGLMT Metal port") != nullptr), "strstr(ver, \"TGLMT Metal port\") != nullptr");
+    TGLMT_CHECK((strstr(ver, "TLGMT, build") != nullptr), "strstr(ver, \"TLGMT, build\") != nullptr");
     TGLMT_CHECK((strstr(ver, TGLMT_BUILD_STRING) != nullptr), "strstr(ver, TGLMT_BUILD_STRING) != nullptr");
+    const char* ven = (const char*)glGetString(0x1F00);
+    TGLMT_CHECK((ven && strcmp(ven, "TGLMT") == 0), "GL_VENDOR == \"TGLMT\"");
+    const char* ren = (const char*)glGetString(0x1F01);
+    TGLMT_CHECK((ren && strstr(ren, "DuyAnh662, Za_d626, ") == ren),
+                "GL_RENDERER mở đầu \"DuyAnh662, Za_d626, \" (F3)");
+    TGLMT_CHECK((ren && strstr(ren, "Apple GPU") != nullptr),
+                "GL_RENDERER chứa \"Apple GPU\" (Null fallback)");
     const char* ext0 = (const char*)glGetStringi(0x1F03, 0);
     TGLMT_CHECK((ext0 && strlen(ext0) > 0), "ext0 && strlen(ext0) > 0");
     // Error queue: enum sai phải Record

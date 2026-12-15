@@ -1262,6 +1262,38 @@ public:
         return std::string("TGLMT Apple (") +
             ([dev_.name UTF8String] ? [dev_.name UTF8String] : "MTLDevice") + ")";
     }
+    std::string gpuModelName() const override {
+        return dev_.name.UTF8String ? std::string(dev_.name.UTF8String) : std::string();
+    }
+    int metalFamilyTier() const override {
+        // supportedFamily là bậc lũy tiến: family cao nhất được hỗ trợ = tầng
+        // của device (A11 → Apple3). Enum mới hơn OS cũ trả NO an toàn.
+        static const MTLGPUFamily kApple[] = {
+            MTLGPUFamilyApple1, MTLGPUFamilyApple2, MTLGPUFamilyApple3,
+            MTLGPUFamilyApple4, MTLGPUFamilyApple5, MTLGPUFamilyApple6,
+            MTLGPUFamilyApple7, MTLGPUFamilyApple8,
+        };
+        for (int i = 7; i >= 0; --i)
+            if ([dev_ supportsFamily:kApple[i]]) return i + 1;
+        if (@available(macOS 10.15, iOS 13.0, *)) {
+            if ([dev_ supportsFamily:MTLGPUFamilyMac2]) return 2;
+            if ([dev_ supportsFamily:MTLGPUFamilyMac1]) return 1;
+        }
+        return 0;
+    }
+    std::string osVersionString() const override {
+        NSOperatingSystemVersion v = [[NSProcessInfo processInfo] operatingSystemVersion];
+#if defined(TARGET_OS_IPHONE) && TARGET_OS_IPHONE
+        const char* os = "iOS";
+#else
+        const char* os = "macOS";
+#endif
+        char buf[64];
+        snprintf(buf, sizeof(buf), "%s %lld.%lld.%lld", os,
+                 (long long)v.majorVersion, (long long)v.minorVersion,
+                 (long long)v.patchVersion);
+        return std::string(buf);
+    }
     bool isNull() const override { return false; }
     uint64_t deviceSerial() const override { return serial_; }
     size_t availableMemoryBytes() const override {

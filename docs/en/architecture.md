@@ -267,8 +267,9 @@ GPU-side copies where formats match and fall back to a CPU copy otherwise.
 front, matching the specification. The first ten recorded errors are logged with a
 backtrace so the offending caller can be located.
 
-`glGetString` reports vendor `TGLMT`, renderer `Apple GPU (Metal)`, version
-`4.6 (TGLMT Metal port, build <N>.<hash>)` — the build-number suffix is generated from
+`glGetString` reports vendor `TGLMT`, renderer
+`DuyAnh662, Za_d626, Apple GPU <chip>, Metal <tier>, iOS <ver>`, version
+`4.6 TLGMT, build <N>.<hash>` — the build-number suffix is generated from
 git at configure time (`cmake/tglmt_buildinfo.h.in`) and shows up on F3 via
 `GpuDevice.getVersion` — and shading-language version `4.60 (TGLMT MSL)`. The extension
 list is deliberately fixed at six entries; the returned list is what LWJGL builds its

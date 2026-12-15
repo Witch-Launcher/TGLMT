@@ -47,7 +47,7 @@ make it current and resolve entry points:
 | `eglGetProcAddress` | **absent** — TGLMT resolves symbols by `dlsym` on the dylib, which is close but not the EGL contract |
 | Surface / pbuffer creation | **absent** — TGLMT renders into FBOs and a `CAMetalLayer` |
 | `GL_CONTEXT_PROFILE_MASK` / `GL_CONTEXT_FLAGS` reporting | present (`glGetIntegerv`) |
-| `glGetString(GL_VERSION)` in the CTS-expected format | reports `4.6 (TGLMT Metal port, build …)` — the CTS parses the leading version, but the vendor string is non-standard |
+| `glGetString(GL_VERSION)` in the CTS-expected format | reports `4.6 TLGMT, build …` — the CTS parses the leading version, but the vendor string is non-standard |
 
 A CTS port therefore needs **three** pieces of work, not one:
 

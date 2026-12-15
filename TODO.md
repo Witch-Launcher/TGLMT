@@ -188,6 +188,28 @@ Trạng thái: `[ ]` chưa làm · `[~]` đang làm · `[x]` xong (có test PASS
   `test_texbuffer_unmap_apple` (B/D FAIL→PASS) + `test_texbuffer_metal_apple`;
   12 test liên quan PASS (`OTHER_GPU`). IPA fix9 (dylib `7258cc5e…`).
   **Còn nợ `A11_DEVICE`**: cài fix9 nhìn lên trời chụp lại đối chiếu `IMG_3784`.
+- [~] **Nước/kelp ẩn hiện trên iOS: 4 lỗ hổng hazard atlas R1/R2/R5/R6 đã fix (fix10) — chờ xác nhận `A11_DEVICE`**
+  (session 2026-12-15 (19)): (R1) ghi qua RT không đóng dấu `lastReadGen` → CPU ghi
+  tức thì không chờ pass animate đang bay (`src/gl/gl_apple_draw.cpp:3186`;
+  `WaitTextureInflightRead` `src/gl/gl_texture.cpp:143`); (R2) `glGenerateMipmap`
+  không flush encoder → mipgen chạy trước draw (`gl_texture.cpp:1814,1829`);
+  (R5) `glCopyTexImage2D`/`CompressedSyncGpu` thay gpu không xoá view cache
+  (`gl_texture.cpp:2239,2706`); (R6) attach level>0 không đặt `wasRT`
+  (`src/gl/gl_framebuffer.cpp:331`). Test `test_atlas_hazard_apple` ca A–D
+  FAIL→PASS + 29 test liên quan PASS (`OTHER_GPU`); burst 40 shot trên Mac không
+  vanish (flicker A11-only như các phiên trước). IPA fix10 (dylib `deb38989…`).
+  **Còn nợ `A11_DEVICE`**: cài fix10, đứng yên dưới nước chụp đoạn kelp/mặt nước.
+  Chưa sửa (ứng viên nếu còn chớp): R3 gen-stamp prediction/observer mọi đường
+  commit; R4 `contentUndefined` theo từng level; sampler-array bind lặp phần tử
+  (không thuộc đường animate); `gl.example` feedback-loop trong cùng pass.
+- [~] **Chuỗi F3 mới: `DuyAnh662, Za_d626, Apple GPU <chip>, Metal <tầng>, iOS <ver>` / `OpenGL 4.6 TLGMT, build <số>` — chờ xác nhận `A11_DEVICE`**
+  (session 2026-12-15 (19)): renderer từ MTLDevice (`gpuModelName`,
+  `metalFamilyTier`, `osVersionString` ở `include/tglmt/MetalInterface.h:518`,
+  `src/metal/AppleMetalBridge.mm:1265`), ghép ở `src/gl/gl_error_string_debug.cpp:24`;
+  version giữ chữ "TLGMT" như user yêu cầu. Test `test_f3_strings_apple` +
+  `test_core_registry` PASS; harness Mac hiện đúng cả hai dòng trên F3
+  (`Intel(R) KBL Unknown, Metal 2, macOS 15.7.7` / `4.6 TLGMT, build 152.…`, `OTHER_GPU`).
+  **Còn nợ `A11_DEVICE`**: chụp F3 trên iPhone để đọc chuỗi `Apple GPU A11, Metal 3, iOS 16.7.x`.
 - [~] **Tint 1.20.1 ĐÃ TÌM RA GỐC (writeMask đảo nibble) + fix6 — chờ xác nhận `A11_DEVICE`**
   (session 2026-12-14 (16)): `MTLColorWriteMask` đảo ngược GL (R=8,G=4,B=2,A=1) nhưng bridge cast
   thẳng ⇒ mask RGB(7) thành A+B+G, kênh R không ghi ⇒ giữ màu clear (239) = tint đỏ. Fix đảo
