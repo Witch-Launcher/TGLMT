@@ -69,10 +69,15 @@ static void NoteInflightCB(id<MTLCommandBuffer> cb) {
 // đều phải Managed/Private); iOS/TVDR unified memory dùng Shared. Depth luôn Private.
 static MTLStorageMode DefaultTextureStorage() {
 #if TARGET_OS_OSX
-    return MTLStorageModeManaged;
-#else
-    return MTLStorageModeShared;
+    // Test hook: ép đường Shared (như iOS/A11) trên macOS để tái hiện race
+    // CPU replaceRegion vs CB GPU đang bay (test_mc12111_atlas_anim_apple).
+    static const bool forceShared = [] {
+        const char* e = std::getenv("TGLMT_APPLE_STORAGE_SHARED");
+        return e && *e && *e != '0';
+    }();
+    if (!forceShared) return MTLStorageModeManaged;
 #endif
+    return MTLStorageModeShared;
 }
 
 static MTLPixelFormat ToMTL(PixelFormat f) {
@@ -315,6 +320,22 @@ public:
     uint32_t attachmentSlice() const override { return slice_; }
     uint32_t attachmentLevel() const override { return level_; }
     id<MTLTexture> get() const { return tex_; }
+    // Shared-storage CPU upload (replaceRegion) KHÔNG xếp hàng trên
+    // MTLCommandQueue: nếu CB GPU đang bay ghi vào cùng texture (vd blit
+    // promote mip chain copy level0 cũ→mới) chạy SAU lần ghi CPU thì nó đè
+    // nội dung vừa upload bằng dữ liệu cũ (A11: frame texture 16x16 2 level
+    // của MC 1.21.11 bị zero → nước/kelp biến mất khỏi atlas). Ghi nhận CB
+    // ghi gần nhất trên wrapper này; upload Shared phải chờ đúng CB đó.
+    void noteGpuWrite(id<MTLCommandBuffer> cb) { if (cb) pendingGpuWrite_ = cb; }
+    void waitPendingGpuWrite() {
+        if (!pendingGpuWrite_) return;
+        @try {
+            if ([pendingGpuWrite_ status] != MTLCommandBufferStatusCompleted)
+                [pendingGpuWrite_ waitUntilCompleted];
+        } @catch (NSException*) {
+        }
+        pendingGpuWrite_ = nil;
+    }
     // EXT_texture_swizzle: view MTLTextureSwizzle (chỉ đúng trên texture —
     // MTLColorSwizzle/rgbaSwizzle trên sampler KHÔNG tồn tại trong SDK).
     // tex_ bất biến trong suốt đời wrapper → view cache an toàn; texture
@@ -366,6 +387,7 @@ private:
     PixelFormat f_;
     bool compressed_ = false;
     std::shared_ptr<struct DepthInitSet> depthInitSet_;
+    id<MTLCommandBuffer> pendingGpuWrite_ = nil;
     std::unordered_map<uint32_t, std::shared_ptr<AppleTexture>> swzCache_;
     // P10 ARB_texture_view: Metal texture view chia sẻ storage (mip/slice/format).
     std::shared_ptr<ITexture> textureView(PixelFormat fmt, uint32_t baseLevel,
@@ -1486,7 +1508,8 @@ public:
     bool uploadTexBytes(id<MTLTexture> t, NSUInteger level, NSUInteger slice,
                         NSUInteger x, NSUInteger y, NSUInteger z,
                         NSUInteger w, NSUInteger h,
-                        const void* data, size_t bytesPerRow) {
+                        const void* data, size_t bytesPerRow,
+                        AppleTexture* owner = nullptr) {
         if (!t || !data || !queue_ || !w || !h) return false;
         size_t rowBytes = bytesPerRow;
         size_t len = rowBytes * h;
@@ -1505,6 +1528,7 @@ public:
                 // clear-batch vừa commit còn đang bay, GPU clear có thể chạy
                 // SAU lần ghi này và đè mất dữ liệu → chờ đúng CB clear đó.
                 if (flushedClr) [flushedClr waitUntilCompleted];
+                if (owner) owner->waitPendingGpuWrite();
                 if ([t textureType] == MTLTextureType3D) {
                     [t replaceRegion:MTLRegionMake3D(x, y, z, w, h, 1)
                          mipmapLevel:level slice:0 withBytes:data
@@ -1862,9 +1886,9 @@ public:
         @try {
             MTLTextureType type = [a->get() textureType];
             if (type == MTLTextureType3D) {
-                return uploadTexBytes(a->get(), level, 0, x, y, z, w, h, data, bytesPerRow);
+                return uploadTexBytes(a->get(), level, 0, x, y, z, w, h, data, bytesPerRow, a);
             } else if (type == MTLTextureType2DArray) {
-                return uploadTexBytes(a->get(), level, z, x, y, 0, w, h, data, bytesPerRow);
+                return uploadTexBytes(a->get(), level, z, x, y, 0, w, h, data, bytesPerRow, a);
             }
             return false;
         } @catch (NSException*) { return false; }
@@ -1877,9 +1901,9 @@ public:
             MTLTextureType type = [a->get() textureType];
             if (type == MTLTextureType3D) {
                 // API 3D: slice = 0 (z nằm trong region origin).
-                return uploadTexBytes(a->get(), 0, 0, x, y, z, w, h, data, bytesPerRow);
+                return uploadTexBytes(a->get(), 0, 0, x, y, z, w, h, data, bytesPerRow, a);
             } else if (type == MTLTextureType2DArray) {
-                return uploadTexBytes(a->get(), 0, z, x, y, 0, w, h, data, bytesPerRow);
+                return uploadTexBytes(a->get(), 0, z, x, y, 0, w, h, data, bytesPerRow, a);
             }
             return false;
         } @catch (NSException*) { return false; }
@@ -2455,7 +2479,7 @@ public:
             [t->get() replaceRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0
                           withBytes:data bytesPerRow:bytesPerRow];
         } @catch (NSException*) { return nullptr; }
-        uploadTexBytes(t->get(), 0, 0, 0, 0, 0, w, h, data, bytesPerRow);
+        uploadTexBytes(t->get(), 0, 0, 0, 0, 0, w, h, data, bytesPerRow, t.get());
         return t;
     }
     std::shared_ptr<ITexture> newDepthTexture(uint32_t w, uint32_t h, PixelFormat f) override {
@@ -2591,7 +2615,7 @@ public:
         AppleTexture* b = dynamic_cast<AppleTexture*>(dst);
         if (!a || !b || !w || !h) return false;
         if (a->pixelFormat() != b->pixelFormat()) return false; // khác format → caller fallback CPU
-        if (!blitTex(a->get(), b->get(), sx, sy, w, h, dx, dy)) return false;
+        if (!blitTex(a->get(), b->get(), sx, sy, w, h, dx, dy, b)) return false;
         // Depth dst: blit ghi nội dung vào dst → first-attach kế tiếp phải LOAD
         // (nếu không takeDepthInit clear trắng — depth copy thành vô nghĩa).
         if (b->pixelFormat() == PixelFormat::Depth32Float ||
@@ -2640,6 +2664,7 @@ public:
             NoteCommit(cb);
             [cb commit];
             NoteInflightCB(cb);
+            b->noteGpuWrite(cb);
             if (b->pixelFormat() == PixelFormat::Depth32Float ||
                 b->pixelFormat() == PixelFormat::Depth24Stencil8)
                 b->markDepthInited();
@@ -2648,7 +2673,7 @@ public:
     }
     // Helper dùng chung cho blitCopy + blitTo/FromTarget (target cũng là texture).
     bool blitTex(id<MTLTexture> s, id<MTLTexture> d, uint32_t sx, uint32_t sy, uint32_t w,
-                 uint32_t h, uint32_t dx, uint32_t dy) {
+                 uint32_t h, uint32_t dx, uint32_t dy, AppleTexture* dstOwner = nullptr) {
         if (!s || !d || !queue_ || !w || !h) return false;
         if (s.pixelFormat != d.pixelFormat) return false;
         @try {
@@ -2672,6 +2697,7 @@ public:
             NoteCommit(cb);
             [cb commit];
             NoteInflightCB(cb); // p6
+            if (dstOwner) dstOwner->noteGpuWrite(cb);
             // p5: KHÔNG waitUntilCompleted. Trước đây mỗi frame blit cuối
             // (glBlitFramebuffer → blitToTarget) đều drain toàn bộ pipeline
             // (CB này xếp sau batch vừa commit) → đo gltop#1 = 10.4–22ms/call
@@ -2696,7 +2722,7 @@ public:
         AppleTexture* b = dynamic_cast<AppleTexture*>(dst);
         if (!t || !b || !w || !h) return false;
         if (t->pixelFormat() != b->pixelFormat()) return false;
-        return blitTex(t->resolve(), b->get(), sx, sy, w, h, dx, dy);
+        return blitTex(t->resolve(), b->get(), sx, sy, w, h, dx, dy, b);
     }
     bool generateMipmaps(ITexture* tex) override {
         AppleTexture* a = dynamic_cast<AppleTexture*>(tex);
@@ -2727,7 +2753,7 @@ public:
         // glTexSubImage2D 64×64: 7.55 µs → ~3.9 µs) và trên macOS (Managed
         // storage) lần ghi thứ hai có thể đè mất dữ liệu.
         @try {
-            return uploadTexBytes(a->get(), 0, 0, x, y, 0, w, h, data, bytesPerRow);
+            return uploadTexBytes(a->get(), 0, 0, x, y, 0, w, h, data, bytesPerRow, a);
         } @catch (NSException*) { return false; }
     }
     bool updateTextureLevel(ITexture* tex, uint32_t level, uint32_t x, uint32_t y,
@@ -2736,7 +2762,7 @@ public:
         AppleTexture* a = dynamic_cast<AppleTexture*>(tex);
         if (!a || !data || !w || !h || level >= (uint32_t)[a->get() mipmapLevelCount]) return false;
         @try {
-            return uploadTexBytes(a->get(), level, 0, x, y, 0, w, h, data, bytesPerRow);
+            return uploadTexBytes(a->get(), level, 0, x, y, 0, w, h, data, bytesPerRow, a);
         } @catch (NSException*) { return false; }
     }
     std::shared_ptr<ITexture> newTextureLevels(uint32_t w, uint32_t h, PixelFormat f,
@@ -2799,7 +2825,7 @@ public:
             if ([a->get() textureType] != MTLTextureTypeCube) return false;
             uint32_t s = a->width() >> level;
             if (!s) s = 1;
-            return uploadTexBytes(a->get(), level, face, 0, 0, 0, s, s, data, bytesPerRow);
+            return uploadTexBytes(a->get(), level, face, 0, 0, 0, s, s, data, bytesPerRow, a);
         } @catch (NSException*) { return false; }
     }
     std::shared_ptr<ITexture> newCubeTexture(uint32_t size, PixelFormat f) override {
@@ -2827,7 +2853,7 @@ public:
         @try {
             if ([a->get() textureType] != MTLTextureTypeCube) return false;
             uint32_t s = a->width();
-            return uploadTexBytes(a->get(), 0, face, 0, 0, 0, s, s, data, bytesPerRow);
+            return uploadTexBytes(a->get(), 0, face, 0, 0, 0, s, s, data, bytesPerRow, a);
         } @catch (NSException*) { return false; }
     }
     std::shared_ptr<IRenderPipeline> makeMeshPipeline(ILibrary* meshLib, const char* meshFn,

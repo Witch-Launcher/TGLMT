@@ -14,7 +14,6 @@ cứng: **Apple A11**, iPhone 8/X, iOS tối đa 16). Mục tiêu hiện tại:
 > gồm legacy fixed-function pipeline, chạy thật trên Metal.
 
 Artifact: `libtglmt.dylib` (dùng hiện tại qua `dlopen`/`dlsym`) + `.xcframework`
-(sẽ làm ở §15.2 của đặc tả). Không phân phối qua App Store.
 
 ## 2. Quy tắc làm việc
 

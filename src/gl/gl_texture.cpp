@@ -3259,7 +3259,8 @@ void glInvalidateTexImage(GLuint texture, GLint level) {
     if (level < 0) { c.errors.Record(0x0501); return; }
     auto it = c.textures.find(texture);
     if (it == c.textures.end()) return;
-    it->second.contentUndefined = true;
+    it->second.contentUndefinedMask |=
+        level >= 32 ? 0xFFFFFFFFu : (1u << (uint32_t)level); // R4: theo level
 }
 
 // GL 4.6 §8.20 — InvalidateTexSubImage:
@@ -3279,7 +3280,8 @@ void glInvalidateTexSubImage(GLuint texture, GLint level,
     }
     auto it = c.textures.find(texture);
     if (it == c.textures.end()) return;
-    it->second.contentUndefined = true;
+    it->second.contentUndefinedMask |=
+        level >= 32 ? 0xFFFFFFFFu : (1u << (uint32_t)level); // R4: theo level
 }
 void glTextureStorage1D(GLuint t, GLsizei l, GLenum inf, GLsizei w) {
     Context& c = Context::Current();

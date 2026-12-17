@@ -499,6 +499,25 @@ static std::shared_ptr<metal::ISamplerState> SamplerForUnit(Context& c, GLuint u
         lastKey = key;
         lastVal = s;
     }
+    // Diag bắt flip nước (fix12): sampler MỚI cho texture nhiều level là dấu
+    // hiệu lodMin/lodMax/noMip đổi giữa chừng — log kèm levelCount thật.
+    if (c.DiagOn()) {
+        static int budgetSampNew = 300;
+        // Chỉ texture cỡ atlas (≥512×256): atlas blocks thật có thể chỉ 1 level
+        // khi Mipmaps=0 (log fix13: tex1272 lv=1) nên lọc theo levelCount>=4
+        // sẽ bỏ sót đúng texture cần soi. Log kèm levelCount thật.
+        if (budgetSampNew > 0 && tex.gpu && tex.w >= 512 && tex.h >= 256) {
+            --budgetSampNew;
+            fprintf(stderr,
+                    "[TGLMT] sampnew tex#%u %ux%u sid=%u lod=%.3g..%.3g noMip=%d min=0x%x "
+                    "gpuLv=%u texLv=%d frame=%llu\n",
+                    tex.id, tex.w, tex.h, useSamplerObj ? sid : 0u, (double)d.lodMin,
+                    (double)d.lodMax, d.noMip ? 1 : 0, minF,
+                    tex.gpu->levelCount(), (int)tex.levels,
+                    (unsigned long long)c.frameSeq);
+            fflush(stderr);
+        }
+    }
     return s;
 }
 
@@ -2969,6 +2988,10 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         int hit = -1;
         bool negHit = false; // entry hợp lệ nhưng pipe==nullptr = lần tạo trước đã fail
         const uint64_t wantHash = want.hash();
+        // EXP25 (thí nghiệm phân biệt, chỉ khi DiagOn): bỏ qua cache, buộc
+        // makeCustomPipeline mỗi draw. Nếu chớp hết ở bản này ⇒ key/identity
+        // cache sai (trả pipeline của key khác); nếu còn ⇒ loại trừ cache.
+        if (!c.DiagOn())
         for (size_t k = 0; k < Context::kPipeCacheN; ++k) {
             auto& e = c.pipeCache[k];
             if (e.valid && e.hash == wantHash && want == e.key) {
@@ -3014,6 +3037,77 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
         c.appleStats.noPipeline++;
         c.LogDebug(0, 0, 0, 0, "AppleDrawGL: pipeline nil (format attrib chưa hỗ trợ?)");
         return false;
+    }
+    // texprobe (fix15, chuyển vị trí ở fix16): mỗi 120 frame, terrain draw đầu
+    // tiên — readback GPU lightmap (Sampler2) + atlas (Sampler0). Flush+wait
+    // phải nằm TRƯỚC khi tạo encoder cho draw hiện tại: đặt sau encode (như
+    // atlasprobe cũ) là end encoder ngay giữa AppleDrawGL — nghi phạm làm
+    // mất draw/nước từ fix15 (log: nước tàng hình cả 2 map dù mọi probe lành).
+    if (c.DiagOn()) {
+        static uint64_t texProbeFrame = UINT64_MAX;
+        // EXP24 (thí nghiệm phân biệt): texprobe TẮT hoàn toàn. Flush+wait
+        // giữa frame (dù đặt trước encoder) vẫn là commit điểm giữa chuỗi
+        // draw — lớp lỗi đã gây họa ở fix15; nếu chớp hết ở bản này thì
+        // texprobe là thủ phạm còn lại, fix thật = bỏ probe (hoặc dời hẳn
+        // ra SwapBuffers sau present).
+        static int texProbeBudget = 0;
+        bool terrainProg = false;
+        for (auto& ub : pr.uniformBlocks)
+            if (ub.name == "ChunkSection") { terrainProg = true; break; }
+        if (terrainProg && texProbeBudget > 0 && c.frameSeq % 120 == 0 &&
+            texProbeFrame != c.frameSeq) {
+            texProbeFrame = c.frameSeq;
+            --texProbeBudget;
+            auto probeTex = [&](const char* sampName, const char* tag) {
+                auto uit = pr.samplerUnits.find(sampName);
+                GLuint unit = (uit != pr.samplerUnits.end()) ? uit->second : 0;
+                GLuint txid = c.state.BoundTexture(
+                    unit, KindTarget(KindOf(pr.samplerKind, sampName)));
+                auto tit = c.textures.find(txid);
+                if (tit == c.textures.end() || !tit->second.gpu ||
+                    !tit->second.w || !tit->second.h) {
+                    fprintf(stderr,
+                            "[TGLMT] texprobe# frame=%llu prog@%u %s tex=%u MISS\n",
+                            (unsigned long long)c.frameSeq, prog, tag, txid);
+                    fflush(stderr);
+                    return;
+                }
+                auto& t = tit->second;
+                if (metal::PixelFormatBytes(t.gpu->pixelFormat()) != 4) return;
+                const size_t w = t.w, h = t.h;
+                std::vector<uint8_t> fb(w * h * 4, 0);
+                c.FlushPendingEncoder();
+                c.CommitAndWait();
+                auto wt = c.device->wrapAsTarget(t.gpu.get(), nullptr);
+                if (!wt || !wt->readback(fb.data(), w * 4)) {
+                    fprintf(stderr,
+                            "[TGLMT] texprobe# frame=%llu prog@%u %s tex=%u FAIL\n",
+                            (unsigned long long)c.frameSeq, prog, tag, txid);
+                    fflush(stderr);
+                    return;
+                }
+                const size_t npx = w * h;
+                const size_t stride = std::max<size_t>(1, npx / 8192);
+                size_t nz = 0, tot = 0;
+                double sr = 0, sg = 0, sb = 0;
+                for (size_t i = 0; i < npx; i += stride) {
+                    const uint8_t* q = fb.data() + i * 4;
+                    if (q[0] | q[1] | q[2] | q[3]) ++nz;
+                    sr += q[0]; sg += q[1]; sb += q[2];
+                    ++tot;
+                }
+                fprintf(stderr,
+                        "[TGLMT] texprobe# frame=%llu prog@%u %s tex=%u %zux%zu "
+                        "nz=%zu/%zu avg=(%.3f,%.3f,%.3f)\n",
+                        (unsigned long long)c.frameSeq, prog, tag, txid, w, h,
+                        nz, tot, tot ? sr / (255.0 * (double)tot) : 0.0,
+                        tot ? sg / (255.0 * (double)tot) : 0.0,
+                        tot ? sb / (255.0 * (double)tot) : 0.0);
+                fflush(stderr);
+            };
+            probeTex("Sampler2", "lightmap");
+            probeTex("Sampler0", "atlas");
+        }
     }
     // 5. Encoder IR (deferred materialization): 1 encoder cho N draw liên tiếp.
     // Trước đây: mỗi draw = 1 commandBuffer + 1 renderPass + commit (1 GL → 3 Metal).
@@ -3123,23 +3217,29 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             // DRAM). Chỉ áp khi KHÔNG có pending Clear cho bit đó. Tiêu thụ cờ khi
             // encoder sinh ra (nội dung mới do chính pass này tạo).
             {
-                // MRT: từng slot theo texture id của chính slot đó.
+                // MRT: từng slot theo texture id + level của chính slot đó (R4:
+                // invalidate level khác không được DontCare level này).
+                auto undefBit = [](GLint lvl) -> uint32_t {
+                    return lvl >= 32 ? 0xFFFFFFFFu : (1u << (uint32_t)(lvl < 0 ? 0 : lvl));
+                };
                 for (uint32_t s = 0; s < nSlots && s < 8; ++s) {
                     if (slotLoads[s] != metal::LoadOp::Load || !colIds[s]) continue;
                     auto tit = c.textures.find(colIds[s]);
-                    if (tit != c.textures.end() && tit->second.contentUndefined) {
+                    if (tit != c.textures.end() &&
+                        (tit->second.contentUndefinedMask & undefBit(colLevels[s]))) {
                         slotLoads[s] = metal::LoadOp::DontCare;
                         slotLoadsPtr = slotLoads;
-                        tit->second.contentUndefined = false;
+                        tit->second.contentUndefinedMask &= ~undefBit(colLevels[s]);
                     }
                 }
                 if (dl == metal::LoadOp::Load && curDrawFBO) {
                     auto fit = c.fbos.find(curDrawFBO);
                     if (fit != c.fbos.end() && fit->second.depthTex) {
                         auto dit = c.textures.find(fit->second.depthTex);
-                        if (dit != c.textures.end() && dit->second.contentUndefined) {
+                        if (dit != c.textures.end() &&
+                            (dit->second.contentUndefinedMask & undefBit(curDepthLevel))) {
                             dl = metal::LoadOp::DontCare;
-                            dit->second.contentUndefined = false;
+                            dit->second.contentUndefinedMask &= ~undefBit(curDepthLevel);
                         }
                     }
                 }
@@ -3538,6 +3638,30 @@ bool AppleDrawGL(GLenum mode, GLsizei count, GLenum indexType, const void* index
             enc->setVertexBuffer(expandedBufs[bi].get(), 0, (uint32_t)bi);
         } else {
             enc->setVertexBuffer(bit->second.gpu.get(), bindMap[bi].off, (uint32_t)bi);
+            // encbind (fix22): buffer ĐÃ resolve tại điểm bind thật (so với
+            // dump đọc state ở cuối AppleDrawGL) — bắt lệch id/offset/gen
+            // giữa hai thời điểm trong cùng draw call.
+            if (c.DiagOn() && c.frameSeq % 180 == 0) {
+                static int budgetEncBind = 200;
+                bool terrainB = false;
+                for (auto& b : pr.uniformBlocks)
+                    if (b.name == "ChunkSection") { terrainB = true; break; }
+                if (terrainB && budgetEncBind > 0 &&
+                    bit->second.gpu->length() >= bindMap[bi].off + 12) {
+                    --budgetEncBind;
+                    const float* fp = (const float*)((const uint8_t*)
+                        bit->second.gpu->contents() + bindMap[bi].off);
+                    fprintf(stderr,
+                            "[TGLMT] encbind# frame=%llu prog@%u slot%d buf=%u off=%zu "
+                            "gpu=%p len=%zu f0=(%g,%g,%g) gen=%llu\n",
+                            (unsigned long long)c.frameSeq, prog, bi,
+                            bindMap[bi].id, bindMap[bi].off,
+                            (const void*)bit->second.gpu.get(),
+                            bit->second.gpu->length(), fp[0], fp[1], fp[2],
+                            (unsigned long long)bit->second.contentGen);
+                    fflush(stderr);
+                }
+            }
             StampBufferPoolGen(c, bindMap[bi].id, bit->second);
         }
         c.NoteBufferUsed(bindMap[bi].id);
@@ -4017,13 +4141,25 @@ uniformBound:;
             // từng tên). Frame nước đen ↔ frame xanh: dòng nào src0 thành 0 là
             // thủ phạm (Fog/Globals bị upload sai), mọi dòng giống hệt nhau thì
             // lỗi nằm sau upload (plain-uniform genHit / thứ tự encoder).
-            if (c.DiagOn()) {
-                static int budgetFog = 2500, budgetGlobals = 2500, budgetDyn = 600, budgetProj = 600;
+    if (c.DiagOn()) {
+        // Fog: budget tổng cũ cháy hết ở frame ~2601 (log fix13) nên không có
+        // mẫu nào ở các frame dưới nước về sau — chuyển sang trần theo frame
+        // (4 dòng/frame ≈ solid+translucent, VS/FS trùng lặp) suốt session.
+        static int budgetFog = 100000000, budgetGlobals = 2500, budgetDyn = 600, budgetProj = 600;
+                static int budgetChunk = 120000;
                 int* budget = nullptr;
                 if (nm == "Fog") budget = &budgetFog;
                 else if (nm == "Globals") budget = &budgetGlobals;
                 else if (nm == "DynamicTransforms") budget = &budgetDyn;
                 else if (nm == "Projection") budget = &budgetProj;
+                else if (nm == "ChunkSection") {
+                    // Diag bắt flip (fix12): chỉ vài draw đầu mỗi frame để log
+                    // không phình; origin đọc thêm dạng int ở fprintf dưới.
+                    static thread_local uint64_t chunkFrame = UINT64_MAX;
+                    static thread_local int chunkCnt = 0;
+                    if (chunkFrame != c.frameSeq) { chunkFrame = c.frameSeq; chunkCnt = 0; }
+                    if (chunkCnt < 4) { ++chunkCnt; budget = &budgetChunk; }
+                }
                 // Fog/Globals chỉ dump cho prog terrain (có ChunkSection):
                 // prog GUI-text dùng emptyBuffer (fog=0/FLT_MAX theo thiết kế)
                 // từng đốt hết budget ở menu trước khi vào world (log 09:47).
@@ -4032,6 +4168,101 @@ uniformBound:;
                     for (auto& b : pr.uniformBlocks)
                         if (b.name == "ChunkSection") { terrain = true; break; }
                     if (!terrain) budget = nullptr;
+                }
+                if (budget && nm == "Fog") {
+                    static thread_local uint64_t fogFrame = UINT64_MAX;
+                    static thread_local int fogCnt = 0;
+                    if (fogFrame != c.frameSeq) { fogFrame = c.frameSeq; fogCnt = 0; }
+                    if (fogCnt < 4) ++fogCnt; else budget = nullptr;
+                }
+                // fogchg (fix15): MỌI bind Fog của terrain prog — in khi giá trị
+                // khác bind liền trước trong cùng frame (solid→translucent lệch
+                // slice/giá trị) hoặc src0 toàn 0. Mẫu 4/frame ở trên chỉ bắt
+                // draw đầu (solid) nên mù với bind translucent (log fix14:
+                // 18,836 dòng toàn sky-fog của solid, 0 dòng translucent).
+                if (nm == "Fog" && len >= 32) {
+                    bool terrain = false;
+                    for (auto& b : pr.uniformBlocks)
+                        if (b.name == "ChunkSection") { terrain = true; break; }
+                    if (terrain) {
+                        static thread_local uint64_t chgFrame = UINT64_MAX;
+                        static thread_local float chgLast[8] = {0};
+                        static thread_local bool chgHave = false;
+                        static int budgetChg = 4000;
+                        float cur[8] = {0};
+                        for (int i = 0; i < 8; ++i) memcpy(&cur[i], srcPtr + 4 * i, 4);
+                        const bool sameFrame = (chgFrame == c.frameSeq);
+                        const bool diff = chgHave && sameFrame &&
+                                          memcmp(cur, chgLast, sizeof(cur)) != 0;
+                        const bool zero = (cur[0] == 0.0f && cur[1] == 0.0f &&
+                                           cur[2] == 0.0f && cur[3] == 0.0f);
+                        if ((diff || zero) && budgetChg > 0) {
+                            --budgetChg;
+                            fprintf(stderr,
+                                    "[TGLMT] fogchg# frame=%llu prog@%u buf=%u off=%zu "
+                                    "src0=(%.4g,%.4g,%.4g,%.4g) src1=(%.4g,%.4g,%.4g,%.4g) zero=%d\n",
+                                    (unsigned long long)c.frameSeq, prog,
+                                    bit->second.buffer, off,
+                                    (double)cur[0], (double)cur[1], (double)cur[2], (double)cur[3],
+                                    (double)cur[4], (double)cur[5], (double)cur[6], (double)cur[7],
+                                    zero ? 1 : 0);
+                            fflush(stderr);
+                        }
+                        memcpy(chgLast, cur, sizeof(cur));
+                        chgFrame = c.frameSeq;
+                        chgHave = true;
+                    }
+                }
+                // csbad (fix16): ChunkSection bind toàn 0 (mat4 + org) — dấu
+                // hiệu slice fallback/zero làm geometry sụp về origin (nước
+                // tàng hình mà mọi mẫu solid vẫn lành, log fix15).
+                if (nm == "ChunkSection" && len >= 92) {
+                    static int budgetCsBad = 2000;
+                    float m0[16] = {0};
+                    int32_t orgZ[3] = {0, 0, 0};
+                    memcpy(m0, srcPtr, 64);
+                    memcpy(orgZ, srcPtr + 80, 12);
+                    bool allz = true;
+                    for (int i = 0; i < 16; ++i)
+                        if (m0[i] != 0.0f) { allz = false; break; }
+                    if (allz && orgZ[0] == 0 && orgZ[1] == 0 && orgZ[2] == 0 &&
+                        budgetCsBad > 0) {
+                        --budgetCsBad;
+                        fprintf(stderr,
+                                "[TGLMT] csbad# frame=%llu prog@%u buf=%u off=%zu len=%zu mapped=%d\n",
+                                (unsigned long long)c.frameSeq, prog,
+                                bit->second.buffer, off, len,
+                                t->second.mapped ? 1 : 0);
+                        fflush(stderr);
+                    }
+                }
+                // ubochg (fix19): Fog/Globals đổi 16B đầu so với bind trước
+                // (kể cả khác frame) — video fix18: frame đen abrupt cả
+                // footprint nước; fogchg chỉ bắt đổi TRONG frame, ubodump lấy
+                // mẫu vài bind đầu/frame. Budget 2000 lần đổi.
+                if (len >= 16 && (nm == "Fog" || nm == "Globals")) {
+                    static std::map<std::pair<GLuint, std::string>,
+                                    std::array<uint8_t, 16>>
+                        lastUboChg;
+                    static int budgetUboChg = 2000;
+                    auto key = std::make_pair(prog, nm);
+                    auto lit = lastUboChg.find(key);
+                    if (lit != lastUboChg.end() &&
+                        memcmp(lit->second.data(), srcPtr, 16) != 0 &&
+                        budgetUboChg > 0) {
+                        --budgetUboChg;
+                        float o4[4], n4v[4];
+                        memcpy(o4, lit->second.data(), 16);
+                        memcpy(n4v, srcPtr, 16);
+                        fprintf(stderr,
+                                "[TGLMT] ubochg# frame=%llu prog@%u %s buf=%u off=%zu "
+                                "(%g,%g,%g,%g)->(%g,%g,%g,%g)\n",
+                                (unsigned long long)c.frameSeq, prog, nm.c_str(),
+                                bit->second.buffer, off, o4[0], o4[1], o4[2],
+                                o4[3], n4v[0], n4v[1], n4v[2], n4v[3]);
+                        fflush(stderr);
+                    }
+                    memcpy(lastUboChg[key].data(), srcPtr, 16);
                 }
                 if (budget && *budget > 0) {
                     --*budget;
@@ -4044,26 +4275,43 @@ uniformBound:;
                         memcpy(&f4, srcPtr + 16, 4); memcpy(&f5, srcPtr + 20, 4);
                         memcpy(&f6, srcPtr + 24, 4); memcpy(&f7, srcPtr + 28, 4);
                     }
-                    // ChunkSection: ChunkVisibility@64 (float), TextureSize@68/72 (ivec2);
-                    // Globals: UseRgss@48 (int). Đọc theo float-index tương ứng.
+                    // ChunkSection (1.21.11 std140): mat4@0, ChunkVisibility@64,
+                    // TextureSize@72 (vec2 cách 8B sau float), ChunkPosition@80 (ivec3).
                     float chunkVis = 0, useRgssF = 0;
                     int32_t texSize0 = 0, texSize1 = 0;
                     if (len >= 80) {
                         memcpy(&chunkVis, srcPtr + 64, 4);
-                        memcpy(&texSize0, srcPtr + 68, 4);
-                        memcpy(&texSize1, srcPtr + 72, 4);
+                        memcpy(&texSize0, srcPtr + 72, 4);
+                        memcpy(&texSize1, srcPtr + 76, 4);
                     }
                     if (len >= 52) memcpy(&useRgssF, srcPtr + 48, 4);
                     int32_t useRgssI = 0;
                     memcpy(&useRgssI, &useRgssF, 4);
+                    int32_t orgI[3] = {0, 0, 0}; // ChunkSection ChunkPosition @80 (ivec3)
+                    if (len >= 92) {
+                        memcpy(&orgI[0], srcPtr + 80, 4); memcpy(&orgI[1], srcPtr + 84, 4);
+                        memcpy(&orgI[2], srcPtr + 88, 4);
+                    }
                     fprintf(stderr,
-                            "[TGLMT] ubodump# frame=%llu prog@%u %s buf=%u off=%zu len=%zu pad=%zu src0=(%.4g,%.4g,%.4g,%.4g) src1=(%.4g,%.4g,%.4g,%.4g) mapped=%d chunkVis=%.4g texSize=(%d,%d) useRgss=%d\n",
+                            "[TGLMT] ubodump# frame=%llu prog@%u %s buf=%u off=%zu len=%zu pad=%zu src0=(%.4g,%.4g,%.4g,%.4g) src1=(%.4g,%.4g,%.4g,%.4g) mapped=%d chunkVis=%.4g texSize=(%d,%d) useRgss=%d org=(%d,%d,%d)\n",
                             (unsigned long long)c.frameSeq, prog, nm.c_str(),
                             bit->second.buffer, off, len, padded, f0, f1, f2, f3,
                             f4, f5, f6, f7, t->second.mapped ? 1 : 0,
-                            chunkVis, texSize0, texSize1, useRgssI);
+                            chunkVis, texSize0, texSize1, useRgssI,
+                            orgI[0], orgI[1], orgI[2]);
                     fflush(stderr);
                 }
+            }
+            // EXP23 (thí nghiệm phân biệt, chỉ khi DiagOn): bind THẲNG app
+            // buffer, bỏ qua ring-copy + memo. Nếu chớp biến mất ở bản này
+            // ⇒ đường ring upload/memo là thủ phạm; nếu còn nguyên ⇒ loại
+            // trừ ring path, đào tiếp pipeline/FS. (Tác dụng phụ đã biết:
+            // mất lớp bảo vệ write-after-encode của ring copy.)
+            if (c.DiagOn() && t->second.gpu) {
+                r.buf = t->second.gpu.get();
+                r.off = off;
+                r.keep = t->second.gpu;
+                return r;
             }
             // R6: cache ring-upload trong frame, CHỈ buffer không mapped (mapped
             // giữ nguyên đường đọc gpu->contents ở trên — client ghi thẳng, gen
@@ -4224,7 +4472,7 @@ uniformBound:;
                 metal::IBuffer* raw = nullptr;
                 std::shared_ptr<metal::IBuffer> keep;
                 size_t off = RingUpload(c, &ord, sizeof(ord), raw, keep);
-                if (raw) {
+                if (raw) { c.NoteRingRef(raw); // R3: ring bind phải restamp ở batch commit
                     if (isVS)
                         enc->setVertexBuffer(raw, off, (uint32_t)conv->drawIndexBufferSlot);
                     else
@@ -4265,7 +4513,7 @@ uniformBound:;
                 metal::IBuffer* raw = nullptr;
                 std::shared_ptr<metal::IBuffer> keep;
                 size_t off = RingUpload(c, sizes, sizeof(sizes), raw, keep);
-                if (raw) {
+                if (raw) { c.NoteRingRef(raw); // R3: như drawIndex ở trên
                     if (isVS)
                         enc->setVertexBuffer(raw, off, (uint32_t)conv->bufferSizeBufferSlot);
                     else
@@ -5541,6 +5789,66 @@ uniformBound:;
         // prog@1091 sprite (bake) ăn 94/96 trước f600 → không thấy draw in-world.
         bool allow = loggedDraws.count(key) == 0 &&
                      perProgDrawLogs[prog] < 8 && loggedDraws.size() < 384;
+        // fix16: force-dump draw terrain translucent (blend đang bật +
+        // ChunkSection) — nước tàng hình ở log fix15 mà quota trên cháy ở
+        // menu nên chưa từng dump được draw nước. Budget riêng 4 lần.
+        static int budgetTransDump = 4;
+        if (!allow && budgetTransDump > 0 && c.state.IsEnabled(0x0BE2)) {
+            bool terrain = false;
+            for (auto& b : pr.uniformBlocks)
+                if (b.name == "ChunkSection") { terrain = true; break; }
+            if (terrain && loggedDraws.count(key) == 0) {
+                allow = true;
+                --budgetTransDump;
+            }
+        }
+        // fix17: terrain prog BẤT KỲ (kể cả cutout như kelp — vệt kéo dài ở
+        // ảnh 3946, log fix16) được tối đa 2 dump qua quota, theo từng prog:
+        // prog257 cutout trước đây không bao giờ được dump (chỉ có blend mới
+        // qua force, và ubodump budget cháy ở solid mỗi frame).
+        static std::unordered_map<GLuint, int> forceByProg;
+        if (!allow && loggedDraws.count(key) == 0 && forceByProg[prog] < 6) {
+            bool terrain = false;
+            for (auto& b : pr.uniformBlocks)
+                if (b.name == "ChunkSection") { terrain = true; break; }
+            if (terrain) {
+                allow = true;
+                ++forceByProg[prog];
+            }
+        }
+        // fix20: dump terrain XOAY VÒNG theo thời gian (mỗi 180 frame, tối đa
+        // 1 draw/frame): dedup theo (prog,vao,tex0) khiến cả session chỉ có
+        // ~3 terrain dump (log fix17–19) — không bao giờ trúng draw lỗi.
+        // Budget 120 lần ≈ phủ ~21.600 frame (~15–25 phút ở 15–25fps).
+        static int budgetRotDump = 120;
+        static uint64_t rotDumpFrame = UINT64_MAX;
+        if (!allow && budgetRotDump > 0 && c.frameSeq % 180 == 0 &&
+            rotDumpFrame != c.frameSeq) {
+            bool terrain = false;
+            for (auto& b : pr.uniformBlocks)
+                if (b.name == "ChunkSection") { terrain = true; break; }
+            if (terrain) {
+                allow = true;
+                --budgetRotDump;
+                rotDumpFrame = c.frameSeq;
+            }
+        }
+        // fix21: dump xoay vòng RIÊNG cho terrain translucent (blend bật):
+        // dump xoay vòng ở trên luôn bắt draw solid đầu tiên của frame (lớp
+        // translucent vẽ sau) nên chưa lần nào bắt trúng nước đang lỗi.
+        static int budgetRotTransDump = 120;
+        static uint64_t rotTransFrame = UINT64_MAX;
+        if (!allow && budgetRotTransDump > 0 && c.frameSeq % 180 == 0 &&
+            rotTransFrame != c.frameSeq && c.state.IsEnabled(0x0BE2)) {
+            bool terrain = false;
+            for (auto& b : pr.uniformBlocks)
+                if (b.name == "ChunkSection") { terrain = true; break; }
+            if (terrain) {
+                allow = true;
+                --budgetRotTransDump;
+                rotTransFrame = c.frameSeq;
+            }
+        }
         if (allow) {
             loggedDraws.insert(key);
             ++perProgDrawLogs[prog];
@@ -5630,6 +5938,54 @@ uniformBound:;
                     }
                 }
             }
+            // vtxbad (fix18): khoảng đỉnh draw này thực sự đọc (min/max index
+            // trên GPU + baseVertex; không-indexed thì [first, first+count)).
+            // Quét sanity ở vòng attr bên dưới — bắt đỉnh huge/NaN gây vệt
+            // kelp (ảnh 3946) mà f0/fN/fM không chạm tới. Sensor cũ gpuchk
+            // (GPU vs CPU shadow) chết từ đầu: Apple backend xoá shadow khi
+            // tạo GPU buffer (gl_buffer.cpp) nên điều kiện không bao giờ đúng.
+            bool isTerrainDump = false;
+            for (auto& b : pr.uniformBlocks)
+                if (b.name == "ChunkSection") { isTerrainDump = true; break; }
+            int64_t scanLo = -1, scanHi = -1;
+            if (isTerrainDump) {
+                if (!indexed) {
+                    scanLo = first;
+                    scanHi = first + std::max<GLsizei>(count, 0) - 1;
+                } else if (eboId &&
+                           (indexType == 0x1403 || indexType == 0x1405)) {
+                    size_t elem = (indexType == 0x1403) ? 2 : 4;
+                    auto bit = c.buffers.find(eboId);
+                    if (bit != c.buffers.end() && bit->second.gpu &&
+                        indexByteOff < bit->second.gpu->length()) {
+                        const uint8_t* ib =
+                            (const uint8_t*)bit->second.gpu->contents() +
+                            indexByteOff;
+                        size_t availI =
+                            bit->second.gpu->length() - indexByteOff;
+                        size_t nIdx = std::min<size_t>(
+                            (size_t)std::max<GLsizei>(count, 0), 250000);
+                        int64_t mn = INT64_MAX, mx = INT64_MIN;
+                        for (size_t k = 0; k < nIdx &&
+                                        (k + 1) * elem <= availI;
+                             ++k) {
+                            int64_t v =
+                                (elem == 2)
+                                    ? (int64_t)(ib[2 * k] | (ib[2 * k + 1] << 8))
+                                    : (int64_t)(ib[4 * k] |
+                                                (ib[4 * k + 1] << 8) |
+                                                (ib[4 * k + 2] << 16) |
+                                                (ib[4 * k + 3] << 24));
+                            mn = std::min(mn, v);
+                            mx = std::max(mx, v);
+                        }
+                        if (mx >= mn && mn != INT64_MAX) {
+                            scanLo = mn + baseVertex;
+                            scanHi = mx + baseVertex;
+                        }
+                    }
+                }
+            }
             // Attributes: tên (tra từ attribLoc), format, binding/rel/stride,
             // buffer + 24 byte đầu đỉnh 0 (đọc từ GPU = sự thật card thấy).
             for (int i = 0; i < 16; ++i) {
@@ -5664,6 +6020,49 @@ uniformBound:;
                         favail = avail - a.relativeOffset;
                     }
                 }
+                // gpuchk (fix17): GPU contents (main slot + từng pool slot) so
+                // với CPU shadow tại đỉnh đầu/giữa của draw — bắt flush sót
+                // hoặc slot pool stale (vệt kelp kéo dài = đỉnh GPU ≠ shadow)
+                // mà mọi CPU snapshot trước đây đều không thấy.
+                if (nm == "Position" && bbit != c.buffers.end() &&
+                    !bbit->second.mapped && !bbit->second.data.empty()) {
+                    auto& bo = bbit->second;
+                    size_t vlen = a.stride > 0 ? (size_t)a.stride
+                                               : (size_t)(a.size * 4);
+                    size_t o0 = base + a.relativeOffset;
+                    size_t oM = (midVtxApplied >= 0 && a.stride > 0)
+                                    ? base + a.relativeOffset +
+                                          (size_t)midVtxApplied *
+                                              (size_t)a.stride
+                                    : SIZE_MAX;
+                    auto slotMatch = [&](const metal::IBuffer* g) -> int {
+                        if (!g || g->length() < o0 + vlen ||
+                            o0 + vlen > bo.data.size())
+                            return -1;
+                        const uint8_t* gp = (const uint8_t*)g->contents();
+                        if (!gp) return -1;
+                        if (memcmp(gp + o0, bo.data.data() + o0, vlen) != 0)
+                            return 0;
+                        if (oM != SIZE_MAX) {
+                            if (g->length() < oM + vlen ||
+                                oM + vlen > bo.data.size())
+                                return -1;
+                            if (memcmp(gp + oM, bo.data.data() + oM, vlen) != 0)
+                                return 0;
+                        }
+                        return 1;
+                    };
+                    int mMain = slotMatch(bo.gpu.get());
+                    std::string poolMask;
+                    for (size_t si = 0; si < bo.pool.size(); ++si) {
+                        int mm = slotMatch(bo.pool[si].buf.get());
+                        poolMask += (mm == 1 ? '1' : (mm == 0 ? '0' : '-'));
+                    }
+                    fprintf(stderr,
+                            "[TGLMT]   gpuchk attr buf=%u base=%zu main=%d pool=[%s]\n",
+                            a.buffer, base, mMain, poolMask.c_str());
+                    fflush(stderr);
+                }
                 // Probe geo7: Position FLOAT → decode thực (hex đọc nhầm màu áo
                 // thành "garbage"). f0 = đỉnh 0, fN = đỉnh ĐẦU TIÊN draw lấy
                 // (firstVtxApplied), fM = đỉnh GIỮA draw — soi trực tiếp
@@ -5696,6 +6095,156 @@ uniformBound:;
                     fu(0, "uv0");
                     if (firstVtxApplied >= 0 && a.stride > 0)
                         fu((size_t)firstVtxApplied * (size_t)a.stride, "uvN");
+                }
+                // uv2scan (fix22): UV2 (lightmap coords) chưa từng được
+                // decode — vùng đen dưới mực nước ↔ lightmap mẫu góc tối
+                // (0,0) nếu UV2 trên GPU sai slot/offset. In raw min/max
+                // toàn khoảng draw + cặp đầu (chuẩn MC: byte light 0..255).
+                if (nm == "UV2" && isTerrainDump && fptr && scanLo >= 0 &&
+                    scanHi >= scanLo && a.stride > 0 && a.type == 0x1402 &&
+                    a.size == 2) {
+                    int64_t lo = std::max<int64_t>(scanLo, 0);
+                    int64_t hi = scanHi;
+                    size_t maxVerts = favail / (size_t)a.stride;
+                    if (hi >= (int64_t)maxVerts)
+                        hi = (int64_t)maxVerts - 1;
+                    if (hi - lo > 500000) hi = lo + 499999;
+                    int mn0 = 32767, mx0 = -32768, mn1 = 32767, mx1 = -32768;
+                    int r0 = 0, r1 = 0;
+                    for (int64_t vi = lo; vi <= hi; ++vi) {
+                        const int16_t* sp = (const int16_t*)(fptr +
+                            (size_t)vi * (size_t)a.stride);
+                        if (vi == lo) { r0 = sp[0]; r1 = sp[1]; }
+                        mn0 = std::min(mn0, (int)sp[0]);
+                        mx0 = std::max(mx0, (int)sp[0]);
+                        mn1 = std::min(mn1, (int)sp[1]);
+                        mx1 = std::max(mx1, (int)sp[1]);
+                    }
+                    fprintf(stderr,
+                            "[TGLMT]   uv2scan prog@%u buf=%u range=[%lld,%lld] "
+                            "rawMin=(%d,%d) rawMax=(%d,%d) firstRaw=(%d,%d)\n",
+                            prog, a.buffer, (long long)lo, (long long)hi, mn0,
+                            mn1, mx0, mx1, r0, r1);
+                    fflush(stderr);
+                }
+                // poolchk (fix21): GPU main slot vs từng pool slot tại đỉnh
+                // đầu/giữa của draw — encoder có thể bind pool slot chứa dữ
+                // liệu stale/zero (flush sót khi xoay slot) trong khi main
+                // slot (thứ dump vẫn đọc) lành: khớp mọi triệu chứng (đen +
+                // vệt) mà mọi snapshot CPU đều sạch. Không cần CPU shadow
+                // (vốn rỗng trên Apple) — so GPU với GPU.
+                if ((nm == "Position" || nm == "Color") && isTerrainDump &&
+                    bbit != c.buffers.end() && bbit->second.gpu &&
+                    !bbit->second.pool.empty() && a.stride > 0) {
+                    auto& bo = bbit->second;
+                    size_t vlen = (size_t)a.stride;
+                    size_t o0 = base + a.relativeOffset;
+                    size_t oM = (midVtxApplied >= 0)
+                                    ? o0 + (size_t)midVtxApplied * vlen
+                                    : SIZE_MAX;
+                    const uint8_t* mp =
+                        (const uint8_t*)bo.gpu->contents();
+                    std::string mask;
+                    for (size_t si = 0; si < bo.pool.size(); ++si) {
+                        const metal::IBuffer* g = bo.pool[si].buf.get();
+                        int mm = -1;
+                        if (g && mp && g->length() >= o0 + vlen &&
+                            bo.gpu->length() >= o0 + vlen) {
+                            mm = memcmp(mp + o0, (const uint8_t*)g->contents() + o0,
+                                        vlen) == 0
+                                     ? 1
+                                     : 0;
+                            if (mm == 1 && oM != SIZE_MAX) {
+                                if (g->length() < oM + vlen ||
+                                    bo.gpu->length() < oM + vlen)
+                                    mm = -1;
+                                else
+                                    mm = memcmp(mp + oM,
+                                                (const uint8_t*)g->contents() + oM,
+                                                vlen) == 0
+                                             ? 1
+                                             : 0;
+                            }
+                        }
+                        mask += (mm == 1 ? '1' : (mm == 0 ? '0' : '-'));
+                    }
+                    fprintf(stderr,
+                            "[TGLMT]   poolchk %s buf=%u pool=%zu mask=[%s]\n",
+                            nm.c_str(), a.buffer, bo.pool.size(), mask.c_str());
+                    fflush(stderr);
+                }
+                // vtxbad (fix18): quét mọi đỉnh trong khoảng draw đọc (GPU
+                // contents qua fptr) — huge/NaN là vệt kéo dài trên màn hình.
+                // Tọa độ local section hợp lệ trong cube 0..16; ngưỡng bắt
+                // chỉ nổ (>4096/NaN/Inf) để không báo giả cho geometry lạ.
+                // fix19: kèm colscan — đếm đỉnh Color=(0,0,0,0) trong cùng
+                // khoảng: video fix18 cho thấy frame đen phủ đúng footprint
+                // mặt nước (đen đồng đều, chuyển abrupt) + vệt kelp cùng lúc
+                // ⇒ nghi vertex buffer GPU sai cả Position lẫn Color.
+                if (nm == "Color" && isTerrainDump && fptr && scanLo >= 0 &&
+                    scanHi >= scanLo && a.stride > 0 && a.type == 0x1401 &&
+                    a.size == 4) {
+                    int64_t lo = std::max<int64_t>(scanLo, 0);
+                    int64_t hi = scanHi;
+                    size_t maxVerts = favail / (size_t)a.stride;
+                    if (hi >= (int64_t)maxVerts)
+                        hi = (int64_t)maxVerts - 1;
+                    if (hi - lo > 500000) hi = lo + 499999;
+                    int zeroN = 0;
+                    int64_t firstZero = -1;
+                    for (int64_t vi = lo; vi <= hi; ++vi) {
+                        const uint8_t* cp =
+                            fptr + (size_t)vi * (size_t)a.stride;
+                        if (cp[0] == 0 && cp[1] == 0 && cp[2] == 0 &&
+                            cp[3] == 0) {
+                            if (firstZero < 0) firstZero = vi;
+                            ++zeroN;
+                        }
+                    }
+                    fprintf(stderr,
+                            "[TGLMT]   colscan prog@%u buf=%u range=[%lld,%lld] zero=%d "
+                            "firstZero=%lld\n",
+                            prog, a.buffer, (long long)lo, (long long)hi, zeroN,
+                            (long long)firstZero);
+                    fflush(stderr);
+                }
+                if (nm == "Position" && isTerrainDump && fptr && scanLo >= 0 &&
+                    scanHi >= scanLo && a.stride > 0 && a.type == 0x1406 &&
+                    a.size >= 3) {
+                    int64_t lo = std::max<int64_t>(scanLo, 0);
+                    int64_t hi = scanHi;
+                    size_t maxVerts =
+                        favail / (size_t)a.stride;
+                    if (hi >= (int64_t)maxVerts)
+                        hi = (int64_t)maxVerts - 1;
+                    int badN = 0;
+                    int64_t firstBad = -1;
+                    float fbv[3] = {0, 0, 0};
+                    int64_t rangeN = hi >= lo ? hi - lo + 1 : 0;
+                    if (rangeN > 500000) hi = lo + 499999;
+                    for (int64_t vi = lo; vi <= hi; ++vi) {
+                        const float* fp =
+                            (const float*)(fptr + (size_t)vi * (size_t)a.stride);
+                        bool bad = !std::isfinite(fp[0]) ||
+                                   !std::isfinite(fp[1]) ||
+                                   !std::isfinite(fp[2]) ||
+                                   std::fabs(fp[0]) > 4096.0f ||
+                                   std::fabs(fp[1]) > 4096.0f ||
+                                   std::fabs(fp[2]) > 4096.0f;
+                        if (bad) {
+                            if (firstBad < 0) {
+                                firstBad = vi;
+                                fbv[0] = fp[0]; fbv[1] = fp[1]; fbv[2] = fp[2];
+                            }
+                            ++badN;
+                        }
+                    }
+                    fprintf(stderr,
+                            "[TGLMT]   vtxscan prog@%u buf=%u range=[%lld,%lld] bad=%d "
+                            "firstBad=%lld val=(%g,%g,%g)\n",
+                            prog, a.buffer, (long long)lo, (long long)hi, badN,
+                            (long long)firstBad, fbv[0], fbv[1], fbv[2]);
+                    fflush(stderr);
                 }
                 fprintf(stderr,
                         "[TGLMT]   attr slot%d=%s %dx0x%x%s bind=%u rel=%zu stride=%d "
@@ -5750,6 +6299,30 @@ uniformBound:;
                         b.name.c_str(), b.binding, vsSlot, fsSlot, bit->second.buffer, off,
                         have, b.minSize, F(0), F(5),
                         F(10), F(15), F(0), F(1), F(2), F(3), full.c_str());
+                // gpuchk (fix17): UBO GPU contents vs CPU shadow (chỉ khi
+                // không-mapped; mapped thì shadow không phải nguồn thật).
+                if (t != c.buffers.end() && !t->second.mapped &&
+                    t->second.gpu && !t->second.data.empty()) {
+                    size_t shadowAvail =
+                        t->second.data.size() > off
+                            ? t->second.data.size() - off
+                            : (size_t)0;
+                    size_t cmpLen =
+                        std::min({have, (size_t)b.minSize, shadowAvail});
+                    int mm = -1;
+                    if (cmpLen > 0 &&
+                        t->second.gpu->length() >= off + cmpLen) {
+                        const uint8_t* gp =
+                            (const uint8_t*)t->second.gpu->contents() + off;
+                        mm = memcmp(gp, t->second.data.data() + off, cmpLen) == 0
+                                 ? 1
+                                 : 0;
+                    }
+                    fprintf(stderr,
+                            "[TGLMT]   gpuchk ubo %s buf=%u off=%zu cmp=%zu match=%d\n",
+                            b.name.c_str(), bit->second.buffer, off, cmpLen, mm);
+                    fflush(stderr);
+                }
             }
             // Texture theo sampler (unit, id, WxH, format, gpu?, pixel đầu).
             auto dumpSamp = [&](const std::string& name, bool isVS) {

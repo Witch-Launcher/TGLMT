@@ -1043,10 +1043,16 @@ static void MarkInvalidate(Context& c, GLuint fboId, GLenum attachment) {
     if (!fboId) return; // default FB (swapchain): không đánh dấu (target khác nhau mỗi frame)
     auto fit = c.fbos.find(fboId);
     if (fit == c.fbos.end()) return;
-    auto mark = [&](GLuint texId) {
+    auto mark = [&](GLuint texId, GLint level = 0) {
         if (!texId) return;
         auto tit = c.textures.find(texId);
-        if (tit != c.textures.end()) tit->second.contentUndefined = true;
+        if (tit != c.textures.end())
+            tit->second.contentUndefinedMask |=
+                level >= 32 ? 0xFFFFFFFFu : (1u << (uint32_t)(level < 0 ? 0 : level));
+    };
+    auto lvlOf = [&](GLenum attachment) -> GLint {
+        auto lit = fit->second.colorLevel.find(attachment);
+        return lit != fit->second.colorLevel.end() ? lit->second : 0;
     };
     if (attachment == 0x8CE0 /*COLOR_ATTACHMENT0*/ || attachment == 0x8CE1 ||
         attachment == 0x8CE2 || attachment == 0x8CE3 || attachment == 0x8CE4 ||
@@ -1056,22 +1062,22 @@ static void MarkInvalidate(Context& c, GLuint fboId, GLenum attachment) {
         // 0x8CE0 làm key.
         GLuint idx = attachment - 0x8CE0;
         auto ait = fit->second.colorTex.find(idx);
-        if (ait != fit->second.colorTex.end()) mark(ait->second);
+        if (ait != fit->second.colorTex.end()) mark(ait->second, lvlOf(attachment));
     } else if (attachment == 0x8D00 /*DEPTH_ATTACHMENT*/) {
-        mark(fit->second.depthTex);
+        mark(fit->second.depthTex, fit->second.depthLevel);
     } else if (attachment == 0x8D20 /*STENCIL_ATTACHMENT*/) {
-        mark(fit->second.stencilTex);
-        mark(fit->second.depthStencilTex);
+        mark(fit->second.stencilTex, fit->second.stencilLevel);
+        mark(fit->second.depthStencilTex, fit->second.depthStencilLevel);
     } else if (attachment == 0x821A /*DEPTH_STENCIL_ATTACHMENT*/) {
-        mark(fit->second.depthStencilTex);
-        mark(fit->second.depthTex);
+        mark(fit->second.depthStencilTex, fit->second.depthStencilLevel);
+        mark(fit->second.depthTex, fit->second.depthLevel);
     } else if (attachment == GL_DEPTH) { // 0x1801 (registry; 0x1902 là DEPTH_COMPONENT)
-        mark(fit->second.depthTex);
+        mark(fit->second.depthTex, fit->second.depthLevel);
     } else if (attachment == GL_STENCIL) { // 0x1802 (registry; 0x1903 là RED)
-        mark(fit->second.stencilTex);
-        mark(fit->second.depthStencilTex);
+        mark(fit->second.stencilTex, fit->second.stencilLevel);
+        mark(fit->second.depthStencilTex, fit->second.depthStencilLevel);
     } else if (attachment == GL_COLOR) { // 0x1800 (registry; 0x84F9 là DEPTH_STENCIL_ATTACHMENT)
-        for (auto& [k, v] : fit->second.colorTex) mark(v);
+        for (auto& [k, v] : fit->second.colorTex) mark(v, lvlOf(0x8CE0 + (GLenum)k));
     }
 }
 void glInvalidateFramebuffer(GLenum t, GLsizei n, const GLenum* a) {

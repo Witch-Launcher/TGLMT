@@ -307,6 +307,12 @@ void Context::FlushPendingCompute(bool wait) {
             if (tit != textures.end()) tit->second.lastReadGen = gen;
         }
     }
+    // Compute ghi SSBO/atomic/image-buffer: bump contentGen để cache theo gen
+    // (expanded/index-rewrite/TexBuffer) không dùng lại dữ liệu trước compute.
+    for (GLuint bufId : computeWriteBuffers) {
+        auto bit = buffers.find(bufId);
+        if (bit != buffers.end()) ++bit->second.contentGen;
+    }
     pendingPoolStamps.clear();
     pendingTextureStamps.clear();
     pendingComputeUsedBuffers.clear();
@@ -488,7 +494,12 @@ void Context::EndPendingEncoderOnly() {
     // stamps/used cố ý KHÔNG xoá ở đây — xem chú thích đầu hàm.
 }
 void Context::FlushPendingEncoder() {
+    const uint64_t committedBefore =
+        cbCommitted ? cbCommitted->load(std::memory_order_relaxed) : 0;
+    const uint64_t batchCommitsBefore = device ? device->clearBatchCommits() : 0;
     EndPendingEncoderOnly();
+    const uint64_t committedAfterEnd =
+        cbCommitted ? cbCommitted->load(std::memory_order_relaxed) : 0;
     // Commit batch CB (nếu có): FinishCB tăng cbCommitted rồi bắn observer →
     // stamps/used được đóng dấu gen thật + xoá trong RestampPendingAtBatchCommit.
     // Kể cả khi không có pendingEncoder vừa rồi (đã EndOnly ở lần trước) batch
@@ -496,13 +507,23 @@ void Context::FlushPendingEncoder() {
     if (device) device->flushClearBatch();
     // Fallback khi observer không bắn: Null backend (flushClearBatch no-op,
     // encoder là mock), batch rỗng (stamps thuộc own-CB encoder đã commit ở
-    // EndOnly, hoặc không encoder nào tạo batch). Đóng dấu bằng gen hiện tại
-    // + xoá list như semantics cũ để không rò sang frame sau. Khi observer đã
-    // bắn thì cả 4 list đã rỗng → nhánh này bỏ qua (đóng dấu đúng 1 lần).
+    // EndOnly, hoặc không encoder nào tạo batch). R3: CHỈ đóng dấu+xoá khi có
+    // commit THẬT trong lần flush này (batch commit, hoặc EndOnly đã commit
+    // own-CB → counter đổi). Nếu flushClearBatch bị chặn (encoder ngoài giữ
+    // batch đang mở) mà vẫn đóng dấu gen hiện tại + xoá list thì stamp nhỏ
+    // hơn gen thật của batch sắp commit và không ai sửa lại → guard tái dùng
+    // tưởng slot đã xong sớm. Trường hợp đó GIỮ nguyên pending lists cho
+    // observer của lượt commit thật kế tiếp.
     if (!pendingPoolStamps.empty() || !pendingTextureStamps.empty() ||
         !pendingRingRefs.empty() ||
-        !pendingUsedBuffers.empty() || !pendingUsedTextures.empty())
-        RestampPendingAtBatchCommit();
+        !pendingUsedBuffers.empty() || !pendingUsedTextures.empty()) {
+        const bool batchCommitted =
+            device && device->clearBatchCommits() != batchCommitsBefore;
+        const bool ownCommitted = committedAfterEnd != committedBefore;
+        if (!cbCommitted || !device || device->isNull() || batchCommitted ||
+            ownCommitted)
+            RestampPendingAtBatchCommit();
+    }
     // uniformCache giữ trong cùng frame (bytes so sánh vẫn đúng sau flush).
     // Ring buffers giữ sống (triple-buffer, xoay theo frame chứ không theo flush
     // để GPU async vẫn đọc an toàn). Cursor không reset ở đây. Cache bị

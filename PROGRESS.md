@@ -360,6 +360,242 @@ Cả hai do subagent soi cấu trúc phát hiện + test pixel tái hiện đún
 
 ---
 
+## Session 2026-12-15 (phiên 20) — fix10 vẫn chớp (kể cả Vanilla): sửa đợt gen-stamp R3/R4 + contentGen cho Clear/persistent-map; IPA fix11
+
+- User báo fix10 vẫn lỗi (ảnh `IMG_3829/3830/3831`: nhìn xuống bờ, mặt nước flip nhạt↔xanh đậm theo vùng chữ nhật từng giây; log `latestlog.txt` + log Vanilla `latestlog 2.txt` — Vanilla không Sodium/Iris cũng bị). F3 trên máy thật đúng: `DuyAnh662, Za_d626, Apple GPU A11, Metal 4, iOS 16.7.16` / `OpenGL 4.6 TLGMT, build 152.793c1f4+dirty`.
+- Đối chứng Mac (`OTHER_GPU`): cùng góc nhìn với GL thật (world bờ tuyết, `/tp 0 90 0 0 55`), TGLMT trước fix lệch đúng 1 mặt khối nước ở giữa (nhạt, GL thật xanh đậm; diff tập trung 20.7%/10.2% ở 2 ô giữa) — sau fix11 mặt này xanh đậm khớp GL thật. Burst tĩnh 60 frame trên Mac không flip (Managed+Intel che race kiểu Shared/A11 như user nhận xét) ⇒ phán quyết cuối vẫn chờ `A11_DEVICE`.
+- Fix đợt này (test `test_stale_gen_apple` mới, ca A–D FAIL trước → PASS sau; ca F khoá hành vi R4):
+  - **R3a** slot pool xoay trong `FlushBufferStaging` đóng dấu dự đoán nhưng không vào `pendingPoolStamps` → không restamp được gen thật (`src/gl/gl_buffer.cpp:308`).
+  - **R3b** fallback restamp trong `FlushPendingEncoder` đóng dấu gen hiện tại + xoá list kể cả khi batch chưa commit được (stamp nhỏ hơn gen thật, không ai sửa lại) — nay chỉ đóng dấu khi batch/own-CB thật sự commit trong lượt flush, ngược lại giữ pending cho observer (`src/core/Context.cpp` FlushPendingEncoder).
+  - **R3c** `NoteRingRef` thiếu ở ring bind drawIndex/bufferSizes (`src/gl/gl_apple_draw.cpp:4233` + bản bufferSizes).
+  - **contentGen**: `glClearBufferData`/`glClearNamedBufferData` và `glFlushMappedBufferRange` (persistent-map) không tăng gen → cache theo gen (expanded/index-rewrite/TexBuffer) dùng lại dữ liệu cũ (`src/gl/gl_buffer.cpp` ClearBufferData/Named + FlushMappedRangeImpl); compute ghi SSBO cũng bump khi flush (`src/core/Context.cpp` FlushPendingCompute).
+  - **R4** `contentUndefined` toàn cục → mặt nạ theo level (`include/tglmt/Context.h:188`, setter `gl_texture.cpp` InvalidateTex + `gl_framebuffer.cpp` MarkInvalidate theo level của slot, consumer `src/gl/gl_apple_draw.cpp:3135` theo `colLevels[s]`/`curDepthLevel`): invalidate level 1 không còn DontCare hoá level 0 trên TBDR.
+- Kiểm chứng: `test_stale_gen_apple` PASS; 15 test liên quan (hazard, water_holes, atlas_animate, pool_stamp, ring_guard/rebind, compute_stamp, texbuffer_unmap, water_translucent, deferred_clear, legacy150_tint, sodium_chunk, f3_strings, core_registry) PASS (`OTHER_GPU`). MC harness Mac với dylib mới: tới in-world, mặt khối giữa khớp GL thật.
+- Artifact: dylib iOS `4e6d7a3e…` → IPA **`Witch-0.0.6-ios-tglmt-fix11.ipa`** (759 entries, testzip sạch) ở artifacts launcher. **Chưa nhãn `A11_DEVICE`** — chờ user cài fix11 nhìn xuống bờ + xuống nước, gửi log/ảnh nếu còn flip (khi đó cần diag mới tại đúng đoạn flip; ứng viên còn lại: sampler-array bind lặp phần tử — không thuộc đường này).
+
+### Bước tiếp
+1. User cài fix11: đứng yên nhìn xuống mặt nước ở bờ (giống `IMG_3829–3831`) vài chục giây + xuống dưới nước nhìn kelp; chụp/gửi log nếu còn flip.
+2. Nếu hết: chốt `A11_DEVICE` cho nước vanilla; nếu còn: đọc ubodump ChunkSection cùng frame flip trong log mới để khoanh tiếp.
+
+---
+
+## Session 2026-12-15 (phiên 21) — fix11 vẫn chớp (kể cả Vanilla): thêm diag bắt flip, IPA fix12-diag
+
+- User xác nhận fix11 vẫn lỗi cũ (ảnh `IMG_3833/3836`, log Vanilla frame=3000). Đối chứng Mac (`OTHER_GPU`): burst tĩnh kể cả FIF=256 không tái hiện flip; macOS cấm Shared texture nên race kiểu iOS không dựng được trên Mac. Các ứng viên đã sửa ở fix10/fix11 đều là lỗ hổng có thật nhưng không phải (hoặc không phải duy nhất) nguyên nhân còn lại.
+- Đợt này KHÔNG sửa hành vi — thêm diag có chủ đích để lần chạy sau phân biệt khâu lệch: (1) `ubodump` nay dump cả block ChunkSection (vài draw đầu/frame, thêm `org=(x,y,z)` origin ivec3 đầu block) — trước đây budget chỉ có Fog/Globals nên ChunkSection không bao giờ được dump; (2) dòng `sampnew` mỗi khi tạo sampler MỚI cho texture nhiều level, kèm `lodMin/lodMax/noMip/minFilter/gpuLv/texLv/frame` (`src/gl/gl_apple_draw.cpp` SamplerForUnit + uploadBlock diag). Nếu origin flip sai ở camera tĩnh → UBO path; nếu origin ổn định mà sampler mới xuất hiện với lod lạ → sampler/LOD path; cả hai ổn định → atlas content/đường khác.
+- Artifact: IPA **`Witch-0.0.6-ios-tglmt-fix12.ipa`** (dylib `582fe428…`, 759 entries, testzip sạch) ở artifacts launcher. Chờ user: Vanilla (tắt Sodium/Iris), đứng yên nhìn xuống mặt nước ở bờ ~60 giây, chụp ảnh lúc flip + ghi giờ máy, gửi `latestlog.txt` mới. **Chưa nhãn `A11_DEVICE`** cho bất kỳ fix nào của đợt nước.
+- Câu hỏi kèm theo cho user: giá trị Video Settings → Mipmaps đang để bao nhiêu (atlas 1 hay nhiều level liên quan trực tiếp tới LOD).
+
+### Bước tiếp
+1. Nhận log fix12: đối chiếu `org=` của ChunkSection theo frame + các dòng `sampnew` quanh thời điểm flip → khoanh khâu lệch, viết test FAIL→PASS tương ứng rồi mới sửa hành vi.
+2. Nếu cả hai ổn định: chuyển sang readback hash atlas theo mip level (diag đợt 2).
+
+---
+
+## Session 2026-12-17 (phiên 35) — Tìm ra gốc lỗi nước/kelp biến mất trên A11: CPU upload Shared (replaceRegion) chạy trước CB promote mip-chain đang bay; tái hiện FAIL→PASS trên macOS
+
+- Log/video fix24 cho thấy 8 cặp frame texture 16×16 `fmt=0x8058 gpu=1 lv=2 gpunz=0/256` (frame1/frame2 đều `gpunz=0`, `px0=none+gpu00000000`), sampler `CurrentSprite` min=0x2702 (mipmap) — đúng atlas animation của **Minecraft 1.21.11** (không phải 26.1.2). Đã tải `client.jar` 1.21.11, trích shader `animate_sprite*.vsh/fsh`, `animation_sprite.glsl`; đọc `ilk.java:229` `createAnimationState`: `createTexture(..., byMipLevel.length + 1)` ⇒ frame texture `lv=2` (level0 có data qua `glTexSubImage2D`, level1 NULL cấp qua `PromoteGpuMipChain`).
+- **Gốc lỗi**: `PromoteGpuMipChain` (`src/gl/gl_texture.cpp:691`) tạo texture 2 level mới rồi `blitCopy` cũ→mới (`AppleMetalBridge::blitTex`/`blitCopySlices`) commit CB async **không wait**. Sau đó `glTexSubImage2D` level0 stage; lúc flush, nhánh **Shared storage (iOS/A11)** của `uploadTexBytes` ghi thẳng CPU `replaceRegion` — không xếp hàng trên MTLCommandQueue. CB promote blit thực thi sau, copy level0 cũ (zero) đè lên dữ liệu vừa upload ⇒ toàn bộ frame texture zero ⇒ `animate_sprite_blit` ghi alpha 0 vào atlas vùng water/kelp ⇒ nước/kelp biến mất. Trên macOS đường Managed đi qua staging buffer + blit trên cùng serial queue nên đúng thứ tự ⇒ Mac PASS.
+- **Sửa** (`src/metal/AppleMetalBridge.mm`):
+  - `AppleTexture` thêm `noteGpuWrite(id<MTLCommandBuffer>)` / `waitPendingGpuWrite()` (giữ CB ghi GPU gần nhất trên wrapper; wait chỉ khi CB chưa completed).
+  - `blitTex` nhận `AppleTexture* dstOwner` (mặc định nullptr); sau commit gọi `dstOwner->noteGpuWrite(cb)`. `blitCopy` truyền `b`; `blitFromTarget` (resolve→dst) truyền `b`; `blitCopySlices` gọi `b->noteGpuWrite(cb)`.
+  - `uploadTexBytes` nhận `AppleTexture* owner = nullptr`; nhánh Shared sau `if (flushedClr) wait` gọi `if (owner) owner->waitPendingGpuWrite()` trước `replaceRegion` (chờ đúng CB promote/blit đã ghi vào texture đó, không chặn toàn queue). Các call site truyền `a` (owner) / `t.get()`.
+  - Thêm hook test `TGLMT_APPLE_STORAGE_SHARED=1` trong `DefaultTextureStorage()` để ép Shared storage trên macOS (đã kiểm chứng Metal Intel hỗ trợ Shared texture) — tái hiện đúng đường iOS.
+- **Test mới** `tests/integration/test_mc12111_atlas_anim_apple.cpp`: dựng lại chuỗi 1.21.11 (strip 16×64 frame0 đỏ/frame1 lục/frame2 lam/frame3 trắng; frame texture 16×16 `lv=2` với level0 NULL + level1 NULL kích hoạt Promote, `glPixelStorei` ROW_LENGTH=16/SKIP_PIXELS=fx*16/SKIP_ROWS=fy*16; atlas 64×64; sampler mipmap; UBO 144B `SpriteAnimationInfo`; shader blit/interpolate). Thêm backlog 600 `glBlitFramebuffer` 1024×1024 vào 2 target (cùng queue, chưa chờ) trước khi tạo frame texture để đảm bảo CB promote blit chạy sau CPU upload.
+- **Bằng chứng FAIL→PASS** (build-mac-tglmt Release, `TGLMT_APPLE_METAL=ON`, `OTHER_GPU` Mac Intel UHD 630):
+  - Mô phỏng code cũ (bỏ wait): `test_mc12111_atlas_anim_apple` **FAIL** — `[blit] atlas=(0,0,0,0) frameTex gpunz=0/256`, `[preflush] gpunz=0/256`, `[frame2] gpunz=0/256`, `[interp] atlas=(0,0,0,0)`, `[atlas-probe] gpunz=0/4096` (khớp log A11 `gpunz=0/256`).
+  - Với fix: **PASS** — `[blit] atlas=(0,255,0,255) frameTex gpunz=256/256 px0=(0,255,0,255)`, `[preflush] gpunz=256/256`, `[frame2] gpunz=256/256`, `[interp] atlas=(0,255,0,255)`, `[atlas-probe] gpunz=4096/4096`.
+  - Regression liên quan (Mac): `test_atlas_animate_mip_apple`, `test_atlas_hazard_apple`, `test_mc_mipmap_views_apple`, `test_mc_texupload_apple`, `test_stale_gen_apple` **PASS** (6/6 gồm test mới).
+- **Artifact fix26** (gồm fix25 + fix promote-race): iOS Release arm64 minos 16.0 sdk 26.2, 2307 symbol `gl*`, dylib sha256 `e4f0d489…` (10.318.752 byte) → IPA **`Witch-0.0.6-ios-tglmt-fix26.ipa`** (302.771.579 byte, 759 entries, `unzip -tq` sạch, không `.DS_Store`, entry `Frameworks/libtglmt.dylib` đúng sha256, mode 755) tại `Angel-Aura-Amethyst-iOS/Angel-Aura-Amethyst-iOS/artifacts/`; đã thay bản trong `Payload/Witch.app/Frameworks/libtglmt.dylib`.
+- **NOT_VERIFIED**: fix mới chỉ chứng minh trên Mac (Shared-hook) + code path iOS; **chưa chạy trên A11 thật**. Cần user cài fix26, test vùng nước/kelp ~30–60s, quay video ngắn + gửi log nếu còn lỗi (chú ý fix25 làm chậm khi DiagOn).
+
+### Bước tiếp
+1. Chờ kết quả fix26 trên A11: hết mất nước/kelp ⇒ xác nhận root cause + nhãn `A11_DEVICE`; còn ⇒ đọc tiếp (mip filter 2 level, sampler swizzle, hoặc kết quả fix25 pipeline cache).
+2. Commit toàn bộ (phiên 19–35) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 34) — Đọc video/log fix24: đen/chớp VẪN CÒN khi tắt texprobe ⇒ texprobe vô tội; fix25 thí nghiệm tắt pipeline cache
+
+- Video fix24 (48.7s; user teleport tới (579.5,104,-578.5), quay từ trên cao): đảo/terrain **đen kéo dài** mọi frame mẫu + vệt kelp ở ~10s, không thấy frame nước. Log (39,333 dòng, texprobe=0 đúng thiết kế): vtxscan/colscan sạch. ⇒ **Loại trừ texprobe** (cùng lớp lỗi fix15 nhưng không phải phần còn lại).
+- Đọc code đối chiếu: `EndPendingEncoderOnly` reset shadow khá đầy đủ (chỉ sót `pendingPolyOffValid` — không gây đen); PipelineKey/identity (serial thật) đầy đủ field so với PipelineOpts.
+- Fix25 (thí nghiệm, DiagOn): bỏ qua `pipeCache` — tạo pipeline mới mỗi draw. FPS sẽ tụt mạnh (PSO compile mỗi draw) nhưng đủ để quan sát 30–60s. Hết chớp ⇒ cache key/identity sai; còn ⇒ loại trừ cache, chuyển sang texture/sampler bind hoặc FS.
+- Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix25.ipa`** (dylib `7266cdf6…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix25 ~30–60s (chấp nhận chậm): quay video ngắn, báo chớp/đen còn hay hết.
+
+### Bước tiếp
+1. Theo kết quả fix25: hết ⇒ mổ PipelineKey/identity tìm field thiếu; còn ⇒ thí nghiệm tắt texture/sampler binding reuse hoặc đào FS của translucent.
+2. Commit toàn bộ (phiên 19–34) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 33) — Đọc video/log fix23: chớp VẪN CÒN khi bỏ ring-copy ⇒ ring path vô tội; fix24 thí nghiệm tắt texprobe (flush+wait giữa frame)
+
+- Video fix23 (35s): nước ↔ khô/đen xen kẽ rõ (f0001 nước → f0011–31 khô → f0041 nước → f0051–61 khô) ⇒ **loại trừ đường RingUpload/memo UBO**. Log fix23 (35,938 dòng): vtxscan/colscan/uv2scan 29 dòng đều sạch, texprobe 42 lành, counters bình thường.
+- Đọc lại encoder: mọi lớp dữ liệu/state đã được đo sạch ở các vòng trước. Điểm bất thường còn sót duy nhất trong luồng render: `texprobe` gọi `FlushPendingEncoder+CommitAndWait` **giữa chuỗi draw** mỗi 120 frame — cùng lớp lỗi đã gây họa ở fix15 (khi đặt sau encode làm nước tàng hình), nay đặt trước encoder nhưng vẫn cắt đôi chuỗi encoder và có thể làm lệch các gen-stamp dự đoán (`cbCommitted+1`) cho ring/pool ⇒ các draw sau probe dùng region cũ ⇒ đen/vệt theo từng đợt.
+- Fix24 (thí nghiệm, chỉ đổi đúng 1 biến so với fix23): `texProbeBudget = 0` (tắt hẳn texprobe; EXP23 direct-bind giữ nguyên vì đã chứng minh vô tội). Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix24.ipa`** (dylib `14d9df57…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix24 ~60s nhìn mặt nước (video ngắn): hết chớp ⇒ texprobe là thủ phạm, fix thật = bỏ hẳn (hoặc dời probe ra SwapBuffers); còn chớp ⇒ thí nghiệm kế: tắt pipeline-cache reuse.
+
+### Bước tiếp
+1. Theo kết quả fix24: hết ⇒ gỡ texprobe khỏi đường nóng, đóng vụ flicker gốc có thể còn một phần cuối; còn ⇒ fix25 tắt pipeCache.
+2. Commit toàn bộ (phiên 19–33) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 32) — Đọc log/video fix22: uv2scan không nhất quán theo buffer nhưng encbind sạch (và cháy budget trong 1 frame); mọi lớp dữ liệu đã sạch — fix23 thí nghiệm loại ring-copy UBO
+
+- Video fix22 (65s): hồ đen kéo dài các frame mẫu. Log (22,736 dòng): `uv2scan` 11 dòng — pattern theo buffer không nhất quán (solid (0,240) hợp lệ = blocklight 0/sky 240; translucent vài buffer toàn 0, buffer khác (48,240)/(112,0)) — có thể là dữ liệu gốc theo section, chưa kết luận được. `encbind#` 200 dòng nhưng **cháy hết budget trong frame 1440** (thiếu per-frame guard; mọi slot cùng frame đều in) — các giá trị đều sane, không lệch dump. colscan/vtxscan sạch; terrain dump 11 (239 solid ×5, 271 translucent ×5, 133 ×1).
+- Kết luận trung gian: CPU state, GPU vertex/color contents, UV2 (ở mức raw), resolved bind, Fog/Globals binds — **đều đã được đo và không thấy sai**. Chuyển sang thí nghiệm phân biệt thay vì thêm probe:
+- Fix23 (thí nghiệm, chỉ khi `DiagOn`): UBO bind **trực tiếp app buffer**, bỏ qua RingUpload copy + memo (đường copy có memcmp/guard nhưng vẫn là lớp chưa kiểm chứng đầu-cuối). Nếu chớp hết ⇒ ring path là thủ phạm; nếu còn ⇒ loại trừ ring, thí nghiệm kế tiếp: tắt pipeline cache / texprobe. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix23.ipa`** (dylib `1ae5180e…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix23 nhìn mặt nước ~60s (video ngắn như fix18): **chớp còn hay hết** là tín hiệu chính của vòng này, không cần đọc log sâu.
+
+### Bước tiếp
+1. Theo kết quả fix23: hết chớp ⇒ sửa đường ring upload/memo thật (đọc kỹ RingUpload/RingSlotStillOurs); còn chớp ⇒ fix24 tắt pipeline-cache reuse (hoặc texprobe) làm thí nghiệm kế.
+2. Commit toàn bộ (phiên 19–32) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 31) — Đọc log/video fix21: poolchk im lặng vì buffer section không dùng pool; 6 dump translucent lành mọi mặt — fix22 thêm uv2scan + encbind tại điểm bind thật
+
+- Video fix21 (154s; user teleport tới ocean): đen kéo dài + vệt kelp ở ~120s. Log (22,279 dòng): dump xoay vòng bắt được prog@271 translucent ×6 — **lành mọi mặt** (đỉnh local đúng, Color (63,118,228,255), ChunkSection/Fog/lightmap sampler đúng). `poolchk`=0 dòng vì buffer section không có pool slot nào (pool chỉ dùng cho buffer bị ghi lại khi in-flight; section buffer tĩnh) ⇒ giả thuyết pool-slot **bị loại**.
+- Đọc code encoder: vertex bind đồng bộ trong cùng `AppleDrawGL` (`enc->setVertexBuffer(bit->second.gpu.get(), bindMap[bi].off, bi)` tại `src/gl/gl_apple_draw.cpp:3631`) — không defer qua frame; UBO đi qua RingUpload copy (memo-hit có memcmp guard). Stride expansion không áp dụng (stride 32 bội 4).
+- Lớp chưa từng được kiểm chứng: **giá trị UV2 (lightmap coords)** — dump không decode; nếu encoder map UV2 sai slot/offset, lightmap mẫu góc tối (0,0) → đen dưới mực nước mà Position/Color vẫn sạch. Và resolved buffer tại điểm bind thật so với state dump đọc.
+- Fix22 (diag): (1) `uv2scan` trong dump terrain: raw min/max + cặp đầu toàn khoảng draw; (2) `encbind#` tại điểm setVertexBuffer thật (mỗi 180 frame, terrain): in slot/buf/off/gpu ptr/len/float3 đầu/contentGen để đối chiếu với dump cùng draw. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix22.ipa`** (dylib `fdaff37c…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix22 nhìn mặt nước tới khi đen lặp lại, gửi log (video tuỳ chọn): `uv2scan` raw ngoài dải light hợp lệ hoặc `encbind` lệch dump ⇒ khoanh đúng; cả hai sạch ⇒ đào FS/pipeline state (blend/depth/sampler slot phía encoder).
+
+### Bước tiếp
+1. Nhận log fix22: triage `uv2scan`/`encbind`.
+2. Commit toàn bộ (phiên 19–31) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 30) — Đọc log/video fix20: 17 dump xoay vòng đều sạch (toàn solid + 1 translucent lành mọi mặt); nghi phạm hẹp còn pool-slot phía encoder — fix21 thêm poolchk + dump xoay vòng translucent
+
+- Video fix20 (60.5s, bay qua crater): vùng hồ **đen kéo dài** hầu hết thời gian mẫu. Log fix20 (40,453 dòng): dump xoay vòng hoạt động — 17 terrain dump (prog@285 solid ×15, prog@219 ×1, prog@124 translucent ×1), **vtxscan/colscan đều sạch**. Dump translucent prog@124 lành mọi mặt: đỉnh local y=14.888 (mặt nước), Color bytes (63,118,228,255), ChunkSection/Fog/sampler đúng — ngay cả khi trạng thái đen chiếm phần lớn video. ⇒ CPU-state + main-slot GPU contents được **loại trừ toàn diện**; phần còn lại nằm ở thứ dump không đọc: **pool slot mà encoder thực sự bind** (dump đọc main slot `gpu->contents()`), hoặc FS/pipeline phía encoder.
+- Giả thuyết khớp mọi triệu chứng: khi encoder xoay sang pool slot cho vertex buffer, slot đó chứa dữ liệu cũ/zero/chưa flush của generation trước (dump đọc main slot nên sạch) → Position sai (vệt), Color=0 (đen), chỉ xảy ra lẻ tẻ theo nhịp xoay slot. `bufRot` counters ~3.5/frame.
+- Fix21 (diag): (1) `poolchk` trong dump terrain: so GPU main slot với từng pool slot tại đỉnh đầu/giữa cho Position+Color, in mask (`1`=khớp, `0`=lệch, `-`=thiếu); (2) dump xoay vòng riêng cho terrain **translucent** (blend bật) mỗi 180 frame, budget 120 — dump xoay vòng cũ luôn bắt solid đầu frame. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix21.ipa`** (dylib `58e08697…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix21 đứng nhìn mặt nước tới khi đen/chớp lặp lại (~60–90s), gửi log (video không bắt buộc lần này): `poolchk mask` chứa `0` ⇒ bắt trúng pool stale → sửa đường flush/rotation; mask toàn `1` ⇒ đào tiếp binding offset/slot mà encoder dùng hoặc FS.
+
+### Bước tiếp
+1. Nhận log fix21: triage `poolchk`.
+2. Commit toàn bộ (phiên 19–30) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 29) — Đọc log/video fix19: ubochg chỉ drift bình thường; colscan/vtxscan vẫn 3 dump sạch vì dedup key — fix20 dump terrain xoay vòng mỗi 180 frame
+
+- Video fix19 (31.9s, góc nhìn khác: đứng cạnh crater cát nhìn xuống hồ) các frame mẫu đều ở trạng thái tối vùng giữa — ít thông tin chuyển đổi hơn video fix18; giữ kết luận từ video fix18 (đen phủ footprint nước, abrupt).
+- Log fix19 (37,192 dòng, frame tới 5048): `colscan` 3 dòng + `vtxscan` 3 dòng, **đều sạch** (zero=0/bad=0, prog@158/126/249) — lại chỉ 3 terrain dump như mọi đợt: dedup theo `(prog,vao,tex0)` khóa cứng số dump terrain (mọi section draw dùng chung VAO + atlas tex) nên force theo-key không bao giờ trúng draw lỗi. `ubochg#` 292 dòng: Fog chỉ drift màu trời theo thời gian ngày (bình thường), Globals ổn định một mẫu byte lạ không tương quan frame đen.
+- Fix20 (diag): thêm dump terrain **xoay vòng theo thời gian** — mỗi 180 frame dump 1 terrain draw đầu tiên gặp (bỏ qua dedup key), budget 120 lần (~21,600 frame). Kèm theo đó `vtxscan`/`colscan`/dump đầy đủ sẽ phủ đều thời gian và có cơ hội bắt trúng draw hỏng (đỉnh huge / Color=0 / UBO bất thường) để đối chiếu với khoảnh khắc đen trong video. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix20.ipa`** (dylib `5e446ba8…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user quay video như đợt fix18 (đứng trên bờ nhìn thẳng xuống mặt nước, ~30s) bằng fix20: mình đối chiếu frame đen với dump xoay vòng cùng frame để chốt đường dữ liệu sai.
+
+### Bước tiếp
+1. Nhận video+log fix20: tìm dump có `vtxscan bad>0`/`colscan zero>0`/attr hex lạ → fix đường flush/pool/bind tương ứng; nếu mọi dump xoay vòng đều sạch ⇒ lỗi nằm ở khâu encoder bind (offset/slot) hoặc FS, đào tiếp từ dump sạch đó.
+2. Commit toàn bộ (phiên 19–29) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 28) — Xem video `RPReplay_Final1797354747.mp4` (26.7s) + log fix18: frame đen phủ đúng footprint mặt nước (chuyển abrupt), entity vẫn sáng, vệt kelp cùng lúc; vtxscan 3 dòng bad=0 chưa bắt trúng draw lỗi — fix19 thêm colscan + ubochg + tăng dump terrain
+
+- Video (trích 53 frame @2fps): 0s nước xanh → 1s **đen kịt toàn bộ phần dưới mực nước** (đáy + kelp đen, entity như rùa/cá vẫn sáng, cát trên mực nước sáng bình thường) → 7.5s nước trở lại; ~10s đen kèm **vệt kelp kéo dài**; ~22.5s nước lại. Chuyển đổi abrupt từng frame, biên đen bám đúng shoreline ⇒ không phải fog/lightmap theo section (sẽ vỡ theo lưới 16-block) mà là **lớp phủ footprint nước vẽ đen** hoặc dữ liệu vertex (Color đen) của draw translucent sai trên GPU.
+- Log fix18 (28,180 dòng, frame 4–3340): `vtxscan` chỉ 3 dòng (prog246/286/241), đều `bad=0` — dump force chưa bắt được draw lỗi; `csbad#`/`fogchg#`=0; texprobe 24 lành. Fog ubodump 6,084 dòng/49 giá trị: toàn sky-blue theo thời gian trong ngày, **không có giá trị đen/underwater** nào ở mẫu — nhưng mẫu chỉ lấy vài bind đầu/frame.
+- Fix19 (diag): (1) `colscan` trong dump terrain — đếm đỉnh Color=(0,0,0,0) trong khoảng draw đọc trên GPU; (2) tăng force-dump terrain 2→6/prog; (3) `ubochg#` trong uploadBlock: in khi 16B đầu của Fog/Globals đổi so với bind trước (kể cả khác frame; `fogchg` cũ chỉ bắt đổi trong frame). Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix19.ipa`** (dylib `f3fe4945…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user quay video lại bằng fix19 cùng góc nhìn (đứng yên trên bờ nhìn xuống mặt nước ~30s là đủ): đọc `colscan zero>0` / `vtxscan bad>0` trùng prog với `ubochg#` để khoanh đúng đường dữ liệu sai.
+
+### Bước tiếp
+1. Nhận video+log fix19: đối chiếu thời điểm đen trong video với frame của `colscan`/`ubochg`/`vtxscan` bất thường → fix đường flush/bind tương ứng.
+2. Commit toàn bộ (phiên 19–28) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 27) — Đọc log fix17 + ảnh 3956–3990: `gpuchk` chết từ đầu (shadow rỗng trên Apple backend); chớp còn nguyên — fix18 đổi sang `vtxbad` quét đỉnh GPU trực tiếp
+
+- Ảnh: 3957 nước xanh đầy (cá nhìn rõ) ↔ 3958/3990 khô tối cùng phút 23:54–23:55 ⇒ chớp gốc còn nguyên sau fix17.
+- Log fix17 (45,181 dòng, frame tới 4332): **`gpuchk` = 0 dòng** — probe này vô hiệu từ khi viết: trên Apple backend, `glBufferData`/`glBufferStorage` xoá CPU shadow (`std::vector<uint8_t>().swap(data)`, `src/gl/gl_buffer.cpp`) nên điều kiện `!data.empty()` không bao giờ đúng với vertex/UBO buffer. (Lỗi thiết kế probe của fix17; gpuchk giữ nguyên trong code nhưng inert.)
+- Dump vẫn bắt được 3 terrain draw (prog@121 solid count=2118, prog@124 count=1824, prog@272 translucent blend=1 count=3270) — mọi thứ phía CPU lành (đỉnh local nhỏ, ChunkSection/Fog/sampler đúng), `csbad#`=0, `fogchg#`=0, texprobe 64 lành.
+- Fix18 (diag): bỏ phụ thuộc shadow — `vtxbad` quét trực tiếp GPU contents của Position trong dump terrain: xác định khoảng đỉnh draw thực sự đọc bằng min/max index trên GPU (+baseVertex) rồi kiểm tra mọi đỉnh (NaN/Inf/|coord|>4096), in `vtxscan … bad=N firstBad=…`. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix18.ipa`** (dylib `016cdc31…`, 759 entries, testzip sạch; đĩa `/Volumes/project` đầy 100% lúc đóng gói lần đầu, đã đóng lại sau khi trống). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix18 cùng protocol (map sườn dốc, đứng yên ~60s, chụp khoảnh khắc vệt/chớp nếu lặp lại): `vtxscan bad>0` ⇒ nội dung vertex GPU sai ⇒ đào flush/pool của vertex buffer; mọi `bad=0` ⇒ geometry lành, lỗi ở binding/offset encoder hoặc FS.
+
+### Bước tiếp
+1. Nhận log fix18: phân nhánh theo `vtxscan`.
+2. Commit toàn bộ (phiên 19–27) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 26) — Đọc log fix16 + ảnh 3941–3946: nước hiện lại (texprobe cũ đúng là thủ phạm tàng hình) nhưng vẫn chớp; csbad=0 fogchg=0; kelp kéo vệt dài — fix17 thêm gpuchk GPU-vs-shadow + dump cutout
+
+- Ảnh cùng góc nhìn top-down (map sườn dốc): 3941 khô/dark, **3942 nước xanh hiện đầy**, 3943 khô lại, 3946 khô + **kelp/seagrass bị kéo thành vệt dài xuyên ra ngoài địa hình** (đỉnh phía GPU sai/huge). Nước trở lại sau khi dời `texprobe` ⇒ **khẳng định**: việc flush+wait đặt sau encode ở fix15 là nguyên nhân nước tàng hình; lỗi chớp gốc vẫn còn (như fix14 trở về trước).
+- Log fix16 (59,185 dòng, frame 4–6249): `csbad#`=0 (không bind ChunkSection toàn 0 nào), `fogchg#`=0 lần nữa, `texprobe#` 74 dòng lành (vị trí mới trước encoder hoạt động, 0 MISS/FAIL). ChunkSection ubodump 17,860 dòng: **toàn prog@281 solid** (17,858) + prog@257 (2), **prog@196 translucent = 0 dòng** vì budget lấy mẫu/frame cháy ở solid. Dump draw translucent duy nhất bắt được (prog@196 count=48, force-dump fix16) lành hoàn toàn phía CPU: đỉnh local bình thường, ChunkSection/Fog/sampler đúng.
+- ⇒ Chớp + vệt kelp vẫn là đường GPU-side mà CPU snapshot không thấy; ứng viên hẹp lại: nội dung GPU thật của vertex/UBO buffer khác CPU shadow (flush sót / pool slot stale / slot được bind khác slot đã flush).
+- Fix17 (diag thuần): (1) force-dump tối đa 2 draw cho **mọi** terrain prog qua quota (gồm cutout prog257 — nơi kelp vẽ và vệt xuất hiện); (2) `gpuchk` trong dump: so GPU contents (main slot + bitmap từng pool slot) với CPU shadow tại đỉnh đầu/giữa (Position) và `minSize` byte đầu (UBO), chỉ khi buffer không-mapped. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix17.ipa`** (dylib `01552c7f…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix16→fix17 trên map sườn dốc: đứng yên nhìn mặt nước ~60s + chụp đúng khoảnh khắc vệt kelp/chớp nếu lặp lại, gửi log. Đọc: `gpuchk…match=0` / `main=0` / pool mask chứa `0` ⇒ khoanh đúng buffer flush/geometry; mọi gpuchk đều khớp ⇒ lỗi ở khâu bind/offset phía encoder.
+
+### Bước tiếp
+1. Nhận log fix17: triage `gpuchk` theo prog/buffer → fix thật đường flush/pool tương ứng; nếu sạch, đào binding offset/slot mà encoder dùng cho translucent/cutout.
+2. Commit toàn bộ (phiên 19–26) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 25) — Đọc log fix15 + ảnh 3919–3936: nước TÀNG HÌNH cả 2 map; fogchg=0, texprobe/sampler/draw lành — fix16 dời texprobe + dump draw translucent + csbad
+
+- User báo khẩn: test 2 map, **nước không hiện hẳn** trên cả hai (`IMG_3919/3920` map san hô 23:15 ≈ frame 3539–4412; `IMG_3933/3934/3936` map sườn dốc 23:17 ≈ frame 7169–7651). Ảnh: đáy biển/seagrass/cá hiện trực tiếp như không có lớp nước (không tint xanh, không mặt nước).
+- Log fix15 (93,296 dòng, 2 world liên tiếp trong 1 session): **`fogchg#` = 0 dòng** — mọi bind Fog terrain (mọi lớp) trong cùng frame đều giống hệt bind trước, không zero ⇒ Fog bind bị LOẠI TRỪ dứt điểm cả cho translucent. `texprobe#` 126 dòng: lightmap (tex57 16×16) nz=256/256 avg ≈0.69–0.76, atlas nz ≈6100–6186/8192 ổn định **không sụp ở cả 2 map** ⇒ nội dung texture GPU lành. Translucent prog vẫn draw ~240/frame (`progDraw`), counters sạch (`misc=0 noProg=0`), sampler atlas chỉ 2 lần tạo lúc load.
+- ⇒ Nước tàng hình dù draw được gọi, texture lành, Fog lành: còn lại là hình học/FS của draw translucent (ChunkSection slice sai → geometry sụp; vertex attrib lệch; FS alpha=0) — các đường mà mẫu cũ (vài draw đầu/frame = solid) không bao giờ chạm tới. Nghi phạm phụ: `texprobe` ở fix15 đặt **sau encode** với `FlushPendingEncoder+CommitAndWait` giữa `AppleDrawGL` (end encoder đang mở) — trùng thời điểm xuất hiện regression, dù draw call nằm trước khối diag nên chưa chứng minh được nhân quả.
+- Fix16 (diag + dời vị trí, chưa sửa hành vi render): (1) chuyển `texprobe` lên **trước** đoạn tạo encoder (flush+wait lúc chưa có encoder của draw hiện tại là an toàn); (2) `csbad#` in khi ChunkSection bind toàn 0 (mat4+org) ở MỌI bind; (3) force-dump 4 draw terrain translucent đầu tiên (blend bật + ChunkSection) qua quota riêng — dump này in cả vị trí đỉnh đầu/giữa + UBO + sampler + state của đúng draw nước. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix16.ipa`** (dylib `5f4d0a58…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix16 trên **1 trong 2 map cũ** (ưu tiên map sườn dốc 23:17): vào world, nhìn mặt nước ~60s, chụp ảnh + gửi log. Đọc: nước có hiện lại không (→ texprobe cũ là thủ phạm); `csbad#` có xuất hiện không; dump `draw prog@…` của translucent prog (blend=1) — vị trí đỉnh/UBO/sampler.
+
+### Bước tiếp
+1. Nhận log fix16: khoanh theo (a) nước hiện lại ⇒ nguyên nhân = texprobe đặt sai chỗ, đóng vụ; (b) `csbad#`/đỉnh suy biến ⇒ sửa đường bind ChunkSection cho translucent; (c) đỉnh lành + FS inputs lành ⇒ đào FS alpha (vertex color/atlas sprite rect).
+2. Commit toàn bộ (phiên 19–25) khi user yêu cầu.
+
+---
+
+## Session 2026-12-15 (phiên 24) — Đọc log fix14 + ảnh 3880–3906: sampler LOẠI TRỪ dứt điểm; Fog/ChunkSection nguồn lành cả session — diag fogchg + texprobe ra fix15
+
+- User gửi đợt mới: `latestlog.txt` 60,432 dòng (frame tới 6542) + 9 ảnh `IMG_3880–3906` (overlay 21:36–21:37, FPS 9–29 lúc thermal). Chuỗi ảnh cùng góc nhìn: 3880/3888 dome đen → **3889 xanh bình thường**; 3890/3893 dưới mặt nước tối không seagrass → 3894 seagrass lấm chấm → 3900 seagrass dày → 3901 kelp hiện trọn; 3906 xanh toàn khung. Đo pixel: dome ≈ (20,21,22) trung tính.
+- **`sampnew` (18 dòng) LOẠI TRỪ giả thuyết sampler atlas**: tex#1272 (blocks) chỉ tạo đúng **1 sampler** cả session (frame 1418, `lod=0..1e+03 noMip=1 min=0x2703 gpuLv=1 texLv=1 sid=4647`), không bao giờ tạo lại/đổi biến thể.
+- **Fog nguồn lành 100%**: 18,836 dòng/4,710 frame — mọi dòng sky-fog (`src1` luôn `(0,1024,…)`), 0 dòng zero, buf xoay 49/50/51 đúng nhịp, mỗi frame đúng 1 tập giá trị. Camera cả session ở trên mặt nước (ảnh 3890+ là nhìn xuyên mặt nước từ trên; bờ/vách đá khô sáng bình thường) nên sky-fog là đúng — đối chiếu MC: Fog ghi 1 lần/frame vào cùng slice (`FogRenderer.java:199-205` mapBuffer ghi thẳng; `LevelRenderer.java:644,660,710` cả solid lẫn translucent dùng chung slice qua `RenderSystem.java:278-287`). Hạn chế còn lại: mẫu 4/frame chỉ bắt bind đầu (solid) — bind translucent/cutout chưa từng được mẫu.
+- **ChunkSection nguồn lành**: 18,838 dòng; `vis!=1` chỉ 160 dòng ramp fade-in; trong cửa sổ ảnh (frame ~4559–6542) org ổn định ở 2 section, chỉ flip-flop ngắn lúc camera chuyển vị trí (frame 4941–4976).
+- Counters: `texWait=1`, `bufWait=246`, `thrMs=2` tới frame 6000; `blitprobe` tâm màn hình có các probe `ctr=(0,0,0,255)` nối tiếp rồi đổi `(62,62,62,255)` — trạng thái đen tồn tại theo đợt, không phải nhiễu 1 frame.
+- Kết luận đợt: loại trừ (1) dữ liệu ChunkSection/Fog phía MC/CPU, (2) sampler atlas. Còn lại thuộc phía GPU-bind/upload: bind Fog của translucent lệch slice, ring-buffer UBO bị ghi đè sau encode, hoặc nội dung lightmap/atlas phía GPU bị xé. Đợt này thêm diag (chưa sửa hành vi): `fogchg#` in mỗi lần giá trị Fog đổi giữa các bind trong cùng frame hoặc src0=0 (`src/gl/gl_apple_draw.cpp` uploadBlock); `texprobe#` mỗi 120 frame readback GPU lightmap (Sampler2) + atlas (Sampler0) của terrain draw. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix15.ipa`** (dylib `2e9398cb…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix14-equivalent protocol với fix15: Vanilla, đứng yên nhìn xuống bờ/mặt nước ~90s (đợt này làm rất tốt — giữ nguyên), gửi log mới. Đọc `fogchg#` + `texprobe# lightmap/atlas` theo frame.
+
+### Bước tiếp
+1. Nhận log fix15: `fogchg` xuất hiện → bind translucent lệch; `texprobe` lightmap/atlas nz tụt đột ngột → upload race phía texture; cả hai sạch → post-commit verify ring UBO (diag đợt sau).
+2. Commit toàn bộ (phiên 19–24) khi user yêu cầu — hiện chưa commit, `main` ahead 1 (`9ca8e23`).
+
+---
+
+## Session 2026-12-15 (phiên 23) — Đọc log fix13 + ảnh 3846–3858: ChunkSection CPU lành; Mipmaps=0 (atlas 1 level); Fog hết budget trước frame dưới nước — cải thiện diag ra fix14
+
+- User gửi đợt mới vào thư mục cũ (đã thay toàn bộ): `latestlog.txt` 35,709 dòng (build `153.9ca8e23+dirty`, frame tới 6388) + `IMG_3846/3848/3850/3855/3858.png` (overlay 20:58–20:59, FPS 49→14–15, TEMP 93–95°C THERMAL SERIOUS).
+- **ChunkSection (diag đã đúng offset)**: 15,494 dòng/3,874 frame — `texSize=(1024,512)` 100%, `mapped=1` 100%, mọi `org` bội 16 (13 giá trị quanh origin), **0 xung đột** cùng frame/slice; `chunkVis<1` chỉ 46 dòng là ramp fade-in hợp lệ của section mới (frame 3907–3926, `org=(-32,48,-48)` tăng dần 0.001→0.556). Chuyển đổi `org` theo slice chỉ xảy ra ở 3 đợt camera di chuyển (frame ~3898–3909, 4051–4056, 4846–4858). ⇒ Giá trị ChunkSection phía MC/CPU lành; nếu có race thì nằm sau snapshot (đường upload/GPU) chứ không phải dữ liệu nguồn.
+- **`sampnew` = 0 dòng — và lý do đã rõ**: mọi atlas trong log đều `Created: <W>x<H>x0 …-atlas` (15 atlas), không có dòng "dropping miplevel" ⇒ `options.mipmapLevels().get()==0` (đối chiếu `SpriteLoader.java:66-74` + `Minecraft.java:543` ở `/Volumes/project/mcsrc-out`): **Video Settings → Mipmaps của user đang = 0**, atlas blocks (tex#1272, 1024×512) chỉ 1 level (`lv=1` trong `samp` dumps, `min=0x2703 mag=0x2601`). Sampler terrain của MC luôn là LINEAR + maxLOD trống (`LevelRenderer.java:654-657`, `GlSampler.java:44-45`) nên TGLMT đi đường `singleLevel→noMip` (`gl_apple_draw.cpp:454`) — lọc `levelCount>=4` của fix13 bỏ sót đúng texture này.
+- **Fog vẫn chưa có mẫu ở frame chụp ảnh**: budget Fog tổng 2500 cháy hết ở frame ~2601; ảnh 20:58–20:59 tương ứng frame ~3757–6388. Mẫu Fog dưới nước duy nhất trong log (trước khi cháy): màu `(0.0248,0.0248,0.2528)`, `(-8,24,28,32)` — trong khi pixel dome trong ảnh đo được ≈ `(20,21,22)` trung tính (không phải xanh fog dưới nước), khớp hình dạng "FS translucent xuất RGB≈0" đã ghi ở phiên 9.
+- Ảnh: dome đen bao phủ sườn dưới nước (đường viền bậc thang theo địa hình), kelp lúc hiện trọn (3855) lúc chỉ còn đầu mẩu (3848/3850) ở cùng góc nhìn, cá trong dome lúc sáng lúc tối; 3858 (trên mặt nước) nhiễu hạt dày đặc — hệ quả trực tiếp của Mipmaps=0 khi nhìn grazing (không phải bằng chứng flip).
+- Counters: `texWait=2`, `bufWait=83`, `thrMs=2` tới frame 6000 — GPU đuổi kịp CPU, không có stall bất thường.
+- Đợt này chỉ sửa diag: (1) Fog chuyển sang trần 4 dòng/frame suốt session (`gl_apple_draw.cpp` `uploadBlock`) thay budget tổng; (2) `sampnew` lọc theo cỡ atlas ≥512×256 + in `WxH` thay lọc levelCount. Mac: `test_stale_gen_apple` PASS. IPA **`Witch-0.0.6-ios-tglmt-fix14.ipa`** (dylib `aa77434d…`, 759 entries, testzip sạch). **Chưa nhãn `A11_DEVICE`**.
+- Cần user chạy fix14 đúng protocol: Vanilla, đứng yên ở bờ nhìn xuống mặt nước ~60s rồi ngụp nhìn lên ~30s, không bơi/di chuyển; gửi log mới. Đọc `Fog` theo frame quanh lúc flip + `sampnew tex#1272`.
+
+### Bước tiếp
+1. Nhận log fix14: Fog src0/src1 của prog translucent đổi bất thường (0/đen) theo frame → đường upload Fog; ổn định → soi tiếp Globals/lightmap hoặc readback atlas.
+2. Commit toàn bộ (phiên 19–23) khi user yêu cầu — hiện chưa commit, `main` ahead 1 (`9ca8e23`).
+
+---
+
+## Session 2026-12-15 (phiên 22) — fix12 vẫn chớp (nhanh hơn vì FPS cao hơn): diag đọc sai offset + cháy budget, sửa diag ra fix13
+
+- User gửi log fix12: vẫn flip, "chớp nhanh hơn" (FPS ~49–50 so với ~30 trước đó — flip theo frame nên cảm giác nhanh hơn, không phải diag làm nặng thêm). Ảnh `IMG_3838–3840`: dome mặt nước nhìn từ dưới đen bất thường, checkerboard pale theo từng khối mặt nước nhìn từ trên.
+- Phân tích log fix12: (1) `sampnew` cháy hết budget 300 ở frame 122 vào các texture 2-level lúc load — sampler của atlas (≥4 level) không được ghi; không texId nào có >1 biến thể sampler trong 300 dòng đầu. (2) Dump ChunkSection đọc sai layout: struct thật là `mat4@0, ChunkVisibility@64, TextureSize@72, ChunkPosition@80` (std140) — diag cũ đọc org ở +0 (ma trận) và texSize ở +68 nên vô dụng; dữ liệu dump nhất quán (mapped=1, len=256, buf xoay vòng 6/7/8 theo frame) nhưng không thấy được ChunkPosition.
+- Đợt này chỉ sửa diag: org đọc đúng +80/+84/+88, texSize +72/+76, `sampnew` chỉ ghi texture ≥4 level. IPA **`Witch-0.0.6-ios-tglmt-fix13.ipa`** (dylib `02a8c0b6…`). Chờ user chạy lại đúng protocol (Vanilla, đứng yên nhìn xuống mặt nước rồi ngụp xuống nhìn lên, ghi giờ lúc flip) để đối chiếu `org=` theo frame + `sampnew` của atlas. **Chưa nhãn `A11_DEVICE`** cho nước.
+- Vẫn chưa nhận được giá trị Video Settings → Mipmaps của user (đã hỏi 2 lần) — thông tin này quyết định atlas có 1 hay nhiều level, ảnh hưởng trực tiếp tới LOD.
+
+### Bước tiếp
+1. Nhận log fix13: nếu `org=` của cùng section đổi bất thường ở camera tĩnh → UBO; nếu `sampnew` của atlas tex lặp với lod/noMip lạ → sampler; cả hai ổn định → readback hash atlas theo level (diag đợt 3).
+2. Commit toàn bộ (phiên 19+20+21+22) khi user yêu cầu — hiện chưa commit, `main` ahead 1 (`9ca8e23`).
+
+---
+
 ## Session 2026-12-15 (phiên 19) — Nước/kelp ẩn hiện: 4 lỗ hổng hazard atlas + chuỗi F3 mới; IPA fix10
 
 - User báo trên iOS (log build `151.5a69ab3+dirty`, ảnh `IMG_3794/3801/3804/3807`): nước + kelp/tảo ẩn hiện từng frame; giả thuyết texture hoạt ảnh. 2 subagent read-only audit: đường animate (UBO slice offset, `gl_VertexID`, rebind sampler) ĐÚNG; còn lại 4 lỗ hổng thứ tự/hazard quanh atlas — đã tự kiểm chứng từng cái trong code và sửa kèm test FAIL→PASS.

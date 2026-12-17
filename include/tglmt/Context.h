@@ -179,11 +179,13 @@ struct TextureObject {
     // (~2–6ms + churn RAM). Bỏ qua khi buffer + ifmt + contentGen không đổi.
     GLuint buftexBuf = 0;
     uint64_t buftexGen = 0;
-    // glInvalidateFramebuffer (spec §18.4): nội dung attachment trở nên KHÔNG XÁC
-    // ĐỊNH. TBDR (A11) chỉ được trả DONT_CARE khi load ở pass kế tiếp — đó là
-    // thắng lợi băng thông thật, không phải no-op. Cờ được TIÊU THỤ khi encoder
-    // dùng attachment này được tạo (nội dung mới do chính pass đó sinh ra).
-    bool contentUndefined = false;
+    // glInvalidateFramebuffer/TexImage (spec §18.4): nội dung trở nên KHÔNG
+    // XÁC ĐỊNH. TBDR (A11) chỉ được trả DONT_CARE khi load ở pass kế tiếp —
+    // đó là thắng lợi băng thông thật, không phải no-op. Mặt nạ THEO LEVEL
+    // (bit L = level L undefined; 0xFFFFFFFF = mọi level): invalidate level 1
+    // không được biến cả level 0 thành DontCare (R4). Bit được TIÊU THỤ khi
+    // encoder dùng đúng level đó được tạo.
+    uint32_t contentUndefinedMask = 0;
     // P10 ARB_texture_view: view chia sẻ storage với texture gốc.
     // viewOf=0 → texture thường; viewOf!=0 → view của texture viewOf.
     // baseLevel/numLevels/baseLayer/numLayers: subset; viewFormat: format reinterpret.

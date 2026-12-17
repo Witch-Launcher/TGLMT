@@ -300,11 +300,21 @@ void Context::FlushBufferStaging(GLuint buf) {
             }
             if (rotated)
                 for (auto& sl : bo.pool)
-                    if (sl.buf == target)
+                    if (sl.buf == target) {
                         // +1: CB đầu tiên đọc slot này là CB sắp commit (draw
                         // encode ngay sau flush). Draw-side stamp trong
                         // gl_apple_draw.cpp ghi lại chính xác hơn khi bind.
                         sl.usedGen = cbCommitted ? cbCommitted->load(std::memory_order_relaxed) + 1 : 1;
+                        // R3: stamp dự đoán phải vào pendingPoolStamps để
+                        // batch-commit đóng lại gen THẬT — trước đây slot xoay
+                        // không restamp được, guard tái dùng slot có thể tưởng slot đã xong
+                        // sớm khi có commit xen giữa (test_stale_gen ca D).
+                        // Không điều kiện encoder: StageBufferRange đã flush
+                        // encoder trước khi staging nên lúc xoay thường không
+                        // còn encoder mở; entry sẽ được batch commit kế tiếp
+                        // (draw bind slot này) restamp đúng gen thật.
+                        if (buf) pendingPoolStamps.push_back({buf, target});
+                    }
             bo.gpu = target; // draw sau dùng đúng buffer vừa ghi
         }
     }
@@ -916,6 +926,7 @@ static void FlushMappedRangeImpl(Context& c, BufferObject* bo, GLintptr off, GLs
     if (off < 0 || len < 0) { c.errors.Record(0x0501); return; }
     if ((size_t)off + (size_t)len > bo->mapLength) { c.errors.Record(0x0501); return; }
     if (bo->gpu) bo->gpu->didModifyRange(bo->mapOffset + (size_t)off, (size_t)len);
+    ++bo->contentGen; // ghi qua persistent-map: hết hạn cache theo gen như unmap (ca C)
 }
 void glFlushMappedBufferRange(GLenum target, GLintptr off, GLsizeiptr len) {
     Context& c = Context::Current();
@@ -986,6 +997,7 @@ void glClearBufferData(GLenum t, GLenum inf, GLenum f, GLenum ty, const void* d)
         FillClearRange(bo->gpu->contents(), n, inf, d);
         bo->gpu->didModifyRange(0, n);
     }
+    ++bo->contentGen; // clear ghi đè toàn bộ: cache theo gen (expanded/index/TexBuffer) phải hết hạn (ca A)
 }
 void glClearBufferSubData(GLenum t, GLenum inf, GLintptr off, GLsizeiptr size, GLenum f, GLenum ty, const void* d) {
     (void)f; (void)ty;
@@ -1022,6 +1034,7 @@ void glClearNamedBufferData(GLuint b, GLenum inf, GLenum f, GLenum ty, const voi
         FillClearRange(it->second.gpu->contents(), n, inf, d);
         it->second.gpu->didModifyRange(0, n);
     }
+    ++it->second.contentGen; // như glClearBufferData (ca B)
 }
 void glClearNamedBufferSubData(GLuint b, GLenum inf, GLintptr off, GLsizeiptr size, GLenum f, GLenum ty, const void* d) {
     (void)f; (void)ty;
